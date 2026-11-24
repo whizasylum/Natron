@@ -189,6 +189,15 @@ KnobGui::setSecret()
 }
 
 void
+KnobGui::setHiddenByPanel(bool hidden)
+{
+    if (_imp->hiddenByPanel != hidden) {
+        _imp->hiddenByPanel = hidden;
+        setSecret();
+    }
+}
+
+void
 KnobGui::onViewerContextSecretChanged()
 {
     setSecret();
@@ -202,6 +211,9 @@ KnobGui::isSecretRecursive() const
     // try TuttlePinning: fold all groups, then switch from perspective to affine to perspective.
     //  VISIBILITY is different from SECRETNESS. The code considers that both things are equivalent, which is wrong.
     // Of course, this check has to be *recursive* (in case the group is within a folded group)
+    if (_imp->hiddenByPanel) {
+        return true;
+    }
     KnobIPtr knob = getKnob();
     bool isViewerKnob = _imp->container->isInViewerUIKnob();
     bool showit = isViewerKnob ? !knob->getInViewerContextSecret() : !knob->getIsSecret();

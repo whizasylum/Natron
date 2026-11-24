@@ -46,6 +46,7 @@
 
 #define kShufflePluginID "net.sf.openfx.ShufflePlugin"
 #define kShuffleOutputLayerParam "outputLayer"
+#define kShuffleSetGBAFromRParam "setGBAFromR"
 #define kShuffleOption0 "0"
 #define kShuffleOption1 "1"
 
@@ -222,6 +223,19 @@ ShufflePanel::ShufflePanel(const NodeGuiPtr& node,
         std::shared_ptr<KnobSignalSlotHandler> handler = layer->getSignalSlotHandler();
         if (handler) {
             QObject::connect( handler.get(), SIGNAL(valueChanged(ViewSpec,int,int)), this, SLOT(refresh()) );
+        }
+    }
+    // The panel replaces the four menus, and connects one channel at a time
+    if (panel) {
+        for (int i = 0; i < 4; ++i) {
+            KnobGuiPtr knobGui = panel->getKnobGui( _imp->outputs[i].knob.lock() );
+            if (knobGui) {
+                knobGui->setHiddenByPanel(true);
+            }
+        }
+        KnobGuiPtr knobGui = panel->getKnobGui( internalNode->getKnobByName(kShuffleSetGBAFromRParam) );
+        if (knobGui) {
+            knobGui->setHiddenByPanel(true);
         }
     }
     refresh();
@@ -470,12 +484,25 @@ ShufflePanelPrivate::setOutput(int output,
     if ( (index < 0) || ( (index == oldIndex) && (outputs[output].value == id) ) ) {
         return;
     }
+    // The plug-in may follow a user edit of R by setting G, B and A from the same layer. A wire is
+    // one connection: put the other channels back.
+    int others[4];
+    for (int i = 0; i < 4; ++i) {
+        KnobChoicePtr o = outputs[i].knob.lock();
+        others[i] = o ? o->getValue(0) : -1;
+    }
     KnobGuiPtr knobGui = panel ? panel->getKnobGui(k) : KnobGuiPtr();
     if (knobGui) {
-        // the same path as the menu of the parameter: undo, and what the plug-in does after a user edit
+        // the same path as the menu of the parameter, for undo
         knobGui->pushUndoCommand( new KnobUndoCommand<int>(knobGui, oldIndex, index, 0, true) );
     } else {
         k->setValue(index, ViewSpec::all(), 0);
+    }
+    for (int i = 0; i < 4; ++i) {
+        KnobChoicePtr o = outputs[i].knob.lock();
+        if ( o && (i != output) && (others[i] >= 0) && (o->getValue(0) != others[i]) ) {
+            o->setValue(others[i], ViewSpec::all(), 0);
+        }
     }
 }
 
@@ -563,7 +590,7 @@ ShufflePanel::paintEvent(QPaintEvent* /*e*/)
             QPainterPath path(src.socket);
             const double dx = (row.socket.x() - src.socket.x()) * 0.5;
             path.cubicTo(src.socket + QPointF(dx, 0), row.socket - QPointF(dx, 0), row.socket);
-            p.setPen( QPen(row.color, 2) );
+            p.setPen( QPen(src.color, 2) );
             p.drawPath(path);
             break;
         }
@@ -573,10 +600,10 @@ ShufflePanel::paintEvent(QPaintEvent* /*e*/)
         QColor c;
         if ( (_imp->drag == eDragFromSource) && ( _imp->dragIndex < (int)_imp->sources.size() ) ) {
             from = _imp->sources[_imp->dragIndex].socket;
-            c = (_imp->hoverOutput >= 0) ? _imp->outputs[_imp->hoverOutput].color : _imp->sources[_imp->dragIndex].color;
+            c = _imp->sources[_imp->dragIndex].color;
         } else {
             from = _imp->outputs[_imp->dragIndex].socket;
-            c = _imp->outputs[_imp->dragIndex].color;
+            c = ( (_imp->hoverSource >= 0) && ( _imp->hoverSource < (int)_imp->sources.size() ) ) ? _imp->sources[_imp->hoverSource].color : QColor(150, 150, 150);
         }
         QPainterPath path(from);
         const double dx = (_imp->dragPos.x() - from.x()) * 0.5;

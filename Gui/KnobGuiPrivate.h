@@ -121,6 +121,9 @@ struct KnobGuiPrivate
     std::vector< std::shared_ptr<Curve> > guiCurves;
     bool guiRemoved;
 
+    // True if a panel that shows this parameter in another way asked to hide it
+    bool hiddenByPanel;
+
     // True if this KnobGui is used in the viewer
     bool isInViewerUIKnob;
 

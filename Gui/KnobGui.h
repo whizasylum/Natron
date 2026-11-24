@@ -284,6 +284,12 @@ public:
      **/
     bool isSecretRecursive() const;
 
+    /**
+     * @brief Hide the widgets of the knob whatever its secret state: for a panel that shows the
+     * parameter in another way. The parameter itself is unchanged.
+     **/
+    void setHiddenByPanel(bool hidden);
+
     KnobIPtr createDuplicateOnNode(EffectInstance* effect,
                                   bool makeAlias,
                                   const KnobPagePtr& page,

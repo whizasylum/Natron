@@ -47,6 +47,7 @@ KnobGuiPrivate::KnobGuiPrivate(KnobGuiContainerI* container)
     , customInteract(NULL)
     , guiCurves()
     , guiRemoved(false)
+    , hiddenByPanel(false)
     , isInViewerUIKnob(dynamic_cast<NodeViewerContext*>(container) != 0)
 {
     //copyRightClickMenu->setFont( QFont(appFont,appFontSize) );
