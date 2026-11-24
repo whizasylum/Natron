@@ -84,6 +84,7 @@ GCC_DIAG_UNUSED_PRIVATE_FIELD_ON
 #include "Gui/RotoPanel.h"
 #include "Gui/TabGroup.h"
 #include "Gui/TabWidget.h"
+#include "Gui/ShufflePanel.h"
 #include "Gui/TrackerPanel.h"
 #include "Gui/VerticalColorBar.h"
 #include "Gui/ViewerGL.h"
@@ -847,6 +848,18 @@ DockablePanel::onKnobsInitialized()
             assert(layout);
             if (layout) {
                 layout->addWidget(_imp->_trackerPanel, layout->rowCount(), 0, 1, 2);
+            }
+        }
+    }
+
+    {
+        // A Shuffle node gets a picture of its channel connections below its parameters
+        NodeSettingsPanel* shufflePanelParent = dynamic_cast<NodeSettingsPanel*>(this);
+        NodeGuiPtr shuffleNode = shufflePanelParent ? shufflePanelParent->getNode() : NodeGuiPtr();
+        if ( shuffleNode && ShufflePanel::isShuffleNode( shuffleNode->getNode() ) && _imp->_tabWidget->count() ) {
+            QGridLayout* layout = dynamic_cast<QGridLayout*>( _imp->_tabWidget->widget(0)->layout() );
+            if (layout) {
+                layout->addWidget(new ShufflePanel(shuffleNode, this), layout->rowCount(), 0, 1, 2);
             }
         }
     }
