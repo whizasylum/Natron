@@ -92,6 +92,7 @@ GCC_DIAG_UNUSED_PRIVATE_FIELD_ON
 #include "Gui/NodeGui.h"
 #include "Gui/NodeSettingsPanel.h"
 #include "Gui/ProgressPanel.h"
+#include "Gui/QtEnumConvert.h"
 #include "Gui/RightClickableWidget.h"
 #include "Gui/ScriptEditor.h"
 #include "Gui/SpinBox.h"
@@ -641,7 +642,7 @@ Gui::keyPressEvent(QKeyEvent* e)
          * Modifiers are always uncaught by child implementations so that we can forward them to 1 ViewerTab so that
          * plug-ins overlay interacts always get the keyDown/keyUp events to track modifiers state.
          */
-        bool isModifier = key == Qt::Key_Control || key == Qt::Key_Shift || key == Qt::Key_Alt || key == Qt::Key_Meta;
+        bool isModifier = QtEnumConvert::isModifierKey(key);
         if (isModifier) {
             const std::list<ViewerTab*>& viewers = getViewersList();
             bool viewerTabHasFocus = false;
@@ -691,7 +692,7 @@ Gui::keyReleaseEvent(QKeyEvent* e)
      * Modifiers are always uncaught by child implementations so that we can forward them to 1 ViewerTab so that
      * plug-ins overlay interacts always get the keyDown/keyUp events to track modifiers state.
      */
-    bool isModifier = key == Qt::Key_Control || key == Qt::Key_Shift || key == Qt::Key_Alt || key == Qt::Key_Meta;
+    bool isModifier = QtEnumConvert::isModifierKey(key);
     if (isModifier) {
         const std::list<ViewerTab*>& viewers = getViewersList();
         bool viewerTabHasFocus = false;
@@ -1060,15 +1061,6 @@ Gui::centerOpenedViewersOn(SequenceTime left,
     }
 }
 
-#ifdef __NATRON_WIN32__
-void
-Gui::ddeOpenFile(const QString& filePath)
-{
-    getApp()->handleFileOpenEvent( filePath.toStdString() );
-}
-
-#endif
-
 bool
 Gui::isFocusStealingPossible()
 {
@@ -1248,12 +1240,15 @@ Gui::handleOpenFilesFromUrls(const QList<QUrl>& urls,
         //std::string ext = sequence->fileExtension();
         std::string extLower = sequence->fileExtension();
         std::transform(extLower.begin(), extLower.end(), extLower.begin(), [](char c) { return std::tolower(c, std::locale()); });
-        if (extLower == NATRON_PROJECT_FILE_EXT) {
-            const std::map<int, SequenceParsing::FileNameContent>& content = sequence->getFrameIndexes();
-            assert( !content.empty() );
-            AppInstancePtr appInstance = openProject( content.begin()->second.absoluteFileName() );
+        const std::map<int, SequenceParsing::FileNameContent>& frames = sequence->getFrameIndexes();
+        // a project saved as a Python script is opened as a project, not run in the Script Editor
+        const bool isProject = !frames.empty() &&
+                               Project::isProjectFile( QString::fromUtf8( frames.begin()->second.absoluteFileName().c_str() ) );
+        if (isProject) {
+            assert( !frames.empty() );
+            AppInstancePtr appInstance = openProject( frames.begin()->second.absoluteFileName() );
             Q_UNUSED(appInstance);
-        } else if (extLower == "py") {
+        } else if (extLower == NATRON_PYTHON_FILE_EXT) {
             const std::map<int, SequenceParsing::FileNameContent>& content = sequence->getFrameIndexes();
             assert( !content.empty() );
             _imp->_scriptEditor->sourceScript( QString::fromUtf8( content.begin()->second.absoluteFileName().c_str() ) );

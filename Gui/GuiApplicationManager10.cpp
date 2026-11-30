@@ -41,9 +41,14 @@ CLANG_DIAG_OFF(uninitialized)
 #include <QSettings>
 #include <QFileInfo>
 #include <QApplication>
+#include <QDialog>
 #include <QGuiApplication>
 #include <QScreen>
 #include <QFileOpenEvent>
+#include <QOffscreenSurface>
+#include <QOpenGLContext>
+#include <QPointer>
+#include <QSurface>
 #include <QTimer>
 #include <QWindow>
 CLANG_DIAG_ON(deprecated)
@@ -324,6 +329,17 @@ public:
     }
 };
 
+namespace {
+// glad's loader for the viewer's OpenGL: Qt's, for the context current on this thread (a QOpenGLWidget's)
+void*
+qtOpenGLProcAddress(const char* name)
+{
+    QOpenGLContext* context = QOpenGLContext::currentContext();
+
+    return context ? reinterpret_cast<void*>( context->getProcAddress(name) ) : nullptr;
+}
+} // anon namespace
+
 void
 GuiApplicationManager::initializeQApp(int &argc,
                                       char** argv)
@@ -366,6 +382,40 @@ GuiApplicationManager::initializeQApp(int &argc,
     setCurrentLogicalDPI(dpiX, dpiY);
 
     app->setQuitOnLastWindowClosed(true);
+
+    // The OpenGL functions of the viewer and the other OpenGL widgets (glad's) are those of Qt's contexts, with Qt's
+    // loader; the renders use HostSupport's contexts and loader (#1984). Load them now, in a context of Qt's on an
+    // offscreen surface, to check the viewer's OpenGL requirements before the first window is created.
+    setOpenGLFunctionLoader(&qtOpenGLProcAddress);
+    // HostSupport's contexts leave none current: the main thread's Qt context is made current again after their use
+    // there (MainThreadOpenGLGuard)
+    setOpenGLContextSaver([]() -> std::function<void()> {
+        QOpenGLContext* context = QOpenGLContext::currentContext();
+        if (!context) {
+            return std::function<void()>();
+        }
+        QPointer<QOpenGLContext> weakContext(context);
+        QSurface* surface = context->surface();
+
+        // (a QSurface is not a QObject: Qt makes the context done current when its surface is destroyed while it
+        // is current, so a context whose surface() changed or is null is not made current on the old one)
+        return [weakContext, surface]() {
+            if ( weakContext && surface && (weakContext->surface() == surface) ) {
+                weakContext->makeCurrent(surface);
+            }
+        };
+    });
+    {
+        QOffscreenSurface surface;
+        surface.create();
+        QOpenGLContext context;
+        if ( context.create() && context.makeCurrent(&surface) ) {
+            initializeOpenGLFunctionsOnce();
+            context.doneCurrent();
+        } else {
+            setViewerOpenGLUnavailable( tr("Could not create an OpenGL context for the viewer.") );
+        }
+    }
 
     if ( isGuiTestNoFocus() ) {
 #ifdef Q_OS_DARWIN
@@ -580,26 +630,38 @@ GuiApplicationManager::requestQuit(int exitCode)
     }, Qt::QueuedConnection );
 }
 
+bool
+GuiApplicationManager::closeModalWindows()
+{
+    // a menu (QMenu::exec()) first: it may have been opened from a modal dialog
+    QWidget* popup = QApplication::activePopupWidget();
+    if (popup) {
+        popup->close();
+
+        return true;
+    }
+    QWidget* modal = QApplication::activeModalWidget();
+    if (!modal) {
+        return false;
+    }
+    QDialog* dialog = qobject_cast<QDialog*>(modal);
+    if (dialog) {
+        dialog->reject(); // ends its exec(), even for a QMessageBox without an Escape button: no button is clicked
+    } else {
+        modal->close();
+    }
+
+    return true;
+}
+
 void
 GuiApplicationManager::quitWhenIdle()
 {
     // Not while the application is loading (the script given on the command line runs during
     // GuiAppInstance::load()), nor from a nested event loop (QEventLoop in checkForNewVersion(),
-    // a modal dialog), nor while a project is being saved (Project::saveProject_imp() processes the
-    // events while it waits for the auto-save, #825, as Gui::closeEvent() checks): the code that runs
-    // it would use the deleted projects afterwards. Try again later.
-    bool saving = false;
-    {
-        const AppInstanceVec instances = getAppInstances();
-        for (AppInstanceVec::const_iterator it = instances.begin(); it != instances.end(); ++it) {
-            ProjectPtr project = (*it)->getProject();
-            if ( project && project->isSaveInProgress() ) {
-                saving = true;
-                break;
-            }
-        }
-    }
-    if ( !isLoaded() || (getNestedEventLoopsCount() > 0) || QApplication::activeModalWidget() || saving ) {
+    // a modal dialog), nor while a project is being saved (as Gui::closeEvent() checks): the code
+    // that runs it would use the deleted projects afterwards. Try again later.
+    if ( mustDeferQuit() || QApplication::activeModalWidget() ) {
         QTimer::singleShot( 50, this, [this]() {
             quitWhenIdle();
         } );

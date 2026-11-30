@@ -28,11 +28,14 @@
 
 #include <limits>
 
+#include "Engine/AppInstance.h"
+#include "Engine/AppManager.h"
 #include "Engine/Image.h"
 #include "Engine/Lut.h"
 #include "Engine/Node.h"
 #include "Engine/OpenGLViewerI.h"
 #include "Engine/OutputSchedulerThread.h"
+#include "Engine/Project.h"
 #include "Engine/TimeLine.h"
 #include "Engine/TrackerNode.h"
 #include "Engine/TrackerContext.h"
@@ -109,16 +112,46 @@ TrackerNodeInteract::getContext() const
     return _p->publicInterface->getNode()->getTrackerContext();
 }
 
-void
-TrackerNodeInteract::onTrackRangeClicked()
+ViewerInstance*
+TrackerNodeInteract::getViewer() const
 {
     OverlaySupport* overlay = _p->publicInterface->getCurrentViewportForOverlays();
 
-    assert(overlay);
-    ViewerInstance* viewer = overlay->getInternalViewerNode();
-    assert(viewer);
-    int viewerFirst, viewerLast;
-    viewer->getUiContext()->getViewerFrameRange(&viewerFirst, &viewerLast);
+    return overlay ? overlay->getInternalViewerNode() : NULL;
+}
+
+std::pair<int, int>
+TrackerNodeInteract::getFrameRange() const
+{
+    ViewerInstance* viewer = getViewer();
+
+    if (viewer) {
+        int first, last;
+        viewer->getTimelineBounds(&first, &last);
+
+        return std::make_pair(first, last);
+    }
+    double first, last;
+    _p->publicInterface->getApp()->getProject()->getFrameRange(&first, &last);
+
+    return std::make_pair( (int)first, (int)last );
+}
+
+int
+TrackerNodeInteract::getCurrentFrame() const
+{
+    ViewerInstance* viewer = getViewer();
+    TimeLinePtr timeline = viewer ? viewer->getTimeline() : _p->publicInterface->getApp()->getTimeLine();
+
+    return timeline->currentFrame();
+}
+
+void
+TrackerNodeInteract::onTrackRangeClicked()
+{
+    const std::pair<int, int> range = getFrameRange();
+    const int viewerFirst = range.first;
+    const int viewerLast = range.second;
 
     int first = trackRangeDialogFirstFrame.lock()->getValue();
     int last = trackRangeDialogLastFrame.lock()->getValue();
@@ -204,34 +237,23 @@ TrackerNodeInteract::onTrackCurrentKeyframeClicked()
 void
 TrackerNodeInteract::onTrackBwClicked()
 {
-    OverlaySupport* overlay = _p->publicInterface->getCurrentViewportForOverlays();
-
-    assert(overlay);
-    ViewerInstance* viewer = overlay->getInternalViewerNode();
-    assert(viewer);
-    int first, last;
-    viewer->getUiContext()->getViewerFrameRange(&first, &last);
-
-    int startFrame = viewer->getTimeline()->currentFrame();
+    const int first = getFrameRange().first;
+    const int startFrame = getCurrentFrame();
     TrackerContextPtr ctx = getContext();
+
     if ( ctx->isCurrentlyTracking() ) {
         ctx->abortTracking();
     } else {
-        ctx->trackSelectedMarkers( startFrame, first - 1, -1,  overlay );
+        ctx->trackSelectedMarkers( startFrame, first - 1, -1, _p->publicInterface->getCurrentViewportForOverlays() );
     }
 }
 
 void
 TrackerNodeInteract::onTrackPrevClicked()
 {
-    OverlaySupport* overlay = _p->publicInterface->getCurrentViewportForOverlays();
+    const int startFrame = getCurrentFrame();
 
-    assert(overlay);
-    ViewerInstance* viewer = overlay->getInternalViewerNode();
-    assert(viewer);
-    int startFrame = viewer->getTimeline()->currentFrame();
-    TrackerContextPtr ctx = getContext();
-    ctx->trackSelectedMarkers( startFrame, startFrame - 2, -1, overlay );
+    getContext()->trackSelectedMarkers( startFrame, startFrame - 2, -1, _p->publicInterface->getCurrentViewportForOverlays() );
 }
 
 void
@@ -243,33 +265,22 @@ TrackerNodeInteract::onStopButtonClicked()
 void
 TrackerNodeInteract::onTrackNextClicked()
 {
-    OverlaySupport* overlay = _p->publicInterface->getCurrentViewportForOverlays();
+    const int startFrame = getCurrentFrame();
 
-    assert(overlay);
-    ViewerInstance* viewer = overlay->getInternalViewerNode();
-    assert(viewer);
-    int startFrame = viewer->getTimeline()->currentFrame();
-    TrackerContextPtr ctx = getContext();
-    ctx->trackSelectedMarkers( startFrame, startFrame + 2, true, overlay );
+    getContext()->trackSelectedMarkers( startFrame, startFrame + 2, 1, _p->publicInterface->getCurrentViewportForOverlays() );
 }
 
 void
 TrackerNodeInteract::onTrackFwClicked()
 {
-    OverlaySupport* overlay = _p->publicInterface->getCurrentViewportForOverlays();
-
-    assert(overlay);
-    ViewerInstance* viewer = overlay->getInternalViewerNode();
-    assert(viewer);
-    int first, last;
-    viewer->getUiContext()->getViewerFrameRange(&first, &last);
-
-    int startFrame = viewer->getTimeline()->currentFrame();
+    const int last = getFrameRange().second;
+    const int startFrame = getCurrentFrame();
     TrackerContextPtr ctx = getContext();
+
     if ( ctx->isCurrentlyTracking() ) {
         ctx->abortTracking();
     } else {
-        ctx->trackSelectedMarkers( startFrame, last + 1, true,  overlay );
+        ctx->trackSelectedMarkers( startFrame, last + 1, 1, _p->publicInterface->getCurrentViewportForOverlays() );
     }
 }
 
@@ -1079,7 +1090,9 @@ void
 TrackerNodeInteract::refreshSelectedMarkerTexture()
 {
     assert( QThread::currentThread() == qApp->thread() );
-    if (isTracking) {
+    // The texture is only drawn by the overlay in a viewer: none in background mode, where rendering it in a
+    // thread of the pool could outlive the node (#1256)
+    if ( isTracking || appPTR->isBackground() ) {
         return;
     }
     TrackMarkerPtr marker = selectedMarker.lock();
@@ -1113,6 +1126,10 @@ TrackerNodeInteract::makeMarkerKeyTexture(int time,
                                           const TrackMarkerPtr& track)
 {
     assert( QThread::currentThread() == qApp->thread() );
+    // As refreshSelectedMarkerTexture(): only drawn in a viewer, none in background mode (#1256)
+    if ( appPTR->isBackground() ) {
+        return;
+    }
     TrackRequestKey k;
     k.time = time;
     k.track = track;
@@ -1341,8 +1358,12 @@ TrackerNodeInteract::onTrackImageRenderingFinished()
     QFutureWatcher<std::pair<ImagePtr, RectI> >* future = dynamic_cast<QFutureWatcher<std::pair<ImagePtr, RectI> >*>( sender() );
     assert(future);
     std::pair<ImagePtr, RectI> ret = future->result();
+    // No viewport when no viewer has drawn this Tracker's overlay, e.g. when no viewer shows the Tracker
+    // and its buttons are used from the settings panel (#1256): nothing to upload the texture to
     OverlaySupport* overlay = _p->publicInterface->getCurrentViewportForOverlays();
-    assert(overlay);
+    if (!overlay) {
+        return;
+    }
     OpenGLViewerI* isOpenGLViewer = dynamic_cast<OpenGLViewerI*>(overlay);
     assert(isOpenGLViewer);
     if (!isOpenGLViewer) {
@@ -1374,43 +1395,50 @@ TrackerNodeInteract::onKeyFrameImageRenderingFinished()
     assert( QThread::currentThread() == qApp->thread() );
     TrackWatcher* future = dynamic_cast<TrackWatcher*>( sender() );
     assert(future);
+    // the request is done, whatever follows: take it out of the map (the watcher lives until we return)
+    TrackKeyframeRequests::iterator it = trackRequestsMap.begin();
+    while ( it != trackRequestsMap.end() && it->second.get() != future ) {
+        ++it;
+    }
+    assert( it != trackRequestsMap.end() );
+    if ( it == trackRequestsMap.end() ) {
+        return;
+    }
+    const TrackRequestKey key = it->first;
+    const TrackWatcherPtr watcher = it->second;
+    trackRequestsMap.erase(it);
+
     std::pair<ImagePtr, RectI> ret = future->result();
     if ( !ret.first || ret.second.isNull() ) {
         return;
     }
 
+    // no viewport when no viewer has drawn this Tracker's overlay (see onTrackImageRenderingFinished())
     OverlaySupport* overlay = _p->publicInterface->getCurrentViewportForOverlays();
-    assert(overlay);
+    if (!overlay) {
+        return;
+    }
     OpenGLViewerI* isOpenGLViewer = dynamic_cast<OpenGLViewerI*>(overlay);
     assert(isOpenGLViewer);
     if (!isOpenGLViewer) {
         return;
     }
+    TrackMarkerPtr track = key.track.lock();
+    if (!track) {
+        return;
+    }
 
     isOpenGLViewer->makeOpenGLcontextCurrent();
 
-    for (TrackKeyframeRequests::iterator it = trackRequestsMap.begin(); it != trackRequestsMap.end(); ++it) {
-        if (it->second.get() == future) {
-            TrackMarkerPtr track = it->first.track.lock();
-            if (!track) {
-                return;
-            }
-            TrackerNodeInteract::KeyFrameTexIDs& keyTextures = trackTextures[track];
-            int format, internalFormat, glType;
-            Texture::getRecommendedTexParametersForRGBAByteTexture(&format, &internalFormat, &glType);
-            GLTexturePtr tex( new Texture(GL_TEXTURE_2D, GL_LINEAR, GL_NEAREST, GL_CLAMP_TO_EDGE, Texture::eDataTypeByte,
-                                          format, internalFormat, glType) );
-            keyTextures[it->first.time] = tex;
-            convertImageTosRGBOpenGLTexture(ret.first, tex, ret.second);
+    TrackerNodeInteract::KeyFrameTexIDs& keyTextures = trackTextures[track];
+    int format, internalFormat, glType;
+    Texture::getRecommendedTexParametersForRGBAByteTexture(&format, &internalFormat, &glType);
+    GLTexturePtr tex( new Texture(GL_TEXTURE_2D, GL_LINEAR, GL_NEAREST, GL_CLAMP_TO_EDGE, Texture::eDataTypeByte,
+                                  format, internalFormat, glType) );
+    keyTextures[key.time] = tex;
+    convertImageTosRGBOpenGLTexture(ret.first, tex, ret.second);
 
-            trackRequestsMap.erase(it);
-
-            _p->publicInterface->redrawOverlayInteract();
-
-            return;
-        }
-    }
-    assert(false);
+    _p->publicInterface->redrawOverlayInteract();
 }
 
 void
@@ -1438,7 +1466,8 @@ bool
 TrackerNodeInteract::nudgeSelectedTracks(int x,
                                          int y)
 {
-    if (!isInsideSelectedMarkerTexture(lastMousePos)) {
+    // The keyboard nudge moves the tracks by one screen pixel of the viewer that has the mouse
+    if ( !getViewer() || !isInsideSelectedMarkerTexture(lastMousePos) ) {
         return false;
     }
     std::list<TrackMarkerPtr> markers;

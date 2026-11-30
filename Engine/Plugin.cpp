@@ -289,7 +289,7 @@ Plugin::getOfxDesc(ContextEnum* ctx) const
 bool
 Plugin::getIsUserCreatable() const
 {
-    return !_isInternalOnly && _activated && !_isDeprecated;
+    return !_isInternalOnly && _activated;
 }
 
 void
@@ -335,6 +335,15 @@ void
 Plugin::setOpenGLEnabled(bool b)
 {
     _openglActivated = b;
+}
+
+void
+Plugin::restoreDefaultFlags()
+{
+    _activated = !_isDeprecated;
+    _renderScaleEnabled = true;
+    _multiThreadingEnabled = true;
+    _openglActivated = true;
 }
 
 void

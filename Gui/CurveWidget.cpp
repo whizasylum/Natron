@@ -182,9 +182,10 @@ CurveWidget::initializeGL()
     // always running in the main thread
     assert( qApp && qApp->thread() == QThread::currentThread() );
     appPTR->initializeOpenGLFunctionsOnce();
-    // QOpenGLWidget destroys its context and creates a new one when it moves to another top-level
-    // window, e.g. when the Curve Editor is dragged into a floating window (#536), and then calls
-    // initializeGL() again. The OpenGL objects of the old context must be released with it.
+    // With Qt::AA_ShareOpenGLContexts, QOpenGLWidget keeps its context when it moves to another
+    // top-level window (when the Curve Editor is dragged into a floating window, #536). If the
+    // context is replaced anyway, initializeGL() runs again in the new one: the OpenGL objects
+    // of the old context must be released with it.
     QObject::connect( context(), &QOpenGLContext::aboutToBeDestroyed, this, &CurveWidget::onContextAboutToBeDestroyed );
 }
 
@@ -1547,33 +1548,24 @@ int
 CurveWidget::getWidgetFontHeight() const
 {
     // in widget pixels, for the font that renderText() draws with
-    if ( !_imp->_textFont || !(_imp->_screenPixelRatio > 0.) ) {
-        return fontMetrics().height();
-    }
-
-    return (int)std::floor(QFontMetrics(*_imp->_textFont).height() / _imp->_screenPixelRatio + 0.5);
+    return TextRenderer::widgetFontMetric( _imp->_textFont.get(), _imp->_screenPixelRatio, fontMetrics(),
+                                           [](const QFontMetrics& m) { return m.height(); } );
 }
 
 int
 CurveWidget::getWidgetFontAscent() const
 {
     // in widget pixels, for the font that renderText() draws with
-    if ( !_imp->_textFont || !(_imp->_screenPixelRatio > 0.) ) {
-        return fontMetrics().ascent();
-    }
-
-    return (int)std::floor(QFontMetrics(*_imp->_textFont).ascent() / _imp->_screenPixelRatio + 0.5);
+    return TextRenderer::widgetFontMetric( _imp->_textFont.get(), _imp->_screenPixelRatio, fontMetrics(),
+                                           [](const QFontMetrics& m) { return m.ascent(); } );
 }
 
 int
 CurveWidget::getWidgetFontDescent() const
 {
     // in widget pixels, for the font that renderText() draws with
-    if ( !_imp->_textFont || !(_imp->_screenPixelRatio > 0.) ) {
-        return fontMetrics().descent();
-    }
-
-    return (int)std::floor(QFontMetrics(*_imp->_textFont).descent() / _imp->_screenPixelRatio + 0.5);
+    return TextRenderer::widgetFontMetric( _imp->_textFont.get(), _imp->_screenPixelRatio, fontMetrics(),
+                                           [](const QFontMetrics& m) { return m.descent(); } );
 }
 
 /**
@@ -1584,11 +1576,9 @@ CurveWidget::getStringWidthForCurrentFont(const std::string& string) const
 {
     // the width that renderText() draws, in widget pixels
     const QString text = QString::fromUtf8( string.c_str() );
-    if ( !_imp->_textFont || !(_imp->_screenPixelRatio > 0.) ) {
-        return TextRenderer::textWidth(fontMetrics(), text);
-    }
 
-    return (int)std::floor(TextRenderer::textWidth(QFontMetrics(*_imp->_textFont), text) / _imp->_screenPixelRatio + 0.5);
+    return TextRenderer::widgetFontMetric( _imp->_textFont.get(), _imp->_screenPixelRatio, fontMetrics(),
+                                           [&text](const QFontMetrics& m) { return TextRenderer::textWidth(m, text); } );
 }
 
 QSize

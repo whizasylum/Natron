@@ -47,41 +47,9 @@ NATRON_NAMESPACE_USING
 
 namespace {
 class OfxParamAnimatingTest
-    : public ::testing::Test
+    : public NatronTestPlugin::ParamsNodeTest
 {
 protected:
-    NodePtr _node;
-
-    virtual void SetUp() OVERRIDE
-    {
-        if ( !NatronTestPlugin::isAvailable(kNatronTestPluginParams) ) {
-            return;
-        }
-        AppInstancePtr app = appPTR->getTopLevelInstance();
-        CreateNodeArgs args( kNatronTestPluginParams, app->getProject() );
-        args.setProperty<bool>(kCreateNodeArgsPropAddUndoRedoCommand, false);
-        _node = app->createNode(args);
-    }
-
-    virtual void TearDown() OVERRIDE
-    {
-        if (_node) {
-            _node->destroyNode(true /*blockingDestroy*/, false /*autoReconnect*/);
-            _node.reset();
-        }
-    }
-
-    bool skipped()
-    {
-        if (!_node) {
-            NatronTestPlugin::reportSkipped(kNatronTestPluginParams);
-
-            return true;
-        }
-
-        return false;
-    }
-
     template <typename KNOB>
     std::shared_ptr<KNOB> knob(const std::string& name) const
     {
@@ -160,6 +128,44 @@ TEST_F(OfxParamAnimatingTest, OtherDimensions)
     EXPECT_EQ( 1, isAnimating("rgbaFrom") );
     EXPECT_EQ( 1, isAutoKeying("rgbaFrom") );
     EXPECT_EQ( 0, isAnimating("double2DTo") );
+}
+
+// The position and the size of a Natron rectangle are one knob, and so are the rows of a 3x3 matrix: each
+// only reports the keyframes of its own dimensions (the integer rectangle and the matrix rows reported
+// those of the whole knob).
+TEST_F(OfxParamAnimatingTest, Rectangles)
+{
+    if ( skipped() ) {
+        return;
+    }
+    KnobIntPtr i = knob<KnobInt>("intRect");
+    KnobDoublePtr d = knob<KnobDouble>("doubleRect");
+    ASSERT_TRUE(i && d);
+
+    i->setValueAtTime(1., 1, ViewSpec::all(), 3);
+    i->setValueAtTime(5., 2, ViewSpec::all(), 3);
+    d->setValueAtTime(1., 1., ViewSpec::all(), 3);
+    d->setValueAtTime(5., 2., ViewSpec::all(), 3);
+    EXPECT_EQ( 1, isAnimating("intRect_size") );
+    EXPECT_EQ( 0, isAnimating("intRect_position") );
+    EXPECT_EQ( 1, isAnimating("doubleRect_size") );
+    EXPECT_EQ( 0, isAnimating("doubleRect_position") );
+    EXPECT_EQ( 1, isAutoKeying("intRect_size") );
+    EXPECT_EQ( 0, isAutoKeying("intRect_position") );
+    EXPECT_EQ( 1, isAutoKeying("doubleRect_size") );
+    EXPECT_EQ( 0, isAutoKeying("doubleRect_position") );
+
+    // the rows of a 3x3 matrix are dimensions 0-2, 3-5 and 6-8 of one knob (they reported the whole knob)
+    KnobDoublePtr m = knob<KnobDouble>("matrix");
+    ASSERT_TRUE( bool(m) );
+    m->setValueAtTime(1., 1., ViewSpec::all(), 4);
+    m->setValueAtTime(5., 2., ViewSpec::all(), 4);
+    EXPECT_EQ( 0, isAnimating("matrix_row1") );
+    EXPECT_EQ( 1, isAnimating("matrix_row2") );
+    EXPECT_EQ( 0, isAnimating("matrix_row3") );
+    EXPECT_EQ( 0, isAutoKeying("matrix_row1") );
+    EXPECT_EQ( 1, isAutoKeying("matrix_row2") );
+    EXPECT_EQ( 0, isAutoKeying("matrix_row3") );
 }
 
 // an expression makes the value non-constant, but a value change doesn't add a keyframe

@@ -60,30 +60,28 @@ The qmake ``Project.pro`` declares the module dependency graph explicitly
 (the CMake build gets the same order from the targets' link dependencies).
 Reading it is the fastest way to understand how the pieces fit together::
 
-    glog.depends     = gflags
-    ceres.depends    = glog gflags
-    libmv.depends    = gflags ceres
+    libmv.depends    = ceres
     openMVG.depends  = ceres
     Engine.depends   = libmv openMVG HostSupport libtess ceres md4c
     Renderer.depends = Engine
     Gui.depends      = Engine qhttpserver
-    Tests.depends    = Gui Engine
+    Tests.depends    = Gui Engine NatronTestPlugin
     App.depends      = Gui Engine
 
-So the build order is: the bundled libraries first (``gflags``, ``glog``,
-``ceres``, ``libmv``, ``openMVG``, ``qhttpserver``, ``md4c``, ``libtess``),
+So the build order is: the bundled libraries first (``ceres``, ``libmv``,
+``openMVG``, ``qhttpserver``, ``md4c``, ``libtess``),
 then ``HostSupport``, then ``Engine``, then the front-ends (``Renderer``,
-``Gui``), then ``App``, ``Tests`` and ``PythonBin``.
+``Gui``), then ``App``, ``Tests`` (with the OpenFX test plug-in of
+``Tests/OfxTestPlugin``) and ``PythonBin``.
 
 Third-party dependencies
 ------------------------
 
 Some dependencies are **bundled** in ``libs/`` and built from source as part of
 the project: ``ceres``, ``openMVG`` and ``libmv`` (the tracker), ``Eigen3``
-(headers), ``gflags`` and ``glog``, ``md4c`` (CommonMark Markdown → HTML for node docs and tooltips),
+(headers), ``md4c`` (CommonMark Markdown → HTML for node docs and tooltips),
 ``libtess`` (polygon tessellation for roto), ``qhttpserver`` (the internal
-documentation web server), ``SequenceParsing`` (image sequence detection) and
-``google-breakpad`` (crash reporting). With CMake, ``-DNATRON_SYSTEM_LIBS=ON``
+documentation web server) and ``SequenceParsing`` (image sequence detection). With CMake, ``-DNATRON_SYSTEM_LIBS=ON``
 uses system copies of some of these instead.
 
 Other dependencies must be present on the system: **Qt** (5 or 6), **Boost**
@@ -177,8 +175,7 @@ Build type, sanitizers and debugging
   stray ``NaN`` or division by zero aborts immediately instead of silently
   propagating through the image pipeline.
 - The qmake build supports ``CONFIG+=addresssanitizer`` for an
-  AddressSanitizer build (see the messages at the bottom of ``Project.pro``),
-  and ``CONFIG+=enable-breakpad`` to build with the Breakpad crash reporter.
+  AddressSanitizer build (see the messages at the bottom of ``Project.pro``).
   The CMake equivalents of the qmake ``CONFIG`` flags are listed below.
 
 macOS app bundle and install layout
@@ -300,8 +297,9 @@ and ``libs.pri``. Their defaults give a plain developer build; the installers
    CMake stops with an error. The old ``-DBUILD_USER_NAME=…`` still sets its
    initial value.
 ``NATRON_USE_OPENMP`` (``ON`` with GCC except on macOS, ``OFF`` otherwise, as in ``libs.pri``)
-   Compile the bundled ceres and openMVG, which the tracker uses, with OpenMP
-   (``CERES_USE_OPENMP``, ``OPENMVG_USE_OPENMP``, ``OpenMP::OpenMP_CXX``).
+   Compile the bundled openMVG, which the tracker uses, with OpenMP
+   (``OPENMVG_USE_OPENMP``, ``OpenMP::OpenMP_CXX``). The bundled Ceres uses
+   C++ threads.
    Apple clang has no OpenMP runtime: install MacPorts' ``libomp``, which is
    found automatically in ``/opt/local/include/libomp`` and
    ``/opt/local/lib/libomp``. For another libomp, set ``OpenMP_ROOT`` to its
@@ -359,8 +357,6 @@ passes, and the other ``global.pri`` flags, to CMake.
      - Always Python 3; choose it with ``-DPython3_EXECUTABLE=…``
    * - ``CONFIG+=enable-cairo``
      - Always on: cairo is required
-   * - ``CONFIG+=enable-breakpad``, ``CONFIG-=enable-breakpad``
-     - Not available: Breakpad is being replaced by sentry-native (#1183)
    * - ``CONFIG+=enable-osmesa OSMESA_PATH=… LLVM_PATH=…``
      - None: Natron itself doesn't use OSMesa (only openfx-misc's Shadertoy
        does), and the flag has no effect on the qmake build either
@@ -397,8 +393,12 @@ Release builds
 
 The installers are built by ``tools/jenkins/launchBuildMain.sh``, which calls
 ``build-plugins.sh``, ``build-natron.sh`` and ``build-<OS>-installer.sh``
-(macOS: through ``tools/tart``; Linux: in the SDK Docker image, by
+(macOS: through ``tools/tart/provision.sh``, by ``macos_arm64.yml`` and
+``macos_x86_64.yml`` on GitHub Actions, or in a ``tools/tart`` VM; Linux: in the SDK Docker image, by
 ``linux_packages.yml`` on GitHub Actions; Windows: ``build_installer.yml``).
+``build-plugins.sh`` builds openfx-misc, openfx-io, openfx-arena and
+openfx-gmic with their CMake builds only (no Makefile fallback); a plug-in
+checkout without one is an error.
 ``build-natron.sh`` builds Natron with CMake:
 
 - it configures with ``-DNATRON_INSTALL_LAYOUT=PORTABLE``, the release flavour
@@ -425,8 +425,8 @@ The installers are built by ``tools/jenkins/launchBuildMain.sh``, which calls
 former qmake release builds are intentional: there is no fast math, because
 ``-ffinite-math-only`` defeats the NaN and infinity checks (see #1277; the
 qmake path no longer adds ``CONFIG+=fast`` either, and
-``-DNATRON_FAST_MATH=ON`` brings it back), and there is no Breakpad crash
-reporter (#1183), so ``launchBuildMain.sh`` sets ``DISABLE_BREAKPAD=1``. The C++ standard is the one ``CMakeLists.txt`` sets;
+``-DNATRON_FAST_MATH=ON`` brings it back), and there is no crash reporter (the
+Breakpad one was removed in 2.6; sentry-native will replace it, #1183). The C++ standard is the one ``CMakeLists.txt`` sets;
 a ``-std=`` flag in ``$CXX`` is ignored.
 
 On RB-2.6, ``NATRON_BUILD_SYSTEM=qmake`` selects the deprecated qmake build
@@ -462,10 +462,26 @@ the authoritative formatter used by the hook.
 Verifying a build
 -----------------
 
-The ``Tests`` module builds a Google Test / Google Mock suite
-(``Curve_Test``, ``Lut_Test``, ``Image_Test``, ``Hash64_Test``,
-``KnobFile_Test``, ``Tracker_Test``, ``FileSystemModel_Test``,
-``OSGLContext_Test``). With CMake,
+The ``Tests`` module builds a Google Test suite from the ``Tests/*_Test.cpp``
+files (``Curve_Test``, ``Image_Test``, ``KnobFile_Test``, the ``Ofx*_Test``
+host-conformance tests, ``RenderThreadSafety_Test``…), listed in both
+``Tests/CMakeLists.txt`` and ``Tests/Tests.pro``. With CMake,
 tests are registered with CTest (``enable_testing()``) and built unless you pass
 ``-DNATRON_BUILD_TESTS=OFF``. Run them after building to confirm your toolchain
 and your change are sane before opening a pull request.
+
+The tests need an installed Google Test: googletest 1.14 or later, with its
+CMake config (``find_package(GTest 1.14 CONFIG)``; the qmake build uses
+``pkg-config gtest``). The packages are ``gtest`` on macOS (MacPorts),
+``mingw-w64-ucrt-x86_64-gtest`` on Windows (MSYS2 UCRT64;
+``mingw-w64-clang-aarch64-gtest`` on CLANGARM64), ``libgtest-dev`` on Ubuntu
+24.04 or later, ``gtest-devel`` on Fedora and RHEL 10 (EPEL), ``gtest`` on Arch Linux and
+``googletest`` on FreeBSD; the Rocky Linux 9 SDK builds it (static). Ubuntu
+22.04 (1.11), Debian 12 (1.12) and RHEL 9 (EPEL: 1.11) are too old. Without a usable googletest,
+configuring stops with an error that names these packages: install one (or add
+its prefix to ``CMAKE_PREFIX_PATH``), or configure with
+``-DNATRON_BUILD_TESTS=OFF``. The configure log says which one is used
+(``Tests: Google Test 1.18.0 (<prefix>/lib/cmake/GTest)``). Only Google Test is
+linked, not Google Mock, which no test uses. The release scripts don't ship it:
+it is a static library on macOS and in the Linux SDK, and the Windows packaging
+script removes ``libgtest.dll`` with ``Tests.exe``.

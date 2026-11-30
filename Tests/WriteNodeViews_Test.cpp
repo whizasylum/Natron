@@ -41,6 +41,8 @@
 #include "Engine/Project.h"
 #include "Engine/WriteNode.h"
 
+#include "TestUtils.h"
+
 NATRON_NAMESPACE_USING
 
 // The Views parameter of WriteOIIO in multi-view projects (#1312): it is hidden when the file name has
@@ -48,28 +50,6 @@ NATRON_NAMESPACE_USING
 // shows it for formats that can hold several views in one file (EXR).
 
 namespace {
-bool
-isPluginAvailable(const char* pluginID)
-{
-    try {
-        Plugin* p = appPTR->getPluginBinary(QString::fromUtf8(pluginID), -1, -1, false);
-
-        return p && p->getLibraryBinary();
-    } catch (...) {
-        return false;
-    }
-}
-
-// The bundled google-test predates GTEST_SKIP(): the tests return early and are reported as passed,
-// so say clearly that they did not run, as RotoPaint_Test does.
-// TODO: Convert to GTEST_SKIP() when gtest updated.
-void
-reportSkipped(const std::string& why)
-{
-    const testing::TestInfo* info = testing::UnitTest::GetInstance()->current_test_info();
-
-    std::cerr << "[  SKIPPED ] " << info->test_case_name() << '.' << info->name() << ": " << why << std::endl;
-}
 } // anonymous namespace
 
 class WriteNodeViewsTest
@@ -179,9 +159,7 @@ protected:
 
 TEST_F(WriteNodeViewsTest, ViewPattern)
 {
-    if ( !isPluginAvailable(PLUGINID_OFX_WRITEOIIO) ) {
-        reportSkipped("plug-in not found (needs " PLUGINID_OFX_WRITEOIIO " from openfx-io in OFX_PLUGIN_PATH)");
-
+    if ( !NatronTest::requirePlugins({ PLUGINID_OFX_WRITEOIIO }, "openfx-io") ) {
         return;
     }
     _app->getProject()->setupProjectForStereo();
@@ -211,9 +189,7 @@ TEST_F(WriteNodeViewsTest, ViewPattern)
 // 2.5 took any '%' or 'v' for a view pattern): the parameter is shown after the load.
 TEST_F(WriteNodeViewsTest, LoadProjectSavedWithViewsHidden)
 {
-    if ( !isPluginAvailable(PLUGINID_OFX_WRITEOIIO) ) {
-        reportSkipped("plug-in not found (needs " PLUGINID_OFX_WRITEOIIO " from openfx-io in OFX_PLUGIN_PATH)");
-
+    if ( !NatronTest::requirePlugins({ PLUGINID_OFX_WRITEOIIO }, "openfx-io") ) {
         return;
     }
     _app->getProject()->setupProjectForStereo();
@@ -227,9 +203,7 @@ TEST_F(WriteNodeViewsTest, LoadProjectSavedWithViewsHidden)
 // saved visible.
 TEST_F(WriteNodeViewsTest, LoadProjectWithViewPattern)
 {
-    if ( !isPluginAvailable(PLUGINID_OFX_WRITEOIIO) ) {
-        reportSkipped("plug-in not found (needs " PLUGINID_OFX_WRITEOIIO " from openfx-io in OFX_PLUGIN_PATH)");
-
+    if ( !NatronTest::requirePlugins({ PLUGINID_OFX_WRITEOIIO }, "openfx-io") ) {
         return;
     }
     _app->getProject()->setupProjectForStereo();
@@ -241,9 +215,7 @@ TEST_F(WriteNodeViewsTest, LoadProjectWithViewPattern)
 // Single-view projects follow the same rules: without a view pattern, the plug-in decides.
 TEST_F(WriteNodeViewsTest, SingleView)
 {
-    if ( !isPluginAvailable(PLUGINID_OFX_WRITEOIIO) ) {
-        reportSkipped("plug-in not found (needs " PLUGINID_OFX_WRITEOIIO " from openfx-io in OFX_PLUGIN_PATH)");
-
+    if ( !NatronTest::requirePlugins({ PLUGINID_OFX_WRITEOIIO }, "openfx-io") ) {
         return;
     }
     ASSERT_EQ(_app->getProject()->getProjectViewsCount(), 1);
@@ -254,4 +226,40 @@ TEST_F(WriteNodeViewsTest, SingleView)
     setFile(_dir + "/shot.%04d.exr");
     saveAndLoad(true);
     EXPECT_FALSE( viewsSecret() );
+}
+
+// #693: a video file name is not a sequence pattern, so its '#' is not replaced by the frame number, while
+// it still is in the name of an image sequence.
+TEST_F(WriteNodeViewsTest, VideoFileNameKeepsHash)
+{
+    if ( !NatronTest::requirePlugins({ PLUGINID_OFX_WRITEFFMPEG, PLUGINID_OFX_WRITEOIIO }, "openfx-io") ) {
+        return;
+    }
+    const std::string video = _dir + "/take#1.mov";
+    CreateNodeArgs args( PLUGINID_NATRON_WRITE, _app->getProject() );
+    args.setProperty<bool>(kCreateNodeArgsPropAddUndoRedoCommand, false);
+    args.addParamDefaultValue<std::string>(kOfxImageEffectFileParamName, video);
+    _node = _app->createNode(args);
+    ASSERT_TRUE( bool(_node) );
+    WriteNode* write = dynamic_cast<WriteNode*>( _node->getEffectInstance().get() );
+    ASSERT_TRUE(write != NULL);
+    ASSERT_TRUE( bool( write->getEmbeddedWriter() ) );
+    ASSERT_EQ( write->getEmbeddedWriter()->getPluginID(), std::string(PLUGINID_OFX_WRITEFFMPEG) );
+    KnobOutputFilePtr file = std::dynamic_pointer_cast<KnobOutputFile>( _node->getKnobByName(kOfxImageEffectFileParamName) );
+    ASSERT_TRUE( bool(file) );
+    EXPECT_EQ( video, file->generateFileNameAtTime( 5, ViewIdx(0) ).toStdString() );
+
+    // the view variables are still replaced: one video file per view
+    _app->getProject()->setupProjectForStereo();
+    const std::vector<std::string> viewNames = _app->getProject()->getProjectViewNames();
+    ASSERT_EQ( 2u, viewNames.size() );
+    setFile(_dir + "/take#1_%V.mov");
+    file = std::dynamic_pointer_cast<KnobOutputFile>( _node->getKnobByName(kOfxImageEffectFileParamName) );
+    ASSERT_TRUE( bool(file) );
+    EXPECT_EQ( _dir + "/take#1_" + viewNames[1] + ".mov", file->generateFileNameAtTime( 5, ViewIdx(1) ).toStdString() );
+
+    setFile(_dir + "/shot.#.exr");
+    file = std::dynamic_pointer_cast<KnobOutputFile>( _node->getKnobByName(kOfxImageEffectFileParamName) );
+    ASSERT_TRUE( bool(file) );
+    EXPECT_EQ( _dir + "/shot.5.exr", file->generateFileNameAtTime( 5, ViewIdx(0) ).toStdString() );
 }

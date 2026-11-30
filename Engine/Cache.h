@@ -73,6 +73,15 @@ GCC_DIAG_ON(deprecated)
 
 NATRON_NAMESPACE_ENTER
 
+// What Cache::readRestoreFile() found
+enum RestoreFileStatusEnum
+{
+    eRestoreFileStatusRead, // the table of contents was read
+    eRestoreFileStatusNotOpened, // the file could not be opened
+    eRestoreFileStatusOtherVersion, // the file is that of another cache version
+    eRestoreFileStatusUnreadable, // the file is truncated or corrupt
+};
+
 /**
  * @brief The point of this thread is to delete the content of the list in a separate thread so the thread calling
  * get() doesn't wait for all the entries to be deleted (which can be expensive for large images)
@@ -211,8 +220,8 @@ class CacheCleanerThread
     struct CleanRequest
     {
         std::string holderID;
-        U64 nodeHash;
-        bool removeAll;
+        U64 nodeHash = 0;
+        bool removeAll = false; // quitThread() queues a default-initialized request
     };
 
     std::list<CleanRequest> _requestsQueues;
@@ -407,55 +416,7 @@ public:
     typedef std::list<SerializedEntry> CacheTOC;
 
 public:
-
-
-#ifdef USE_VARIADIC_TEMPLATES
-
-#ifdef NATRON_CACHE_USE_BOOST
-#ifdef NATRON_CACHE_USE_HASH
-    typedef BoostLRUHashTable<hash_type, EntryTypePtr>, boost::bimaps::unordered_set_of > CacheContainer;
-#else
-    typedef BoostLRUHashTable<hash_type, EntryTypePtr>, boost::bimaps::set_of > CacheContainer;
-#endif
-    typedef typename CacheContainer::container_type::left_iterator CacheIterator;
-    typedef typename CacheContainer::container_type::left_const_iterator ConstCacheIterator;
-    static std::list<CachedValue> &  getValueFromIterator(CacheIterator it)
-    {
-        return it->second;
-    }
-    static const std::list<CachedValue> &  getValueFromIterator(ConstCacheIterator it)
-    {
-        return it->second;
-    }
-
-#else // cache use STL
-
-#ifdef NATRON_CACHE_USE_HASH
-    typedef StlLRUHashTable<hash_type, EntryTypePtr>, std::unordered_map > CacheContainer;
-#else
-    typedef StlLRUHashTable<hash_type, EntryTypePtr>, std::map > CacheContainer;
-#endif
-    typedef typename CacheContainer::key_to_value_type::iterator CacheIterator;
-    typedef typename CacheContainer::key_to_value_type::const_iterator ConstCacheIterator;
-    static std::list<EntryTypePtr> &  getValueFromIterator(CacheIterator it)
-    {
-        return it->second;
-    }
-    static const std::list<EntryTypePtr> &  getValueFromIterator(ConstCacheIterator it)
-    {
-        return it->second;
-    }
-
-#endif // NATRON_CACHE_USE_BOOST
-
-#else // !USE_VARIADIC_TEMPLATES
-
-#ifdef NATRON_CACHE_USE_BOOST
-#ifdef NATRON_CACHE_USE_HASH
     typedef BoostLRUHashTable<hash_type, EntryTypePtr> CacheContainer;
-#else
-    typedef BoostLRUHashTable<hash_type, EntryTypePtr> CacheContainer;
-#endif
     typedef typename CacheContainer::container_type::left_iterator CacheIterator;
     typedef typename CacheContainer::container_type::left_const_iterator ConstCacheIterator;
     static std::list<EntryTypePtr> &  getValueFromIterator(CacheIterator it)
@@ -466,24 +427,6 @@ public:
     {
         return it->second;
     }
-
-#else // cache use STL and tree (std map)
-
-    typedef StlLRUHashTable<hash_type, EntryTypePtr> CacheContainer;
-    typedef typename CacheContainer::key_to_value_type::iterator CacheIterator;
-    typedef typename CacheContainer::key_to_value_type::const_iterator ConstCacheIterator;
-    static std::list<EntryTypePtr> &   getValueFromIterator(CacheIterator it)
-    {
-        return it->second.first;
-    }
-    static const std::list<EntryTypePtr> &   getValueFromIterator(ConstCacheIterator it)
-    {
-        return it->second.first;
-    }
-
-#endif // NATRON_CACHE_USE_BOOST
-
-#endif // USE_VARIADIC_TEMPLATES
 
 private:
 
@@ -1731,6 +1674,16 @@ public:
      */
     void save(CacheTOC* tableOfContents);
 
+    /* Writes the table of contents to getRestoreFilePath(), atomically (#1594, see CacheSerialization.h).
+       Returns false, leaving the previous file untouched, if it could not be written. It may be called concurrently
+       (Cache::_lock guards the entries read by save(), each call writes its own temporary file): the last
+       complete write wins. */
+    bool writeRestoreFile();
+
+    /* Reads the table of contents that writeRestoreFile() wrote (#1815). tableOfContents is filled only if
+       eRestoreFileStatusRead is returned. */
+    RestoreFileStatusEnum readRestoreFile(CacheTOC* tableOfContents) const;
+
 
     /*Restores the cache from disk. Must not be called if another process uses the cache
        (see AppManager::isDiskCacheUsedByAnotherProcess()): the files that are not in the table of contents are deleted.*/
@@ -2047,7 +2000,7 @@ private:
             entriesToBeDeleted.push_back(evicted.second);
         } else {
 
-            assert( evicted.second.unique() );
+            assert(evicted.second.use_count() == 1);
 
             ///This is EXPENSIVE! it calls msync
             evicted.second->deallocate();

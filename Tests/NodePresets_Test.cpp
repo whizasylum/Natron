@@ -46,6 +46,7 @@
 #include "Engine/AppManager.h" // NATRON_PYTHON_NAMESPACE::interpretPythonScript
 #include "Engine/Bezier.h"
 #include "Engine/CreateNodeArgs.h"
+#include "Engine/KnobTypes.h"
 #include "Engine/Node.h"
 #include "Engine/NodeSerialization.h"
 #include "Engine/Plugin.h"
@@ -55,36 +56,11 @@
 #include "Engine/TrackMarker.h"
 #include "Engine/TrackerContext.h"
 
+#include "TestUtils.h"
+
 NATRON_NAMESPACE_USING
 
 namespace {
-bool
-isPluginAvailable(const char* pluginID)
-{
-    try {
-        Plugin* p = appPTR->getPluginBinary(QString::fromUtf8(pluginID), -1, -1, false);
-
-        return p && p->getLibraryBinary();
-    } catch (...) {
-        return false;
-    }
-}
-
-bool
-skipIfMissing(const char* pluginID)
-{
-    if ( isPluginAvailable(pluginID) ) {
-        return false;
-    }
-    // The bundled google-test predates GTEST_SKIP(): say clearly that the test did not run.
-    // TODO: Convert to GTEST_SKIP() when gtest updated.
-    const testing::TestInfo* info = testing::UnitTest::GetInstance()->current_test_info();
-    std::cerr << "[  SKIPPED ] " << info->test_case_name() << '.' << info->name()
-              << ": plug-in " << pluginID << " not found (needs openfx-misc in OFX_PLUGIN_PATH)" << std::endl;
-
-    return true;
-}
-
 std::list<std::string>
 shapeNames(const RotoContextPtr& context)
 {
@@ -188,7 +164,7 @@ checkRotoLoadReplacesShapes(const char* pluginID)
 TEST(NodePresets, RotoLoadReplacesShapes)
 {
     // Roto shapes are backed by OpenFX nodes (see RotoDrawableItem::createNodes())
-    if ( skipIfMissing(PLUGINID_OFX_ROTO) || skipIfMissing(PLUGINID_OFX_MERGE) ) {
+    if ( !NatronTest::requirePlugins({ PLUGINID_OFX_ROTO, PLUGINID_OFX_MERGE }, "openfx-misc") ) {
         return;
     }
     checkRotoLoadReplacesShapes(PLUGINID_NATRON_ROTO);
@@ -196,7 +172,7 @@ TEST(NodePresets, RotoLoadReplacesShapes)
 
 TEST(NodePresets, RotoPaintLoadReplacesShapes)
 {
-    if ( skipIfMissing(PLUGINID_OFX_ROTO) || skipIfMissing(PLUGINID_OFX_MERGE) ) {
+    if ( !NatronTest::requirePlugins({ PLUGINID_OFX_ROTO, PLUGINID_OFX_MERGE }, "openfx-misc") ) {
         return;
     }
     checkRotoLoadReplacesShapes(PLUGINID_NATRON_ROTOPAINT);
@@ -205,7 +181,7 @@ TEST(NodePresets, RotoPaintLoadReplacesShapes)
 TEST(NodePresets, TrackerLoadReplacesTracks)
 {
     // The Tracker node creates internal Transform and CornerPin nodes
-    if ( skipIfMissing(PLUGINID_OFX_TRANSFORM) || skipIfMissing(PLUGINID_OFX_CORNERPIN) ) {
+    if ( !NatronTest::requirePlugins({ PLUGINID_OFX_TRANSFORM, PLUGINID_OFX_CORNERPIN }, "openfx-misc") ) {
         return;
     }
     AppInstancePtr app = appPTR->getTopLevelInstance();
@@ -250,13 +226,54 @@ TEST(NodePresets, TrackerLoadReplacesTracks)
     node->destroyNode(true /*blockingDestroy*/, false /*autoReconnect*/);
 }
 
+// A pattern-matching track (the Tracker's "usePatternMatching") creates an internal TrackerPM node, which is
+// obsolete (kOfxImageEffectPluginPropObsolete) and so not user-creatable: its creation was refused, and creating
+// or loading such a track threw (#1513).
+// The parameter exists only in DEBUG builds (NATRON_TRACKER_ENABLE_TRACKER_PM in Engine/TrackerContextPrivate.h);
+// the others make the track as Tracker.createTrack(True) does, which crashed them (#1949).
+TEST(NodePresets, TrackerLoadPatternMatchingTracks)
+{
+    if ( !NatronTest::requirePlugins({ PLUGINID_OFX_TRANSFORM, PLUGINID_OFX_CORNERPIN, PLUGINID_OFX_TRACKERPM }, "openfx-misc") ) {
+        return;
+    }
+    AppInstancePtr app = appPTR->getTopLevelInstance();
+    CreateNodeArgs args( PLUGINID_NATRON_TRACKER, app->getProject() );
+    NatronTest::NodeScope nodes;
+    NodePtr node = nodes.add( app->createNode(args) );
+    ASSERT_TRUE( bool(node) );
+    TrackerContextPtr context = node->getTrackerContext();
+    ASSERT_TRUE( bool(context) );
+#ifdef DEBUG
+    KnobBoolPtr usePM = std::dynamic_pointer_cast<KnobBool>( node->getKnobByName("usePatternMatching") );
+    ASSERT_TRUE( bool(usePM) );
+    usePM->setValue(true);
+    ASSERT_TRUE( context->isTrackerPMEnabled() );
+
+    TrackMarkerPtr track = context->createMarker();
+#else
+    TrackMarkerPtr track = context->createMarker(true);
+#endif
+    ASSERT_TRUE( bool(track) );
+    EXPECT_TRUE( dynamic_cast<TrackMarkerPM*>( track.get() ) != NULL );
+    const std::list<std::string> names( 1, track->getScriptName_mt_safe() );
+    NodeSerializationPtr saved = std::make_shared<NodeSerialization>(node);
+
+    // load it, as a project with that track does
+    node->loadKnobs(*saved);
+    EXPECT_EQ( names, trackNames(context) );
+    std::vector<TrackMarkerPtr> markers;
+    context->getAllMarkers(&markers);
+    ASSERT_EQ( 1u, markers.size() );
+    EXPECT_TRUE( dynamic_cast<TrackMarkerPM*>( markers[0].get() ) != NULL );
+}
+
 // A PyPlug script makes a shape on a Roto node inside the PyPlug; the project saved the node with that
 // shape. When the project is loaded, the script runs again (the node gets its shape), then the node is
 // restored from the project with Node::loadKnobs(): the node must have the shape once, and Python must
 // see it.
 TEST(NodePresets, ScriptMadeRotoRestoredFromProject)
 {
-    if ( skipIfMissing(PLUGINID_OFX_ROTO) || skipIfMissing(PLUGINID_OFX_MERGE) ) {
+    if ( !NatronTest::requirePlugins({ PLUGINID_OFX_ROTO, PLUGINID_OFX_MERGE }, "openfx-misc") ) {
         return;
     }
     AppInstancePtr app = appPTR->getTopLevelInstance();

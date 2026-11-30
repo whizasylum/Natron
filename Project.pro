@@ -25,14 +25,8 @@ TEMPLATE = subdirs
 # will be removed in a future release (first on RB-2.7, see #1181).
 warning("The qmake build of Natron is deprecated and will be removed in a future release. On RB-2.6, the release scripts in tools/jenkins use it only with NATRON_BUILD_SYSTEM=qmake (they build with CMake by default). For your own builds, use CMake: see INSTALL_LINUX.md, INSTALL_MACOS.md, INSTALL_WINDOWS.md or INSTALL_FREEBSD.md, and the Maintainer Guide (Documentation/source/maintainers/building.rst).")
 
-CONFIG(enable-breakpad) {
-    include(breakpadpro.pri)
-}
-
 SUBDIRS += \
     HostSupport \
-    gflags \
-    glog \
     ceres \
     libmv \
     openMVG \
@@ -48,8 +42,6 @@ SUBDIRS += \
     App
 
 # where to find the sub projects - give the folders
-gflags.subdir      = libs/gflags
-glog.subdir        = libs/glog
 ceres.subdir       = libs/ceres
 libmv.subdir       = libs/libmv
 openMVG.subdir     = libs/openMVG
@@ -59,9 +51,7 @@ libtess.subdir     = libs/libtess
 NatronTestPlugin.subdir = Tests/OfxTestPlugin
 
 # what subproject depends on others
-glog.depends = gflags
-ceres.depends = glog gflags
-libmv.depends = gflags ceres
+libmv.depends = ceres
 openMVG.depends = ceres
 Engine.depends = libmv openMVG HostSupport libtess ceres md4c
 Renderer.depends = Engine

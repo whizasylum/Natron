@@ -28,6 +28,8 @@
 
 #include "Global/Macros.h"
 
+#include <utility>
+
 #include <QFutureWatcher>
 #include <QtConcurrentRun>
 #include <QPointF>
@@ -142,7 +144,7 @@
 
 #define kTrackerUIParamMagWindowSize "magWindowSize"
 #define kTrackerUIParamMagWindowSizeLabel "Mag. Window Size"
-#define kTrackerUIParamMagWindowSizeHint "The size of the selected track magnification winow in pixels"
+#define kTrackerUIParamMagWindowSizeHint "The size of the selected track magnification window in pixels"
 
 // Right click menu
 #define kTrackerUIParamRightClickMenu kNatronOfxParamRightClickMenu
@@ -179,7 +181,7 @@
 
 #define kTrackerUIParamTrackRangeDialogStep "frameStep"
 #define kTrackerUIParamTrackRangeDialogStepLabel "Step"
-#define kTrackerUIParamTrackRangeDialogStepHint "The number of frames to increment on the timeline after each successful tracks. If Last Frame is lesser than First Frame, you may specify a negative frame step."
+#define kTrackerUIParamTrackRangeDialogStepHint "The number of frames to increment on the timeline after each successful track. If Last Frame is less than First Frame, you may specify a negative frame step."
 
 #define kTrackerUIParamTrackRangeDialogOkButton "okButton"
 #define kTrackerUIParamTrackRangeDialogOkButtonLabel "Ok"
@@ -385,6 +387,21 @@ public:
     ~TrackerNodeInteract();
 
     TrackerContextPtr getContext() const;
+
+    /**
+     * @brief The viewer showing the Tracker's overlay, or NULL if there is none (NatronRenderer, Python scripts)
+     **/
+    ViewerInstance* getViewer() const;
+
+    /**
+     * @brief The first and last frames of the viewer's frame range, or of the project's without a viewer
+     **/
+    std::pair<int, int> getFrameRange() const;
+
+    /**
+     * @brief The current frame of the viewer's timeline, or of the project's without a viewer
+     **/
+    int getCurrentFrame() const;
 
     void onAddTrackClicked(bool clicked);
 

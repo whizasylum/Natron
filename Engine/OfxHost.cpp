@@ -27,6 +27,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <optional>
 #include <cstdarg>
 #include <cstdint> // std::uint64_t
 #include <memory>
@@ -37,6 +38,9 @@
 #include <algorithm> // transform, min, max
 #include <string>
 #include <cstring> // for std::memcpy, std::memset, std::strcmp
+#include <set>
+#include <utility> // pair
+#include <vector>
 
 CLANG_DIAG_OFF(deprecated)
 CLANG_DIAG_OFF(uninitialized)
@@ -45,6 +49,7 @@ CLANG_DIAG_OFF(deprecated-register) //'register' storage class specifier is depr
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QMutex>
 #include <QThreadPool>
 #include <QCoreApplication>
@@ -102,6 +107,8 @@ CLANG_DIAG_ON(unknown-pragmas)
 
 #include "Engine/AppInstance.h"
 #include "Engine/AppManager.h"
+#include "Engine/GPUContextPool.h"
+#include "Engine/ParallelRenderArgs.h"
 #include "Engine/CreateNodeArgs.h"
 #include "Engine/KnobTypes.h"
 #include "Engine/LibraryBinary.h"
@@ -166,10 +173,6 @@ struct OfxHostPrivate
     OFX::Host::ImageEffect::PluginCachePtr imageEffectPluginCache;
     std::shared_ptr<TLSHolder<OfxHost::OfxHostTLSData> > tlsData;
 
-#ifdef MULTI_THREAD_SUITE_USES_THREAD_SAFE_MUTEX_ALLOCATION
-    std::list<OfxSuiteMutex*> pluginsMutexes;
-    QMutex* pluginsMutexesLock; //<protects _pluginsMutexes
-#endif
     // The state of the plug-in loading that the host name hook (getStringProperty(kOfxPropName)) reads.
     // Only the thread that loads plug-ins (loadingThread) writes and reads the members below: the scan
     // (loadOFXPlugins(), loadingStatus(), loadingBinary()), or getPluginContextAndDescribe(), under
@@ -192,6 +195,7 @@ struct OfxHostPrivate
     QMutex describeMutex;
     std::atomic<QThread*> describeThread; // the thread that holds describeMutex, or NULL
     std::atomic<bool> pluginsUnloaded; // unloadPlugins() was called
+    QStringList bundlesPyPlugsPaths; // see getBundlesPyPlugsPaths(): written by loadOFXPlugins() only
 
     void clearLoadingState()
     {
@@ -206,10 +210,6 @@ struct OfxHostPrivate
     OfxHostPrivate()
         : imageEffectPluginCache()
         , tlsData( new TLSHolder<OfxHost::OfxHostTLSData>() )
-#ifdef MULTI_THREAD_SUITE_USES_THREAD_SAFE_MUTEX_ALLOCATION
-        , pluginsMutexes()
-        , pluginsMutexesLock(0)
-#endif
         , loadingThread(nullptr)
         , loadingPluginID()
         , loadingPluginVersionMajor(0)
@@ -219,6 +219,7 @@ struct OfxHostPrivate
         , describeMutex()
         , describeThread(nullptr)
         , pluginsUnloaded(false)
+        , bundlesPyPlugsPaths()
     {
     }
 };
@@ -238,10 +239,6 @@ OfxHost::~OfxHost()
 {
     //Clean up, to be polite.
     unloadPlugins();
-
-#ifdef MULTI_THREAD_SUITE_USES_THREAD_SAFE_MUTEX_ALLOCATION
-    delete _imp->pluginsMutexesLock;
-#endif
 }
 
 OfxHost::OfxHostDataTLSPtr
@@ -262,7 +259,7 @@ OfxHost::setProperties()
     /* Known OpenFX host names:
        uk.co.thefoundry.nuke
        com.eyeonline.Fusion
-       com.sonycreativesoftware.vegas
+       com.vegascreativesoftware.vegas (VEGAS Pro 19 and later; com.sonycreativesoftware.vegas before)
        Autodesk Toxik
        Assimilator
        Dustbuster
@@ -307,9 +304,10 @@ OfxHost::setProperties()
     _properties.setStringProperty(kOfxPropLabel, NATRON_APPLICATION_NAME); // "nuke" //< use this to pass for nuke
     // OpenFX API v1.5 (1.5.1). The 1.5 features are opt-ins that each have their own host property or
     // suite, so plug-ins must not rely on the version number alone. Natron supports the DrawSuite
-    // (supportsDrawSuite()) and Bytes params (kOfxHostSupportHostPropSupportsBytes, below); HostSupport
-    // declares the others (colour management, StrChoice params, CUDA/Metal/OpenCL render...) as
-    // "not supported" until Natron implements them.
+    // (supportsDrawSuite()), Bytes params (kOfxHostSupportHostPropSupportsBytes, below), StrChoice params
+    // (kOfxParamHostPropSupportsStrChoice, below) and the display order of choices (kOfxParamPropChoiceOrder,
+    // which has no host property); HostSupport declares the others (colour management, CUDA/Metal/OpenCL
+    // render...) as "not supported" until Natron implements them.
     _properties.setIntProperty(kOfxPropAPIVersion, 1, 0);
     _properties.setIntProperty(kOfxPropAPIVersion, 5, 1);
     _properties.setIntProperty(kOfxPropVersion, NATRON_VERSION_MAJOR, 0);
@@ -362,6 +360,10 @@ OfxHost::setProperties()
     // OFX 1.5 Bytes params (OfxBytesInstance). The standard has no host property for them (plug-ins learn
     // that a host doesn't support them from paramDefine): this HostSupport property lets paramDefine accept them.
     _properties.setIntProperty(kOfxHostSupportHostPropSupportsBytes, 1);
+    // OFX 1.5 StrChoice params (OfxStrChoiceInstance, a KnobChoice whose value is the enum of the option). They
+    // don't animate: their keyframes would hold option indices, which change when the plug-in reorders them.
+    _properties.setIntProperty(kOfxParamHostPropSupportsStrChoice, 1);
+    _properties.setIntProperty(kOfxParamHostPropSupportsStrChoiceAnimation, 0);
     _properties.setPointerProperty(kOfxPropHostOSHandle, NULL);
     _properties.setIntProperty(kOfxParamHostPropSupportsParametricAnimation, 0);
 
@@ -371,13 +373,13 @@ OfxHost::setProperties()
     _properties.setIntProperty(kOfxParamHostPropPageRowColumnCount, 0, 1 );
     _properties.setIntProperty(kOfxImageEffectInstancePropSequentialRender, 2); // OFX 1.2
 #ifdef OFX_SUPPORTS_OPENGLRENDER
-    // all host properties should be static and not depend on the settings, or the plugin cache may be wrong
-    _properties.setStringProperty(kOfxImageEffectPropOpenGLRenderSupported, "true"); // OFX 1.3
-    //if (appPTR->getCurrentSettings()->isOpenGLRenderingEnabled()) {
-    //    _properties.setStringProperty(kOfxImageEffectPropOpenGLRenderSupported, "true"); // OFX 1.3
-    //} else {
-    //    _properties.setStringProperty(kOfxImageEffectPropOpenGLRenderSupported, "false"); // OFX 1.3
-    //}
+    // "true" only if the startup probe found an OpenGL renderer (before the plug-in scan): then a plug-in that needs
+    // OpenGL fails kOfxActionDescribe ("Effects that cannot run without OpenGL support should examine this in
+    // kOfxActionDescribe action and return a kOfxStatErrMissingHostFeature status flag if it is not set to "true"",
+    // ofxGPURender.h). It doesn't depend on the settings: the plug-in cache, which keeps the descriptions, has one
+    // file per value (getCacheFilePath()).
+    _properties.setStringProperty( kOfxImageEffectPropOpenGLRenderSupported,
+                                   appPTR->hasOpenGLForRequirements(eOpenGLRequirementsTypeRendering) ? "true" : "false" ); // OFX 1.3
 #endif
     _properties.setIntProperty(kOfxImageEffectPropRenderQualityDraft, 1); // OFX 1.4
     _properties.setStringProperty(kOfxImageEffectHostPropNativeOrigin, kOfxHostNativeOriginBottomLeft); // OFX 1.4
@@ -436,7 +438,8 @@ bool
 OfxHost::isPluginObsolete(const OFX::Host::Property::Set& descriptorProps)
 {
     // kOfxImageEffectPluginPropObsolete: "available for use in old projects but not offered to users for
-    // new use", which is what Natron does with these plug-ins (see Plugin::getIsUserCreatable()).
+    // new use", which is what Natron does with these plug-ins: they are disabled by default
+    // (Plugin::isActivated(), see Plugin::getIsUserCreatable()), and the user may enable them (#171).
     // HostSupport declares it, with a default of 0, on every image effect descriptor, including the
     // ones loaded from the plug-in cache.
     return descriptorProps.getIntProperty(kOfxImageEffectPluginPropObsolete) != 0;
@@ -630,11 +633,22 @@ OfxHost::vmessage(const char* msgtype,
     } else if (type == kOfxMessageMessage) {
         Dialogs::informationDialog(NATRON_APPLICATION_NAME, message);
     } else if (type == kOfxMessageQuestion) {
-        if (Dialogs::questionDialog(NATRON_APPLICATION_NAME, message, false) == eStandardButtonYes) {
-            return kOfxStatReplyYes;
-        } else {
-            return kOfxStatReplyNo;
+        // As for a question posted on an effect (OfxImageEffectInstance::vmessage(), Node::question()): the user's
+        // reply, or an error if nobody can answer: in background mode or before the first project window (where
+        // Dialogs::questionDialog() answers yes, e.g. during the plug-in scan), or from another thread. "It is an
+        // error to post a question message if the plugin is not in an interactive session" (ofxMessage.h).
+        if ( appPTR->isBackground() || ( QThread::currentThread() != qApp->thread() ) || !appPTR->getTopLevelInstance() ) {
+            // as Node::question(): say which question was not asked
+            const QString notAsked = QString::fromUtf8("Question not asked (nobody can answer it): %1").arg( QString::fromUtf8( message.c_str() ) );
+            appPTR->writeToErrorLog_mt_safe( QString::fromUtf8(NATRON_APPLICATION_NAME), QDateTime::currentDateTime(), notAsked );
+            if ( appPTR->isBackground() ) {
+                std::cerr << notAsked.toStdString() << std::endl;
+            }
+
+            return kOfxStatFailed;
         }
+        // as Node::question(): any reply but yes (no, the dialog dismissed) is no
+        return Dialogs::questionDialog(NATRON_APPLICATION_NAME, message, false) == eStandardButtonYes ? kOfxStatReplyYes : kOfxStatReplyNo;
     } else {
         // not one of the kOfxMessage* types: "kOfxStatFailed - if the message could not be posted for
         // some reason" (ofxMessage.h)
@@ -764,7 +778,12 @@ OfxHost::getPluginContextAndDescribe(OFX::Host::ImageEffect::ImageEffectPlugin* 
     }
 
     if (!pluginHandle) {
-        throw std::runtime_error( tr("Error: Description (kOfxActionLoad and kOfxActionDescribe) failed while loading %1.")
+        // NULL also if the binary can't be loaded, refuses this host (OfxSetHost), or no longer has this
+        // plug-in: a stale plug-in cache (the binary's plug-ins changed, but not its mtime and size)
+        throw std::runtime_error( tr("Error: %1 could not be loaded. Its binary could not be loaded, refused this host, "
+                                     "or no longer has this plug-in (then the OpenFX plug-in cache is stale: use "
+                                     "Cache > Clear Plug-ins Load Cache and restart, or launch with --clear-openfx-cache), "
+                                     "or its description (kOfxActionLoad and kOfxActionDescribe) failed.")
                                   .arg( QString::fromUtf8( plugin->getIdentifier().c_str() ) ).toStdString() );
     }
     assert(pluginHandle->getOfxPlugin() && pluginHandle->getOfxPlugin()->mainEntry);
@@ -890,10 +909,14 @@ static QString
 getCacheFilePath()
 {
     QString ofxCachePath = getOFXCacheDirPath() + QLatin1Char('/');
+    // the plug-ins are described with or without OpenGL rendering (kOfxImageEffectPropOpenGLRenderSupported, see
+    // setProperties()): one cache per case, e.g. when the GPU is gone
     QString ofxCacheFilePath = ofxCachePath + QString::fromUtf8("OFXCache_") +
                                QString::fromUtf8(NATRON_VERSION_STRING) + QString::fromUtf8("_") +
                                QString::fromUtf8(NATRON_DEVELOPMENT_STATUS) + QString::fromUtf8("_") +
-                               QString::number(NATRON_BUILD_NUMBER) + QString::fromUtf8(".xml");
+                               QString::number(NATRON_BUILD_NUMBER) +
+                               ( appPTR->hasOpenGLForRequirements(eOpenGLRequirementsTypeRendering) ? QString() : QString::fromUtf8("_nogl") ) +
+                               QString::fromUtf8(".xml");
 
     return ofxCacheFilePath;
 }
@@ -1082,6 +1105,8 @@ OfxHost::loadOFXPlugins(IOPluginsMap* readersMap,
         _imp->imageEffectPluginCache->getPluginsByIDMajor();
 
 
+    // the bundles of the plug-ins registered below, for getBundlesPyPlugsPaths()
+    std::list<std::string> loadedBundlePaths;
     for (PMap::const_iterator it = ofxPlugins.begin();
          it != ofxPlugins.end(); ++it) {
         OFX::Host::ImageEffect::ImageEffectPlugin* p = it->second;
@@ -1110,9 +1135,8 @@ OfxHost::loadOFXPlugins(IOPluginsMap* readersMap,
         std::string openfxId = p->getIdentifier();
         const std::string & grouping = p->getDescriptor().getPluginGrouping();
         const std::string & bundlePath = p->getBinary()->getBundlePath();
-        std::string pluginLabel = OfxEffectInstance::makePluginLabel( p->getDescriptor().getShortLabel(),
-                                                                      p->getDescriptor().getLabel(),
-                                                                      p->getDescriptor().getLongLabel() );
+        loadedBundlePaths.push_back(bundlePath);
+        std::string pluginLabel = OfxEffectInstance::makePluginLabel( openfxId, p->getDescriptor() );
         QStringList groups = OfxEffectInstance::makePluginGrouping(p->getIdentifier(),
                                                                    p->getVersionMajor(), p->getVersionMinor(),
                                                                    pluginLabel, grouping);
@@ -1229,8 +1253,57 @@ OfxHost::loadOFXPlugins(IOPluginsMap* readersMap,
             }
         }
     }
+    _imp->bundlesPyPlugsPaths = makeBundlesPyPlugsPaths(pluginCache->getPluginPath(), loadedBundlePaths);
+    qDebug() << "Load OFX Plugins: PyPlugs directories of the bundles" << _imp->bundlesPyPlugsPaths;
     qDebug() << "Load OFX Plugins... done!";
 } // loadOFXPlugins
+
+const QStringList&
+OfxHost::getBundlesPyPlugsPaths() const
+{
+    return _imp->bundlesPyPlugsPaths;
+}
+
+QStringList
+OfxHost::makeBundlesPyPlugsPaths(const std::list<std::string>& pluginSearchPath,
+                                 const std::list<std::string>& bundlePaths)
+{
+    // the first entry of the search path that contains each bundle (HostSupport scans the entries recursively),
+    // or pluginSearchPath.size() for a bundle that is in none of them
+    std::vector<QString> searchDirs;
+    for (std::list<std::string>::const_iterator it = pluginSearchPath.begin(); it != pluginSearchPath.end(); ++it) {
+        QString dir = QDir::cleanPath( QString::fromUtf8( it->c_str() ) );
+        if ( !dir.endsWith( QLatin1Char('/') ) ) {
+            dir += QLatin1Char('/');
+        }
+        searchDirs.push_back(dir);
+    }
+    std::vector<std::pair<std::size_t, QString> > found; // (search path entry, PyPlugs directory), in bundlePaths order
+    std::set<QString> seenBundles; // a bundle comes once per plug-in
+    for (std::list<std::string>::const_iterator it = bundlePaths.begin(); it != bundlePaths.end(); ++it) {
+        const QString bundle = QDir::cleanPath( QString::fromUtf8( it->c_str() ) );
+        if ( !seenBundles.insert(bundle).second ) {
+            continue;
+        }
+        const QString pyPlugsDir = bundle + QString::fromUtf8("/Contents/Resources/PyPlugs");
+        if ( !QFileInfo(pyPlugsDir).isDir() ) {
+            continue;
+        }
+        std::size_t entry = 0;
+        while ( entry < searchDirs.size() && !bundle.startsWith(searchDirs[entry]) ) {
+            ++entry;
+        }
+        found.push_back( std::make_pair(entry, pyPlugsDir) );
+    }
+    std::stable_sort( found.begin(), found.end(),
+                      [](const std::pair<std::size_t, QString>& a, const std::pair<std::size_t, QString>& b) { return a.first < b.first; } );
+    QStringList ret;
+    for (std::size_t i = 0; i < found.size(); ++i) {
+        ret.push_back(found[i].second);
+    }
+
+    return ret;
+}
 
 void
 OfxHost::writeOFXCache()
@@ -1520,6 +1593,8 @@ threadFunctionWrapper(OfxThreadFunctionV1 func,
         boost_adaptbx::floating_point::exception_trapping trap(0);
 #endif
         SpawnedThreadEffect_RAII spawnedEffect(tls, effect);
+        // what the thread function renders (clipGetImage) is on the CPU (#1927)
+        const OpenGLParallelWork parallelWork;
         func(threadIndex, threadMax, customArg);
     } catch (const std::bad_alloc & ba) {
         ret =  kOfxStatErrMemory;
@@ -1640,7 +1715,18 @@ OfxHost::multiThread(OfxThreadFunctionV1 func,
     // "nThreads can be more than the value returned by multiThreadNumCPUs, however
     // the threads will be limited to the number of CPUs returned by multiThreadNumCPUs."
 
-    if ( (nThreads == 1) || (maxConcurrentThread <= 1) || (appPTR->getCurrentSettings()->getNumberOfThreads() == -1) ) {
+    // A plug-in that needs OpenGL upstream of the effect in the frame: only the frame's thread may render it, so the
+    // thread functions run on this thread, and what they render may use OpenGL (#1927). One thread function then,
+    // with nThreads 1 (#2131): "Each thread will call 'func' passing in the index of the thread and the number of
+    // threads actually launched", and "the threads will be limited to the number of CPUs returned by
+    // multiThreadNumCPUs" (ofxMultiThread.h, OFX 1.5.1), which gives 1 then. Thread functions that wait for each
+    // other (a barrier) would never return if they ran one after the other.
+    const bool upstreamNeedsOpenGL = callerUpstreamNeedsOpenGL();
+    if (upstreamNeedsOpenGL) {
+        nThreads = 1;
+    }
+
+    if ( upstreamNeedsOpenGL || (nThreads == 1) || (maxConcurrentThread <= 1) || (appPTR->getCurrentSettings()->getNumberOfThreads() == -1) ) {
         // Run the thread functions one after the other in the calling thread. Inside func(i, ...),
         // multiThreadIndex() must give i ("the same as the threadIndex argument passed to the
         // OfxThreadFunctionV1", ofxMultiThread.h) and multiThreadIsSpawnedThread() 1, as in the
@@ -1650,6 +1736,11 @@ OfxHost::multiThread(OfxThreadFunctionV1 func,
             tls->threadIndexes.push_back( (int)i );
             OfxStatus stat = kOfxStatOK;
             try {
+                // as in the spawned threads, the CPU, unless OpenGL is needed upstream (see above)
+                std::optional<OpenGLParallelWork> parallelWork;
+                if (!upstreamNeedsOpenGL) {
+                    parallelWork.emplace();
+                }
                 func(i, nThreads, customArg);
             } catch (const std::bad_alloc &) {
                 stat = kOfxStatErrMemory;
@@ -1664,6 +1755,10 @@ OfxHost::multiThread(OfxThreadFunctionV1 func,
 
         return kOfxStatOK;
     }
+
+    // The thread functions may need the GIL (e.g. to evaluate a Python expression of a parameter): don't hold it
+    // while waiting for them, e.g. in kOfxActionInstanceChanged triggered by a Python script (#1653).
+    PythonGILUnlocker gilUnlocker;
 
     QThread* spawnerThread = QThread::currentThread();
     // the effect whose action called multiThread(), for the thread functions (see SpawnedThreadEffect_RAII)
@@ -1742,6 +1837,16 @@ OfxHost::multiThread(OfxThreadFunctionV1 func,
     return kOfxStatOK;
 } // multiThread
 
+bool
+OfxHost::callerUpstreamNeedsOpenGL() const
+{
+    OfxImageEffectInstance* caller = _imp->tlsData->getOrCreateTLSData()->effectCallingMainEntry();
+    OfxEffectInstancePtr callerEffect = caller ? caller->getOfxEffectInstance() : OfxEffectInstancePtr();
+    ParallelRenderArgsPtr frameArgs = callerEffect ? callerEffect->getParallelRenderArgsTLS() : ParallelRenderArgsPtr();
+
+    return frameArgs && frameArgs->upstreamNeedsOpenGL;
+}
+
 // Function which indicates the number of CPUs available for SMP processing
 //  This value may be less than the actual number of CPUs on a machine, as the host may reserve other CPUs for itself.
 // http://openfx.sourceforge.net/Documentation/1.3/ofxProgrammingReference.html#OfxMultiThreadSuiteV1_multiThreadNumCPUs
@@ -1755,16 +1860,15 @@ OfxHost::multiThreadNumCPUS(unsigned int *nCPUs) const
     int nThreadsToRender, nThreadsPerEffect;
     appPTR->getNThreadsSettings(&nThreadsToRender, &nThreadsPerEffect);
 
-    if (nThreadsToRender == -1) {
+    if ( (nThreadsToRender == -1) || callerUpstreamNeedsOpenGL() ) {
+        // (multiThread() runs one thread function, on the calling thread, when a plug-in upstream needs OpenGL, #2131)
         *nCPUs = 1;
     } else {
         // activeThreadCount may be negative (for example if releaseThread() is called)
         int activeThreadsCount = QThreadPool::globalInstance()->activeThreadCount();
 
         // Add the number of threads already running by the multiThreadSuite + parallel renders
-#ifndef NATRON_PLAYBACK_USES_THREAD_POOL
         activeThreadsCount += appPTR->getNRunningThreads();
-#endif
 
         // Clamp to 0
         activeThreadsCount = std::max( 0, activeThreadsCount);
@@ -1852,12 +1956,6 @@ OfxHost::mutexCreate(OfxMutexHandle *mutex,
             m->mutex.lock();
         }
         *mutex = (OfxMutexHandle)(m);
-#ifdef MULTI_THREAD_SUITE_USES_THREAD_SAFE_MUTEX_ALLOCATION
-        {
-            QMutexLocker l(_pluginsMutexesLock);
-            _pluginsMutexes.push_back(m);
-        }
-#endif
 
         return kOfxStatOK;
     } catch (std::bad_alloc&) {
@@ -1887,20 +1985,9 @@ OfxHost::mutexDestroy(const OfxMutexHandle mutex)
     }
     // suite functions should not throw
     try {
-#ifdef MULTI_THREAD_SUITE_USES_THREAD_SAFE_MUTEX_ALLOCATION
-        {
-            QMutexLocker l(_pluginsMutexesLock);
-            std::list<OfxSuiteMutex*>::iterator found = std::find(_pluginsMutexes.begin(), _pluginsMutexes.end(), m);
-            if ( found != _pluginsMutexes.end() ) {
-                delete *found;
-                _pluginsMutexes.erase(found);
-            }
-        }
-#else
         // mutexCreate() allocates an OfxSuiteMutex, whose QRecursiveMutex is destroyed as one (in Qt6 it
         // does not derive from QMutex)
         delete m;
-#endif
 
         return kOfxStatOK;
     } catch (std::bad_alloc&) {
@@ -1931,7 +2018,16 @@ OfxHost::mutexLock(const OfxMutexHandle mutex)
     }
     // suite functions should not throw
     try {
-        m->mutex.lock();
+        // Lock order: a suite mutex before the Python GIL. This thread may hold the GIL (an action called from
+        // Python, e.g. kOfxActionInstanceChanged after a param.set() in a script), and the thread that holds the
+        // mutex may need the GIL before it unlocks it (a Python expression read in a render): never wait for the
+        // mutex with the GIL held (#1862). The GIL is taken again once the mutex is locked. The OFX API locks and
+        // unlocks in separate calls, so no RAII lock is possible here (CP.20,
+        // https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#rconc-raii).
+        if ( !m->mutex.tryLock() ) {
+            PythonGILUnlocker gilUnlocker; // if this thread holds the GIL
+            m->mutex.lock();
+        }
 
         return kOfxStatOK;
     } catch (std::bad_alloc&) {
@@ -2023,24 +2119,38 @@ OfxHost::requestDialog(OfxImageEffectHandle instance,
                        void* instanceData)
 {
     Q_UNUSED(inArgs);
-    OfxImageEffectInstance *effectInstance = NULL;
-    if (instance) {
-        OFX::Host::ImageEffect::Base *effectBase = reinterpret_cast<OFX::Host::ImageEffect::Base*>(instance);
-        effectInstance = dynamic_cast<OfxImageEffectInstance*>(effectBase);
-    } else {
-        // A NULL instance handle (OfxDialogSuiteV2 with a NULL handle; HostSupport also passes NULL for
-        // OfxDialogSuiteV1, which is not compiled in: OFX_SUPPORTS_DIALOG_V1 is not defined): the effect is the
-        // one whose action runs on the requesting thread. It must be found here, on that thread: the request is
-        // queued to the main thread, where another effect's action, or none, may be running (#1497).
-        effectInstance = _imp->tlsData->getOrCreateTLSData()->effectCallingMainEntry();
-    }
-    if (!effectInstance) {
-        // ofxDialog.h: "kOfxStatFailed - The host has no provision for this or can not deal with it currently."
+    // suite functions should not throw
+    try {
+        OfxImageEffectInstance *effectInstance = NULL;
+        if (instance) {
+            // the same check as HostSupport's effectHandleToInstance(): ImageEffect::Base has no magic number
+            OFX::Host::ImageEffect::Base *effectBase = reinterpret_cast<OFX::Host::ImageEffect::Base*>(instance);
+            effectInstance = dynamic_cast<OfxImageEffectInstance*>(effectBase);
+        } else {
+            // A NULL instance handle (OfxDialogSuiteV2 with a NULL handle; HostSupport also passes NULL for
+            // OfxDialogSuiteV1, which is not compiled in: OFX_SUPPORTS_DIALOG_V1 is not defined): the effect is the
+            // one whose action runs on the requesting thread. It must be found here, on that thread: the request is
+            // queued to the main thread, where another effect's action, or none, may be running (#1497).
+            effectInstance = _imp->tlsData->getOrCreateTLSData()->effectCallingMainEntry();
+        }
+        const OfxEffectInstancePtr effect = effectInstance ? effectInstance->getOfxEffectInstance() : OfxEffectInstancePtr();
+        if (!effect) {
+            // ofxDialog.h: "kOfxStatFailed - The host has no provision for this or can not deal with it currently."
+            return kOfxStatFailed;
+        }
+        appPTR->requestOFXDIalogOnMainThread(effect, instanceData);
+
+        return kOfxStatOK;
+    } catch (const std::exception & e) {
+        // ofxDialog.h lists only kOfxStatOK and kOfxStatFailed, also for std::bad_alloc
+        qDebug() << "requestDialog(): " << e.what();
+
+        return kOfxStatFailed;
+    } catch (...) {
+        qDebug() << "requestDialog(): unknown error.";
+
         return kOfxStatFailed;
     }
-    appPTR->requestOFXDIalogOnMainThread(effectInstance, instanceData);
-
-    return kOfxStatOK;
 }
 
 /// @see OfxDialogSuiteV1.NotifyRedrawPending()

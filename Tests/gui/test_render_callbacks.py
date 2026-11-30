@@ -6,18 +6,13 @@ import os
 import shutil
 import tempfile
 
-import NatronGuiTest
 from natrontest import *
 
-from run_gui_smoke_test import writePNG
+import natronrunner
 
-if not os.environ.get("OCIO"):
-    # the Write node fails without an OCIO config ("Invalid OCIO config")
-    NatronGuiTest.skip("OCIO is not set to an OpenColorIO config")
-ids = natron.getPluginIDs()
-for pluginID in ("fr.inria.openfx.ReadPNG", "fr.inria.openfx.WritePNG"):
-    if not any(i.startswith(pluginID) for i in ids):
-        NatronGuiTest.skip("plug-in %s not found (OFX_PLUGIN_PATH=%s)" % (pluginID, os.environ.get("OFX_PLUGIN_PATH", "")))
+require_ocio()
+require_plugin("fr.inria.openfx.ReadPNG")
+require_plugin("fr.inria.openfx.WritePNG")
 
 calls = []
 
@@ -36,10 +31,10 @@ __main__.renderCallbacksAfterFrame = afterFrame
 
 outDir = tempfile.mkdtemp(prefix="natron-render-callbacks-")
 try:
-    # The Render button of a Write node renders the project frame range in the GUI, even with the
-    # manual frame range of the Write node (not what this test checks): use the same range.
-    app.getProjectParam("frameRange").set(1, 3)
-    writePNG(os.path.join(outDir, "input.png"), 64, 48)
+    # The project frame range is not the one of the Write node: the Render button renders the Manual
+    # frame range of the Write node, set before its file name (#1574).
+    app.getProjectParam("frameRange").set(1, 5)
+    natronrunner.write_png(os.path.join(outDir, "input.png"), 64, 48)
     read = app.createNode("fr.inria.built-in.Read")
     read.getParam("filename").set(os.path.join(outDir, "input.png"))
     write = app.createNode("fr.inria.built-in.Write")
@@ -57,6 +52,11 @@ try:
     for mode in ("button", "apprender"):
         del calls[:]
         write.getParam("filename").set(os.path.join(outDir, mode + "_###.png"))
+        # the first file name creates the encoder (WritePNG), which used to reset the frame range (#1574)
+        frameRange = tuple(write.getParam(p).get() for p in ("frameRange", "firstFrame", "lastFrame"))
+        check(frameRange == (2, 1, 3), "%s: the frame range of the Write node after setting its file name is %r" % (mode, frameRange))
+        check(write.getParam("firstFrame").getIsVisible() and write.getParam("lastFrame").getIsVisible(),
+              "%s: First/Last Frame are hidden with a Manual frame range" % mode)
         if mode == "button":
             write.getParam("startRender").trigger()
         else:

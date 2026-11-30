@@ -26,8 +26,11 @@
 #include "PyRoto.h"
 
 #include <cassert>
+#include <iterator> // advance
 #include <stdexcept>
+#include <string>
 
+#include "Engine/AppInstance.h"
 #include "Engine/Bezier.h"
 #include "Engine/BezierCP.h"
 #include "Engine/EffectInstance.h"
@@ -36,6 +39,7 @@
 #include "Engine/Node.h"
 #include "Engine/RotoContext.h"
 #include "Engine/RotoLayer.h"
+#include "Engine/RotoPoint.h"
 #include "Engine/RotoStrokeItem.h"
 
 NATRON_NAMESPACE_ENTER
@@ -346,6 +350,54 @@ BezierCurve::getKeyframes(std::list<double>* keys) const
     }
 }
 
+bool
+BezierCurve::setKeyframeInterpolation(double time,
+                                      KeyframeTypeEnum interpolation)
+{
+    // as the Curve Editor (Bezier::setKeyFrameInterpolation(), which takes an index and only sets the internal
+    // curves), also on the GUI curves, which the Curve Editor and getKeyframes() read
+    const std::list<BezierCPPtr> cps = _bezier->getControlPoints_mt_safe();
+    const std::list<BezierCPPtr> fps = _bezier->getFeatherPoints_mt_safe();
+
+    if ( cps.empty() || (cps.front()->getKeyFrameIndex(false, time) < 0) ) {
+        return false;
+    }
+    for (const std::list<BezierCPPtr>* points : { &cps, &fps }) {
+        for (std::list<BezierCPPtr>::const_iterator it = points->begin(); it != points->end(); ++it) {
+            for (bool useGuiCurves : { false, true }) {
+                const int index = (*it)->getKeyFrameIndex(useGuiCurves, time);
+                if (index >= 0) {
+                    (*it)->setKeyFrameInterpolation(useGuiCurves, interpolation, index);
+                }
+            }
+        }
+    }
+    _bezier->incrementNodesAge();
+
+    return true;
+}
+
+KeyframeTypeEnum
+BezierCurve::getKeyframeInterpolation(double time) const
+{
+    const std::list<BezierCPPtr> cps = _bezier->getControlPoints_mt_safe();
+
+    if ( cps.empty() ) {
+        return eKeyframeTypeNone;
+    }
+    // the keyframe that setKeyframeInterpolation() finds
+    const int index = cps.front()->getKeyFrameIndex(false, time);
+    if (index < 0) {
+        return eKeyframeTypeNone;
+    }
+    std::list<std::pair<double, KeyframeTypeEnum> > keys;
+    cps.front()->getKeyFrames(false, &keys);
+    std::list<std::pair<double, KeyframeTypeEnum> >::const_iterator it = keys.begin();
+    std::advance(it, index);
+
+    return ( it != keys.end() ) ? it->second : eKeyframeTypeNone;
+}
+
 void
 BezierCurve::getControlPointPosition(int index,
                                      double time,
@@ -569,6 +621,66 @@ BezierCurve::getCompositingOperatorParam() const
     return 0;
 }
 
+StrokeItem::StrokeItem(const RotoItemPtr& item)
+    : ItemBase(item)
+    , _stroke( std::dynamic_pointer_cast<RotoStrokeItem>(item) )
+{
+}
+
+StrokeItem::~StrokeItem()
+{
+}
+
+RotoStrokeType
+StrokeItem::getBrushType() const
+{
+    return _stroke->getBrushType();
+}
+
+int
+StrokeItem::getNumStrokes() const
+{
+    return (int)_stroke->getStrokesPoints().size();
+}
+
+void
+StrokeItem::getPoints(int index,
+                      std::list<std::vector<double> >* points) const
+{
+    const std::vector<std::vector<RotoPoint> > strokes = _stroke->getStrokesPoints();
+
+    if ( (index < 0) || ( index >= (int)strokes.size() ) ) {
+        return;
+    }
+    for (std::vector<RotoPoint>::const_iterator it = strokes[index].begin(); it != strokes[index].end(); ++it) {
+        const double point[4] = { it->pos().x, it->pos().y, it->pressure(), it->timestamp() };
+        points->push_back( std::vector<double>(point, point + 4) );
+    }
+}
+
+bool
+StrokeItem::addStroke(const std::list<std::vector<double> >& points)
+{
+    std::vector<RotoPoint> rotoPoints;
+
+    for (std::list<std::vector<double> >::const_iterator it = points.begin(); it != points.end(); ++it) {
+        // a point with the timestamp of the previous one would replace it (a keyframe at the same time)
+        if ( (it->size() != 4) || ( !rotoPoints.empty() && ( (*it)[3] <= rotoPoints.back().timestamp() ) ) ) {
+            return false;
+        }
+        rotoPoints.push_back( RotoPoint( (*it)[0], (*it)[1], (*it)[2], (*it)[3] ) );
+    }
+    if ( rotoPoints.empty() ) {
+        return false;
+    }
+    _stroke->addStroke(rotoPoints);
+    // as when a stroke is loaded (RotoStrokeItem::load()) or painted
+    _stroke->setStrokeFinished();
+    _stroke->getContext()->evaluateChange();
+
+    return true;
+}
+
 Roto::Roto(const RotoContextPtr& ctx)
     : _ctx(ctx)
 {
@@ -590,7 +702,7 @@ Roto::getBaseLayer() const
     return 0;
 }
 
-// Returns a new wrapper of the type of item: Layer, BezierCurve, or ItemBase for strokes
+// Returns a new wrapper of the type of item: Layer, BezierCurve or StrokeItem
 static ItemBase*
 createItemWrapper(const RotoItemPtr& item)
 {
@@ -607,7 +719,7 @@ createItemWrapper(const RotoItemPtr& item)
     }
     RotoStrokeItem* isStroke = dynamic_cast<RotoStrokeItem*>( item.get() );
     if (isStroke) {
-        return new ItemBase(item);
+        return new StrokeItem(item);
     }
 
     return 0;
@@ -648,18 +760,57 @@ Roto::createLayer()
     return 0;
 }
 
+// A new shape or stroke is selected, and the parameters of a selected item follow the ones of the Roto node
+// (RotoContext::select()): setting its own parameters has no effect. While a PyPlug or a Python project
+// file creates its nodes (see Project::exportToPython()), which then sets them, it is deselected.
+template <typename Wrapper, typename ItemPtr>
+static Wrapper*
+newShape(const RotoContextPtr& ctx,
+         const ItemPtr& shape)
+{
+    if (!shape) {
+        return 0;
+    }
+    NodePtr node = ctx->getNode();
+    if ( node && node->getApp() && node->getApp()->isCreatingPythonGroup() ) {
+        ctx->deselect(shape, RotoItem::eSelectionReasonOther);
+    }
+
+    return new Wrapper(shape);
+}
+
+// A shape or a stroke needs internal nodes (RotoDrawableItem::createNodes()), whose creation throws if it fails: a C++
+// exception must not go through the Python interpreter, which it leaves broken ("SystemError: unknown opcode",
+// then a hang or a crash, #1828). Print the error and return null (None), as App.createNode() does: the Python
+// reference documents None (Roto.rst), not an exception.
+template <typename MakeShape>
+static auto
+makeShape(const RotoContextPtr& context,
+          MakeShape make) -> decltype( make() )
+{
+    std::string error;
+    try {
+        return make();
+    } catch (const std::exception& e) {
+        error = e.what();
+    } catch (...) {
+        error = "Unknown error while creating the shape";
+    }
+    NodePtr node = context->getNode();
+    AppInstancePtr app = node ? node->getApp() : AppInstancePtr();
+    if (app) {
+        app->appendPlainTextToScriptEditor(error);
+    }
+
+    return decltype( make() )();
+}
+
 BezierCurve*
 Roto::createBezier(double x,
                    double y,
                    double time)
 {
-    BezierPtr  ret = _ctx->makeBezier(x, y, kRotoBezierBaseName, time, false);
-
-    if (ret) {
-        return new BezierCurve(ret);
-    }
-
-    return 0;
+    return newShape<BezierCurve>( _ctx, makeShape(_ctx, [&] { return _ctx->makeBezier(x, y, kRotoBezierBaseName, time, false); }) );
 }
 
 BezierCurve*
@@ -669,13 +820,7 @@ Roto::createEllipse(double x,
                     bool fromCenter,
                     double time)
 {
-    BezierPtr  ret = _ctx->makeEllipse(x, y, diameter, fromCenter, time);
-
-    if (ret) {
-        return new BezierCurve(ret);
-    }
-
-    return 0;
+    return newShape<BezierCurve>( _ctx, makeShape(_ctx, [&] { return _ctx->makeEllipse(x, y, diameter, fromCenter, time); }) );
 }
 
 BezierCurve*
@@ -684,13 +829,41 @@ Roto::createRectangle(double x,
                       double size,
                       double time)
 {
-    BezierPtr  ret = _ctx->makeSquare(x, y, size, time);
+    return newShape<BezierCurve>( _ctx, makeShape(_ctx, [&] { return _ctx->makeSquare(x, y, size, time); }) );
+}
 
-    if (ret) {
-        return new BezierCurve(ret);
+// The base of the script name of a new stroke of type, as in the viewer (RotoPaintInteract::makeStroke())
+static const char*
+strokeBaseName(RotoStrokeType type)
+{
+    switch (type) {
+    case eRotoStrokeTypeSolid:
+        break;
+    case eRotoStrokeTypeEraser:
+        return kRotoPaintEraserBaseName;
+    case eRotoStrokeTypeClone:
+        return kRotoPaintCloneBaseName;
+    case eRotoStrokeTypeReveal:
+        return kRotoPaintRevealBaseName;
+    case eRotoStrokeTypeBlur:
+        return kRotoPaintBlurBaseName;
+    case eRotoStrokeTypeSharpen:
+        return kRotoPaintSharpenBaseName;
+    case eRotoStrokeTypeSmear:
+        return kRotoPaintSmearBaseName;
+    case eRotoStrokeTypeDodge:
+        return kRotoPaintDodgeBaseName;
+    case eRotoStrokeTypeBurn:
+        return kRotoPaintBurnBaseName;
     }
 
-    return 0;
+    return kRotoPaintBrushBaseName;
+}
+
+StrokeItem*
+Roto::createStroke(RotoStrokeType type)
+{
+    return newShape<StrokeItem>( _ctx, makeShape(_ctx, [&] { return _ctx->makeStroke(type, strokeBaseName(type), true); }) );
 }
 
 NATRON_PYTHON_NAMESPACE_EXIT

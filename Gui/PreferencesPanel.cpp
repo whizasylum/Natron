@@ -90,6 +90,36 @@ struct PreferenceTab
     KnobPageGuiWPtr page;
 };
 
+// The flags of a plug-in that the Plug-ins page edits
+struct PluginFlags
+{
+    bool activated = false;
+    bool renderScale = false;
+    bool multiThreading = false;
+    bool openGL = false;
+
+    static PluginFlags read(const Plugin& plugin)
+    {
+        PluginFlags flags;
+
+        flags.activated = plugin.isActivated();
+        flags.renderScale = plugin.isRenderScaleEnabled();
+        flags.multiThreading = plugin.isMultiThreadingEnabled();
+        flags.openGL = plugin.isOpenGLEnabled();
+
+        return flags;
+    }
+
+    void apply(Plugin* plugin) const
+    {
+        plugin->setActivated(activated);
+        plugin->setRenderScaleEnabled(renderScale);
+        plugin->setMultiThreadingEnabled(multiThreading);
+        plugin->setOpenGLEnabled(openGL);
+    }
+};
+
+// A row of the Plug-ins page: a plug-in, with its checkboxes, or a group (plugin is NULL, no checkboxes)
 struct PluginTreeNode
 {
     PluginTreeNode()
@@ -99,7 +129,19 @@ struct PluginTreeNode
         , mtCheckbox(NULL)
         , glCheckbox(NULL)
         , plugin(NULL)
+        , shownFlags()
     {
+    }
+
+    // Check the checkboxes of a plug-in row as the plug-in's flags (setChecked() doesn't emit clicked())
+    void showPluginFlags() const
+    {
+        enabledCheckbox->setChecked( plugin->isActivated() );
+        rsCheckbox->setChecked( plugin->isRenderScaleEnabled() );
+        mtCheckbox->setChecked( plugin->isMultiThreadingEnabled() );
+        // unchecked if the plug-in can't render with OpenGL
+        glCheckbox->setChecked( plugin->isOpenGLEnabled() &&
+                                (plugin->getPluginOpenGLRenderSupport() != ePluginOpenGLRenderSupportNone) );
     }
 
     QTreeWidgetItem* item;
@@ -108,6 +150,8 @@ struct PluginTreeNode
     AnimatedCheckBox* mtCheckbox;
     AnimatedCheckBox* glCheckbox;
     Plugin* plugin;
+    // The plug-in's flags when the panel was shown, restored by Cancel (#1538)
+    PluginFlags shownFlags;
 };
 
 typedef std::list<PluginTreeNode> PluginTreeNodeList;
@@ -305,6 +349,7 @@ public:
     Button* okB;
     std::vector<KnobI*> changedKnobs;
     bool pluginSettingsChanged;
+    bool defaultsRestored; // Restore defaults was clicked: Save removes the settings file first (#1808)
     bool closeIsOK;
     Label* pluginFilterLabel;
     LineEdit* pluginFilterEdit;
@@ -346,6 +391,7 @@ public:
         , okB(0)
         , changedKnobs(0)
         , pluginSettingsChanged(false)
+        , defaultsRestored(false)
         , closeIsOK(false)
         , pluginFilterLabel(0)
         , pluginFilterEdit(0)
@@ -558,7 +604,6 @@ PreferencesPanel::createPluginsView(QGridLayout* pluginsFrameLayout)
                 checkboxLayout->setContentsMargins(0, 0, 0, 0);
                 checkboxLayout->setSpacing(0);
                 checkbox->setFixedSize( TO_DPIX(NATRON_SMALL_BUTTON_SIZE), TO_DPIY(NATRON_SMALL_BUTTON_SIZE) );
-                checkbox->setChecked( plugin->isActivated() );
                 QObject::connect( checkbox, SIGNAL(clicked(bool)), this, SLOT(onItemEnabledCheckBoxChecked(bool)) );
                 _imp->pluginsView->setItemWidget(node.item, COL_ENABLED, checkbox);
                 node.enabledCheckbox = checkbox;
@@ -571,7 +616,6 @@ PreferencesPanel::createPluginsView(QGridLayout* pluginsFrameLayout)
                 checkboxLayout->setContentsMargins(0, 0, 0, 0);
                 checkboxLayout->setSpacing(0);
                 checkbox->setFixedSize( TO_DPIX(NATRON_SMALL_BUTTON_SIZE), TO_DPIY(NATRON_SMALL_BUTTON_SIZE) );
-                checkbox->setChecked( plugin->isRenderScaleEnabled() );
                 QObject::connect( checkbox, SIGNAL(clicked(bool)), this, SLOT(onRSEnabledCheckBoxChecked(bool)) );
                 _imp->pluginsView->setItemWidget(node.item, COL_RS_ENABLED, checkbox);
                 node.rsCheckbox = checkbox;
@@ -585,7 +629,6 @@ PreferencesPanel::createPluginsView(QGridLayout* pluginsFrameLayout)
                 checkboxLayout->setContentsMargins(0, 0, 0, 0);
                 checkboxLayout->setSpacing(0);
                 checkbox->setFixedSize( TO_DPIX(NATRON_SMALL_BUTTON_SIZE), TO_DPIY(NATRON_SMALL_BUTTON_SIZE) );
-                checkbox->setChecked( plugin->isMultiThreadingEnabled() );
                 QObject::connect( checkbox, SIGNAL(clicked(bool)), this, SLOT(onMTEnabledCheckBoxChecked(bool)) );
                 _imp->pluginsView->setItemWidget(node.item, COL_MT_ENABLED, checkbox);
                 node.mtCheckbox = checkbox;
@@ -598,15 +641,14 @@ PreferencesPanel::createPluginsView(QGridLayout* pluginsFrameLayout)
                 checkboxLayout->setContentsMargins(0, 0, 0, 0);
                 checkboxLayout->setSpacing(0);
                 checkbox->setFixedSize( TO_DPIX(NATRON_SMALL_BUTTON_SIZE), TO_DPIY(NATRON_SMALL_BUTTON_SIZE) );
-                checkbox->setChecked( plugin->isOpenGLEnabled() );
                 QObject::connect( checkbox, SIGNAL(clicked(bool)), this, SLOT(onGLEnabledCheckBoxChecked(bool)) );
                 _imp->pluginsView->setItemWidget(node.item, COL_GL_ENABLED, checkbox);
                 if (plugin->getPluginOpenGLRenderSupport() == ePluginOpenGLRenderSupportNone) {
-                    checkbox->setChecked(false);
                     checkbox->setReadOnly(true);
                 }
                 node.glCheckbox = checkbox;
             }
+            node.showPluginFlags();
 
             _imp->pluginsList.push_back(node);
         }
@@ -1137,7 +1179,7 @@ void
 PreferencesPanel::openHelp()
 {
     int serverPort = appPTR->getDocumentationServerPort();
-    QString localUrl = QString::fromUtf8("http://localhost:") + QString::number(serverPort) + QString::fromUtf8("/_prefs.html");
+    QString localUrl = QString::fromUtf8("http://127.0.0.1:") + QString::number(serverPort) + QString::fromUtf8("/_prefs.html");
 #ifdef NATRON_DOCUMENTATION_ONLINE
     int docSource = appPTR->getCurrentSettings()->getDocumentationSource();
     QString remoteUrl = QString::fromUtf8(NATRON_DOCUMENTATION_ONLINE);
@@ -1168,19 +1210,21 @@ PreferencesPanel::restoreDefaults()
                                                         tr("Restoring the settings will delete any custom configuration, are you sure you want to do this?").toStdString(), false );
 
     if (reply == eStandardButtonYes) {
+        // in memory only: Discard can still restore the saved settings (#1808)
         appPTR->getCurrentSettings()->restoreDefault();
+        _imp->defaultsRestored = true;
 
+        // The plug-in settings are not knobs: reset the plug-ins themselves, as clicking each checkbox
+        // would, and show their new state (#1744)
         for (PluginTreeNodeList::const_iterator it = _imp->pluginsList.begin(); it != _imp->pluginsList.end(); ++it) {
-            if (it->enabledCheckbox) {
-                it->enabledCheckbox->setChecked(true);
+            Plugin* plugin = it->plugin;
+            if (!plugin) {
+                continue; // a group row (see buildPluginGroupHierarchy())
             }
-            if (it->rsCheckbox) {
-                it->rsCheckbox->setChecked(true);
-            }
-            if (it->mtCheckbox) {
-                it->mtCheckbox->setChecked(true);
-            }
+            plugin->restoreDefaultFlags();
+            it->showPluginFlags();
         }
+        _imp->pluginSettingsChanged = true;
     }
 }
 
@@ -1199,6 +1243,9 @@ PreferencesPanel::saveChangesAndClose()
     _imp->okB->setFocus();
     SettingsPtr settings = appPTR->getCurrentSettings();
     if (settings) {
+        if (_imp->defaultsRestored) {
+            settings->removeSettingsFile(); // what Restore defaults did before #1808
+        }
         settings->saveSettings(_imp->changedKnobs, true, _imp->pluginSettingsChanged);
     }
     appPTR->saveShortcuts();
@@ -1207,15 +1254,27 @@ PreferencesPanel::saveChangesAndClose()
 }
 
 void
-PreferencesPanel::showEvent(QShowEvent* /*e*/)
+PreferencesPanel::showEvent(QShowEvent* e)
 {
     QScreen* desktop = QGuiApplication::primaryScreen();
     const QRect rect = desktop->availableGeometry();
 
     move( QPoint(rect.width() / 2 - width() / 2, rect.height() / 2 - height() / 2) );
 
+    if ( e->spontaneous() ) {
+        return; // e.g. restored after being minimized: the changes made so far can still be cancelled
+    }
+    for (PluginTreeNodeList::iterator it = _imp->pluginsList.begin(); it != _imp->pluginsList.end(); ++it) {
+        if (it->plugin) {
+            it->shownFlags = PluginFlags::read(*it->plugin);
+        }
+    }
+
     _imp->changedKnobs.clear();
     _imp->pluginSettingsChanged = false;
+    _imp->defaultsRestored = false;
+    // set again by Save: closing the window otherwise discards the changes, also after an earlier Save (#841)
+    _imp->closeIsOK = false;
 }
 
 void
@@ -1229,7 +1288,16 @@ PreferencesPanel::closeEvent(QCloseEvent*)
             settings->endChanges();
         }
         if (_imp->pluginSettingsChanged) {
-            settings->restorePluginSettings();
+            // Restore the flags the plug-ins had when the panel was shown, and their checkboxes. Not
+            // Settings::restorePluginSettings(): with --no-settings it reads nothing (#1538), and the
+            // saved settings may differ from the session's state (e.g. "Save settings" unchecked)
+            for (PluginTreeNodeList::iterator it = _imp->pluginsList.begin(); it != _imp->pluginsList.end(); ++it) {
+                if (!it->plugin) {
+                    continue;
+                }
+                it->shownFlags.apply(it->plugin);
+                it->showPluginFlags();
+            }
         }
     }
 }

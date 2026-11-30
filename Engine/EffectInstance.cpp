@@ -35,7 +35,9 @@
 #include <bitset>
 #include <cassert>
 #include <limits>
+#include <new> // std::bad_alloc
 #include <stdexcept>
+#include <tuple> // tie
 #include <sstream> // stringstream
 
 #include <QReadWriteLock>
@@ -62,7 +64,6 @@
 #include "Engine/OfxImageEffectInstance.h"
 #include "Engine/GPUContextPool.h"
 #include "Engine/GraphDepthGuard.h"
-#include "Engine/OSGLContext.h"
 #include "Engine/OutputSchedulerThread.h"
 #include "Engine/PluginMemory.h"
 #include "Engine/Project.h"
@@ -279,7 +280,7 @@ EffectInstance::setParallelRenderArgsTLS(double time,
                                          const NodePtr & treeRoot,
                                          int visitsCount,
                                          const NodeFrameRequestPtr & nodeRequest,
-                                         const OSGLContextPtr& glContext,
+                                         const OpenGLFrameLease* glLease,
                                          int textureIndex,
                                          const TimeLine* timeline,
                                          bool isAnalysis,
@@ -320,7 +321,7 @@ EffectInstance::setParallelRenderArgsTLS(double time,
     args->draftMode = draftMode;
     args->tilesSupported = getNode()->getCurrentSupportTiles();
     args->stats = stats;
-    args->openGLContext = glContext;
+    args->openGLLease = glLease;
     argsList.push_back(args);
 }
 
@@ -346,15 +347,6 @@ EffectInstance::setDuringPaintStrokeCreationThreadLocal(bool duringPaintStroke)
     EffectTLSDataPtr tls = _imp->tlsData->getOrCreateTLSData();
 
     tls->frameArgs.back()->isDuringPaintStrokeCreation = duringPaintStroke;
-}
-
-void
-EffectInstance::setParallelRenderArgsTLS(const ParallelRenderArgsPtr & args)
-{
-    EffectTLSDataPtr tls = _imp->tlsData->getOrCreateTLSData();
-
-    assert( args->abortInfo.lock() );
-    tls->frameArgs.push_back(args);
 }
 
 void
@@ -702,16 +694,26 @@ EffectInstance::getThreadLocalRegionsOfInterests(RoIMap & roiMap) const
     return true;
 }
 
-OSGLContextPtr
-EffectInstance::getThreadLocalOpenGLContext() const
+const OpenGLFrameLease*
+EffectInstance::getThreadLocalOpenGLFrameLease() const
 {
     EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
 
     if ( !tls || tls->frameArgs.empty() ) {
-        return OSGLContextPtr();
+        return nullptr;
     }
 
-    return tls->frameArgs.back()->openGLContext.lock();
+    return tls->frameArgs.back()->openGLLease;
+}
+
+void
+EffectInstance::setThreadLocalOpenGLInputTextureFailed()
+{
+    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+
+    if ( tls && tls->currentRenderArgs.validArgs && tls->currentRenderArgs.isDoingOpenGLRender ) {
+        tls->currentRenderArgs.openGLInputTextureFailed = true;
+    }
 }
 
 ImagePtr
@@ -842,8 +844,6 @@ EffectInstance::getImage(int inputNb,
 
     ///Try to find in the input images thread-local storage if we already pre-computed the image
     EffectInstance::InputImagesMap inputImagesThreadLocal;
-    OSGLContextPtr glContext;
-    AbortableRenderInfoPtr renderInfo;
     if ( !tls || ( !tls->currentRenderArgs.validArgs && tls->frameArgs.empty() ) ) {
         /*
            This is either a huge bug or an unknown thread that called clipGetImage from the OpenFX plug-in.
@@ -873,8 +873,6 @@ EffectInstance::getImage(int inputNb,
             nodeHash = frameRenderArgs->nodeHash;
             duringPaintStroke = frameRenderArgs->isDuringPaintStrokeCreation;
             isAnalysisPass = frameRenderArgs->isAnalysis;
-            glContext = frameRenderArgs->openGLContext.lock();
-            renderInfo = frameRenderArgs->abortInfo.lock();
         } else {
             //This is a bug, when entering here, frameArgs TLS should always have been set, except for unknown threads.
             nodeHash = getHash();
@@ -892,12 +890,6 @@ EffectInstance::getImage(int inputNb,
             inputImagesThreadLocal = renderArgs.inputImages;
             thisRod = renderArgs.rod;
         }
-    }
-
-    if ( (!glContext || !renderInfo) && returnStorage == eStorageModeGLTex ) {
-        qDebug() << "[BUG]: " << getScriptName_mt_safe().c_str() << "is doing an OpenGL render but no context is bound to the current render.";
-
-        return ImagePtr();
     }
 
 
@@ -1048,10 +1040,6 @@ EffectInstance::getImage(int inputNb,
             tls->currentRenderArgs.inputImages[inputNb].push_back(inputImg);
         }
 
-        if ( returnStorage == eStorageModeGLTex && (inputImg->getStorageMode() != eStorageModeGLTex) ) {
-            inputImg = convertRAMImageToOpenGLTexture(inputImg);
-        }
-
         if (mapToClipPrefs) {
             inputImg = convertPlanesFormatsIfNeeded(getApp(), inputImg, pixelRoI, clipPrefComps, depth, node->usesAlpha0ToConvertFromRGBToRGBA(), eImagePremultiplicationPremultiplied, channelForMask);
         }
@@ -1186,7 +1174,7 @@ EffectInstance::calcDefaultRegionOfDefinition(U64 /*hash*/,
 }
 
 StatusEnum
-EffectInstance::getRegionOfDefinition(U64 hash,
+EffectInstance::getRegionOfDefinition(U64 /*hash*/,
                                       double time,
                                       const RenderScale & scale,
                                       ViewIdx view,
@@ -1205,7 +1193,11 @@ EffectInstance::getRegionOfDefinition(U64 hash,
         if (input) {
             RectD inputRod;
             bool isProjectFormat;
-            StatusEnum st = input->getRegionOfDefinition_public(hash, time, renderMappedScale, view, &inputRod, &isProjectFormat);
+            // the hash of the input, as for OFX plug-ins (OfxClipInstance::getRegionOfDefinitionInternal()):
+            // with the hash of this effect, the RoD of the input was cached under a key that its own
+            // lookups never find, so that the RoD of a chain of such effects (e.g. Dots) was computed
+            // again for every node of the chain, quadratic in its length
+            StatusEnum st = input->getRegionOfDefinition_public(input->getRenderHash(), time, renderMappedScale, view, &inputRod, &isProjectFormat);
             assert(inputRod.x2 >= inputRod.x1 && inputRod.y2 >= inputRod.y1);
             if (st == eStatusFailed) {
                 return st;
@@ -1263,7 +1255,8 @@ EffectInstance::ifInfiniteApplyHeuristic(U64 hash,
                 if (input->supportsRenderScaleMaybe() == eSupportsNo) {
                     inputScale = RenderScale::identity;
                 }
-                StatusEnum st = input->getRegionOfDefinition_public(hash, time, inputScale, view, &inputRod, &isProjectFormat);
+                // the hash of the input, not of this effect (see getRegionOfDefinition())
+                StatusEnum st = input->getRegionOfDefinition_public(input->getRenderHash(), time, inputScale, view, &inputRod, &isProjectFormat);
                 if (st != eStatusFailed) {
                     if (firstInput) {
                         inputsUnion = inputRod;
@@ -1402,7 +1395,9 @@ EffectInstance::getFrameRange(double *first,
         EffectInstancePtr input = getInput(i);
         if (input) {
             double inpFirst, inpLast;
-            input->getFrameRange(&inpFirst, &inpLast);
+            // cached, as in OfxEffectInstance::getFrameRange(): the uncached getFrameRange() of the input
+            // recursed over the whole graph upstream, for every node of a chain of such effects (e.g. Dots)
+            input->getFrameRange_public(input->getRenderHash(), &inpFirst, &inpLast);
             if (i == 0) {
                 *first = inpFirst;
                 *last = inpLast;
@@ -1474,7 +1469,6 @@ getOrCreateFromCacheInternal(const ImageKey & key,
     if (!useCache) {
         *image = std::make_shared<Image>(key, params);
     } else {
-        assert(params->getStorageInfo().mode != eStorageModeGLTex);
 
         if (params->getStorageInfo().mode == eStorageModeRAM) {
             appPTR->getImageOrCreate(key, params, image);
@@ -1510,125 +1504,17 @@ getOrCreateFromCacheInternal(const ImageKey & key,
     }
 }
 
-ImagePtr
-EffectInstance::convertOpenGLTextureToCachedRAMImage(const ImagePtr& image)
-{
-    assert(image->getStorageMode() == eStorageModeGLTex);
-
-    ImageParamsPtr params = std::make_shared<ImageParams>( *image->getParams() );
-    CacheEntryStorageInfo& info = params->getStorageInfo();
-    info.mode = eStorageModeRAM;
-
-    ImagePtr ramImage;
-    getOrCreateFromCacheInternal(image->getKey(), params, true /*useCache*/, &ramImage);
-    if (!ramImage) {
-        return ramImage;
-    }
-
-    OSGLContextPtr context = getThreadLocalOpenGLContext();
-    assert(context);
-    if (!context) {
-        throw std::runtime_error("No OpenGL context attached");
-    }
-
-    ramImage->pasteFrom(*image, image->getBounds(), false, context);
-    ramImage->markForRendered(image->getBounds());
-
-    return ramImage;
-}
-
-ImagePtr
-EffectInstance::convertRAMImageToOpenGLTexture(const ImagePtr& image)
-{
-    assert(image->getStorageMode() != eStorageModeGLTex);
-
-    ImageParamsPtr params = std::make_shared<ImageParams>( *image->getParams() );
-    CacheEntryStorageInfo& info = params->getStorageInfo();
-    info.mode = eStorageModeGLTex;
-    info.textureTarget = GL_TEXTURE_2D;
-
-    RectI bounds = image->getBounds();
-    OSGLContextPtr context = getThreadLocalOpenGLContext();
-    assert(context);
-    if (!context) {
-        throw std::runtime_error("No OpenGL context attached");
-    }
-
-    GLuint pboID = context->getPBOId();
-    assert(pboID != 0);
-    glEnable(GL_TEXTURE_2D);
-    // bind PBO to update texture source
-    glBindBufferARB(GL_PIXEL_UNPACK_BUFFER_ARB, pboID);
-
-    std::size_t dataSize = bounds.area() * 4 * info.dataTypeSize;
-
-    // Note that glMapBufferARB() causes sync issue.
-    // If GPU is working with this buffer, glMapBufferARB() will wait(stall)
-    // until GPU to finish its job. To avoid waiting (idle), you can call
-    // first glBufferDataARB() with NULL pointer before glMapBufferARB().
-    // If you do that, the previous data in PBO will be discarded and
-    // glMapBufferARB() returns a new allocated pointer immediately
-    // even if GPU is still working with the previous data.
-    glBufferDataARB(GL_PIXEL_UNPACK_BUFFER_ARB, dataSize, 0, GL_DYNAMIC_DRAW_ARB);
-
-    bool useTmpImage = image->getComponentsCount() != 4;
-    ImagePtr tmpImg;
-    if (useTmpImage) {
-#ifdef BOOST_NO_CXX11_VARIADIC_TEMPLATES
-        tmpImg.reset( new Image( ImagePlaneDesc::getRGBAComponents(), image->getRoD(), bounds, 0, image->getPixelAspectRatio(), image->getBitDepth(), image->getPremultiplication(), image->getFieldingOrder(), false, eStorageModeRAM) );
-#else
-        tmpImg = std::make_shared<Image>( ImagePlaneDesc::getRGBAComponents(), image->getRoD(), bounds, 0, image->getPixelAspectRatio(), image->getBitDepth(), image->getPremultiplication(), image->getFieldingOrder(), false, eStorageModeRAM);
-#endif
-        tmpImg->setKey(image->getKey());
-        if (tmpImg->getComponents() == image->getComponents()) {
-            tmpImg->pasteFrom(*image, bounds);
-        } else {
-            image->convertToFormat(bounds, eViewerColorSpaceLinear, eViewerColorSpaceLinear, -1, false, false, tmpImg.get());
-        }
-    }
-
-    Image::ReadAccess racc( tmpImg ? tmpImg.get() : image.get() );
-    const unsigned char* srcdata = racc.pixelAt(bounds.x1, bounds.y1);
-    assert(srcdata);
-
-    GLvoid* gpuData = glMapBufferARB(GL_PIXEL_UNPACK_BUFFER_ARB, GL_WRITE_ONLY_ARB);
-    if (gpuData) {
-            // update data directly on the mapped buffer
-        memcpy(gpuData, srcdata, dataSize);
-        GLboolean result = glUnmapBufferARB(GL_PIXEL_UNPACK_BUFFER_ARB); // release the mapped buffer
-        assert(result == GL_TRUE);
-        Q_UNUSED(result);
-    }
-    glCheckError();
-
-    // The creation of the image will use glTexImage2D and will get filled with the PBO
-    ImagePtr gpuImage;
-    getOrCreateFromCacheInternal(image->getKey(), params, false /*useCache*/, &gpuImage);
-
-    // it is good idea to release PBOs with ID 0 after use.
-    // Once bound with 0, all pixel operations are back to normal ways.
-    glBindBufferARB(GL_PIXEL_UNPACK_BUFFER_ARB, 0);
-    //glBindTexture(GL_TEXTURE_2D, 0); // useless, we didn't bind anything
-    glCheckError();
-
-
-    return gpuImage;
-} // convertRAMImageToOpenGLTexture
-
 void
 EffectInstance::getImageFromCacheAndConvertIfNeeded(bool /*useCache*/,
                                                     StorageModeEnum storage,
-                                                    StorageModeEnum returnStorage,
                                                     const ImageKey & key,
                                                     unsigned int mipmapLevel,
                                                     const RectI* boundsParam,
                                                     const RectD* rodParam,
-                                                    const RectI& roi,
                                                     ImageBitDepthEnum bitdepth,
                                                     const ImagePlaneDesc & components,
                                                     const EffectInstance::InputImagesMap & inputImages,
                                                     const RenderStatsPtr & stats,
-                                                    const OSGLContextAttacherPtr& glContextAttacher,
                                                     ImagePtr* image,
                                                     bool lookupPersistentCache)
 {
@@ -1653,7 +1539,7 @@ EffectInstance::getImageFromCacheAndConvertIfNeeded(bool /*useCache*/,
 
     if (!isCached && lookupPersistentCache) {
         // For textures, we lookup for a RAM image, if found we convert it to a texture
-        if ( (storage == eStorageModeRAM) || (storage == eStorageModeGLTex) ) {
+        if (storage == eStorageModeRAM) {
             isCached = appPTR->getImage(key, &cachedImages);
         } else if (storage == eStorageModeDisk) {
             isCached = appPTR->getImage_diskCache(key, &cachedImages);
@@ -1789,56 +1675,14 @@ EffectInstance::getImageFromCacheAndConvertIfNeeded(bool /*useCache*/,
                 imageToConvert = img;
             }
 
-            if (storage == eStorageModeGLTex) {
-
-                // When using the GPU, we don't want to retrieve partially rendered image because rendering the portion
-                // needed then reading it back to put it in the CPU image would take much more effort than just computing
-                // the GPU image.
-                std::list<RectI> restToRender;
-                imageToConvert->getRestToRender(roi, restToRender);
-                if ( restToRender.empty() ) {
-                    if (returnStorage == eStorageModeGLTex) {
-                        assert(glContextAttacher);
-                        glContextAttacher->attach();
-                        *image = convertRAMImageToOpenGLTexture(imageToConvert);
-                    } else {
-                        assert(returnStorage == eStorageModeRAM && (imageToConvert->getStorageMode() == eStorageModeRAM || imageToConvert->getStorageMode() == eStorageModeDisk));
-                        // If renderRoI must return a RAM image, don't convert it back again!
-                        *image = imageToConvert;
-                    }
-                }
-            } else {
-                *image = imageToConvert;
-            }
+            *image = imageToConvert;
             //assert(imageToConvert->getBounds().contains(bounds));
             if ( stats && stats->isInDepthProfilingEnabled() ) {
                 stats->addCacheInfosForNode(getNode(), false, true);
             }
         } else if (*image) { //  else if (imageToConvert && !*image)
             ///Ensure the image is allocated
-            if ( (*image)->getStorageMode() != eStorageModeGLTex ) {
-                (*image)->allocateMemory();
-
-                if (storage == eStorageModeGLTex) {
-
-                    // When using the GPU, we don't want to retrieve partially rendered image because rendering the portion
-                    // needed then reading it back to put it in the CPU image would take much more effort than just computing
-                    // the GPU image.
-                    std::list<RectI> restToRender;
-                    (*image)->getRestToRender(roi, restToRender);
-                    if ( restToRender.empty() ) {
-                        // If renderRoI must return a RAM image, don't convert it back again!
-                        if (returnStorage == eStorageModeGLTex) {
-                            assert(glContextAttacher);
-                            glContextAttacher->attach();
-                            *image = convertRAMImageToOpenGLTexture(*image);
-                        }
-                    } else {
-                        image->reset();
-                        return;
-                    }
-                }
-            }
+            (*image)->allocateMemory();
 
             if ( stats && stats->isInDepthProfilingEnabled() ) {
                 stats->addCacheInfosForNode(getNode(), false, false);
@@ -2275,10 +2119,22 @@ EffectInstance::Implementation::tiledRenderingFunctor(const RectToRender & rectT
 
     if ( ( foundMaskInput != rectToRender.imgs.end() ) && !foundMaskInput->second.empty() ) {
         maskImage = foundMaskInput->second.front();
+        // The mask input is rendered in the layer of the selected mask channel (see getComponentsNeededDefault()),
+        // e.g. RGBA for Color.A, but applyMaskMix() reads a one-channel mask: extract that channel (#367).
+        if ( maskImage && (maskImage->getComponentsCount() != 1) ) {
+            const int maskInputNb = foundMaskInput->first;
+            std::list<ImagePlaneDesc> availableLayers;
+            _publicInterface->getAvailableLayers(time, view, maskInputNb, &availableLayers);
+            ImagePlaneDesc maskLayer;
+            const int maskChannel = _publicInterface->getMaskChannel(maskInputNb, availableLayers, &maskLayer);
+            maskImage = (maskChannel == -1) ? ImagePtr() : EffectInstance::convertPlanesFormatsIfNeeded(_publicInterface->getApp(), maskImage, renderMappedRectToRender,
+                                                                                       ImagePlaneDesc::getAlphaComponents(), maskImage->getBitDepth(),
+                                                                                       false /*useAlpha0ForRGBToRGBAConversion*/,
+                                                                                       eImagePremultiplicationOpaque, maskChannel);
+        }
     }
 
 #ifndef NDEBUG
-    RenderScale scale = RenderScale::fromMipmapLevel(mipmapLevel);
     // check the dimensions of all input and output images
     const RectD & dstRodCanonical = firstPlaneToRender.renderMappedImage->getRoD();
     const RectI dstBounds = dstRodCanonical.toPixelEnclosing(firstPlaneToRender.renderMappedImage->getMipmapLevel(), par); // compute dstRod at level 0
@@ -2416,32 +2272,6 @@ EffectInstance::Implementation::renderHandler(const EffectTLSDataPtr& tls,
     actionArgs.roi = renderMappedRectToRender;
 
 
-    // Setup the context when rendering using OpenGL
-    OSGLContextPtr glContext;
-    std::unique_ptr<OSGLContextAttacher> glContextAttacher;
-    if (planes.useOpenGL) {
-        // Setup the viewport and the framebuffer
-        glContext = frameArgs->openGLContext.lock();
-        AbortableRenderInfoPtr abortInfo = frameArgs->abortInfo.lock();
-        assert(abortInfo);
-        assert(glContext);
-
-        // Ensure the context is current
-        // scoped_ptr
-        glContextAttacher.reset( new OSGLContextAttacher(glContext, abortInfo
-#ifdef DEBUG
-                                                         , frameArgs->time
-#endif
-                                                         ) );
-        glContextAttacher->attach();
-
-
-        GLuint fboID = glContext->getFBOId();
-        glBindFramebuffer(GL_FRAMEBUFFER, fboID);
-        glCheckError();
-    }
-
-
     if (tls->currentRenderArgs.isIdentity) {
         std::list<ImagePlaneDesc> comps;
 
@@ -2469,11 +2299,11 @@ EffectInstance::Implementation::renderHandler(const EffectTLSDataPtr& tls,
                                                                                                        outputClipPrefDepth,
                                                                                                        false,
                                                                                                        _publicInterface,
-                                                                                                       planes.useOpenGL ? eStorageModeGLTex : eStorageModeRAM,
+                                                                                                       eStorageModeRAM,
                                                                                                        time) );
         if (!tls->currentRenderArgs.identityInput) {
             for (std::map<ImagePlaneDesc, EffectInstance::PlaneToRender>::iterator it = planes.planes.begin(); it != planes.planes.end(); ++it) {
-                it->second.renderMappedImage->fillZero(renderMappedRectToRender, glContext);
+                it->second.renderMappedImage->fillZero(renderMappedRectToRender);
 
                 if ( frameArgs->stats && frameArgs->stats->isInDepthProfilingEnabled() ) {
                     frameArgs->stats->addRenderInfosForNode( _publicInterface->getNode(),  NodePtr(), it->first.getChannelsLabel(), renderMappedRectToRender, timeRecorder->getTimeSinceCreation() );
@@ -2483,14 +2313,20 @@ EffectInstance::Implementation::renderHandler(const EffectTLSDataPtr& tls,
             return eRenderingFunctorRetOK;
         } else {
             EffectInstance::RenderRoIRetCode renderOk;
-            renderOk = tls->currentRenderArgs.identityInput->renderRoI(*renderArgs, &identityPlanes);
+            try {
+                renderOk = tls->currentRenderArgs.identityInput->renderRoI(*renderArgs, &identityPlanes);
+            } catch (const OpenGLTextureAllocationError&) {
+                // the input could not be loaded into a texture (#1945): render again without OpenGL, after the
+                // usual end of this OpenGL render (endSequenceRender, the context detached)
+                return eRenderingFunctorRetOutOfGPUMemory;
+            }
             if (renderOk == eRenderRoIRetCodeAborted) {
                 return eRenderingFunctorRetAborted;
             } else if (renderOk == eRenderRoIRetCodeFailed) {
                 return eRenderingFunctorRetFailed;
             } else if ( identityPlanes.empty() ) {
                 for (std::map<ImagePlaneDesc, EffectInstance::PlaneToRender>::iterator it = planes.planes.begin(); it != planes.planes.end(); ++it) {
-                    it->second.renderMappedImage->fillZero(renderMappedRectToRender, glContext);
+                    it->second.renderMappedImage->fillZero(renderMappedRectToRender);
 
                     if ( frameArgs->stats && frameArgs->stats->isInDepthProfilingEnabled() ) {
                         frameArgs->stats->addRenderInfosForNode( _publicInterface->getNode(),  tls->currentRenderArgs.identityInput->getNode(), it->first.getChannelsLabel(), renderMappedRectToRender, timeRecorder->getTimeSinceCreation() );
@@ -2504,13 +2340,9 @@ EffectInstance::Implementation::renderHandler(const EffectTLSDataPtr& tls,
                 std::map<ImagePlaneDesc, ImagePtr>::iterator idIt = identityPlanes.begin();
                 for (std::map<ImagePlaneDesc, EffectInstance::PlaneToRender>::iterator it = planes.planes.begin(); it != planes.planes.end(); ++it, ++idIt) {
                     if ( renderFullScaleThenDownscale && ( idIt->second->getMipmapLevel() > it->second.fullscaleImage->getMipmapLevel() ) ) {
-                        // We cannot be rendering using OpenGL in this case
-                        assert(!planes.useOpenGL);
-
-
                         if ( !idIt->second->getBounds().contains(renderMappedRectToRender) ) {
                             ///Fill the RoI with 0's as the identity input image might have bounds contained into the RoI
-                            it->second.fullscaleImage->fillZero(renderMappedRectToRender, glContext);
+                            it->second.fullscaleImage->fillZero(renderMappedRectToRender);
                         }
 
                         ///Convert format first if needed
@@ -2550,7 +2382,7 @@ EffectInstance::Implementation::renderHandler(const EffectTLSDataPtr& tls,
                     } else {
                         if ( !idIt->second->getBounds().contains(downscaledRectToRender) ) {
                             ///Fill the RoI with 0's as the identity input image might have bounds contained into the RoI
-                            it->second.downscaleImage->fillZero(downscaledRectToRender, glContext);
+                            it->second.downscaleImage->fillZero(downscaledRectToRender);
                         }
 
                         ///Convert format if needed or copy
@@ -2560,7 +2392,7 @@ EffectInstance::Implementation::renderHandler(const EffectTLSDataPtr& tls,
                             const RectI convertWindow = idIt->second->getBounds().intersect(downscaledRectToRender);
                             idIt->second->convertToFormat( convertWindow, colorspace, dstColorspace, 3, false, false, it->second.downscaleImage.get() );
                         } else {
-                            it->second.downscaleImage->pasteFrom(*(idIt->second), downscaledRectToRender, false, glContext);
+                            it->second.downscaleImage->pasteFrom(*(idIt->second), downscaledRectToRender, false);
                         }
                     }
 
@@ -2588,9 +2420,8 @@ EffectInstance::Implementation::renderHandler(const EffectTLSDataPtr& tls,
             prefComp = outputClipPrefsComps;
         }
 
-        // OpenGL render never use the cache and bitmaps, all images are local to a render.
         if ( ( it->second.renderMappedImage->usesBitMap() || ( prefComp != it->second.renderMappedImage->getComponents() ) ||
-               ( outputClipPrefDepth != it->second.renderMappedImage->getBitDepth() ) ) && !_publicInterface->isPaintingOverItselfEnabled() && !planes.useOpenGL ) {
+               ( outputClipPrefDepth != it->second.renderMappedImage->getBitDepth() ) ) && !_publicInterface->isPaintingOverItselfEnabled() ) {
             it->second.tmpImage = std::make_shared<Image>(prefComp,
                                                             it->second.renderMappedImage->getRoD(),
                                                             actionArgs.roi,
@@ -2636,46 +2467,11 @@ EffectInstance::Implementation::renderHandler(const EffectTLSDataPtr& tls,
         }
         actionArgs.outputPlanes = *it;
 
-        int textureTarget = 0;
         if (planes.useOpenGL) {
-            actionArgs.glContextData = planes.glContextData;
-
-            // Effects that render multiple planes at once are NOT supported by the OpenGL render suite
-            // We only bind to the framebuffer color attachment 0 the "main" output image plane
+            // Effects that render several planes at once are not supported by the OpenGL render suite: the "main"
+            // output plane is the render target (OfxEffectInstance::render(), OpenGLRenderScope::setOutput())
             assert(actionArgs.outputPlanes.size() == 1);
-
-            const ImagePtr& mainImagePlane = actionArgs.outputPlanes.front().second;
-            assert(mainImagePlane->getStorageMode() == eStorageModeGLTex);
-            textureTarget = mainImagePlane->getGLTextureTarget();
-            glEnable(textureTarget);
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture( textureTarget, mainImagePlane->getGLTextureID() );
-            glCheckError();
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textureTarget, mainImagePlane->getGLTextureID(), 0 /*LoD*/);
-            glCheckError();
-            glCheckFramebufferError();
-
-            // setup the output viewport
-            RectI imageBounds = mainImagePlane->getBounds();
-            glViewport( actionArgs.roi.x1 - imageBounds.x1, actionArgs.roi.y1 - imageBounds.y1, actionArgs.roi.width(), actionArgs.roi.height() );
-
-            glMatrixMode(GL_PROJECTION);
-            glLoadIdentity();
-            glOrtho(actionArgs.roi.x1, actionArgs.roi.x2, actionArgs.roi.y1, actionArgs.roi.y2, -1, 1);
-            glMatrixMode(GL_MODELVIEW);
-            glLoadIdentity();
-
-
-            glCheckError();
-
-            // Enable scissor to make the plug-in doesn't render outside of the viewport...
-            glEnable(GL_SCISSOR_TEST);
-            glScissor( actionArgs.roi.x1 - imageBounds.x1, actionArgs.roi.y1 - imageBounds.y1, actionArgs.roi.width(), actionArgs.roi.height() );
-
-            if (_publicInterface->getNode()->isGLFinishRequiredBeforeRender()) {
-                // Ensure that previous asynchronous operations are done (e.g: glTexImage2D) some plug-ins seem to require it (Hitfilm Ignite plugin-s)
-                glFinish();
-            }
+            actionArgs.glContextData = planes.glContextData;
         }
 
         StatusEnum st;
@@ -2693,18 +2489,15 @@ EffectInstance::Implementation::renderHandler(const EffectTLSDataPtr& tls,
                     // An image the plug-in fetched could not be rendered because the graph is too
                     // deep: the result is wrong, don't mark it as rendered in the cache.
                     st = eStatusFailed;
+                } else if ( planes.useOpenGL && tls->currentRenderArgs.openGLInputTextureFailed ) {
+                    // An input could not be loaded into a texture (#1945). The plug-in should have returned
+                    // kOfxStatErrMemory ("The plug-in should abort the GL render and return kOfxStatErrMemory,
+                    // after which the host can decide to retry the operation with CPU based processing",
+                    // ofxGPURender.h, clipLoadTexture), but it may have rendered without that input (e.g. a
+                    // black frame): render the frame again without OpenGL, whatever it returned.
+                    st = eStatusOutOfMemory;
                 }
             }
-        }
-
-        if (planes.useOpenGL) {
-            glDisable(GL_SCISSOR_TEST);
-            glCheckError();
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(textureTarget, 0);
-            glCheckError();
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
-            glCheckError();
         }
 
         renderAborted = _publicInterface->aborted();
@@ -2829,26 +2622,16 @@ EffectInstance::Implementation::renderHandler(const EffectTLSDataPtr& tls,
 
                 if (mappedOriginalInputImage) {
                     it->second.tmpImage->copyUnProcessedChannels(renderMappedRectToRender, planes.outputPremult, originalImagePremultiplication, processChannels, mappedOriginalInputImage, true);
-                    if (useMaskMix) {
-                        it->second.tmpImage->applyMaskMix(renderMappedRectToRender, maskImage.get(), mappedOriginalInputImage.get(), doMask, false, mix);
-                    }
+                }
+                if (useMaskMix) {
+                    // without an original image, the mix is with transparent black
+                    it->second.tmpImage->applyMaskMix(renderMappedRectToRender, maskImage.get(), mappedOriginalInputImage.get(), doMask, false, mix);
                 }
                 if ( ( it->second.fullscaleImage->getComponents() != it->second.tmpImage->getComponents() ) ||
                      ( it->second.fullscaleImage->getBitDepth() != it->second.tmpImage->getBitDepth() ) ) {
                     /*
                      * BitDepth/Components conversion required as well as downscaling, do conversion to a tmp buffer
                      */
-#ifdef BOOST_NO_CXX11_VARIADIC_TEMPLATES
-                    ImagePtr tmp( new Image(it->second.fullscaleImage->getComponents(),
-                                            it->second.tmpImage->getRoD(),
-                                            renderMappedRectToRender,
-                                            mipmapLevel,
-                                            it->second.tmpImage->getPixelAspectRatio(),
-                                            it->second.fullscaleImage->getBitDepth(),
-                                            it->second.fullscaleImage->getPremultiplication(),
-                                            it->second.fullscaleImage->getFieldingOrder(),
-                                            false) );
-#else
                     ImagePtr tmp = std::make_shared<Image>(it->second.fullscaleImage->getComponents(),
                                                              it->second.tmpImage->getRoD(),
                                                              renderMappedRectToRender,
@@ -2858,7 +2641,6 @@ EffectInstance::Implementation::renderHandler(const EffectTLSDataPtr& tls,
                                                              it->second.fullscaleImage->getPremultiplication(),
                                                              it->second.fullscaleImage->getFieldingOrder(),
                                                              false);
-#endif
 
                     it->second.tmpImage->convertToFormat( renderMappedRectToRender,
                                                           _publicInterface->getApp()->getDefaultColorSpaceForBitDepth( it->second.tmpImage->getBitDepth() ),
@@ -2905,9 +2687,9 @@ EffectInstance::Implementation::renderHandler(const EffectTLSDataPtr& tls,
                     }
                 }
 
-                it->second.downscaleImage->copyUnProcessedChannels(actionArgs.roi, planes.outputPremult, originalImagePremultiplication, processChannels, originalInputImage, true, glContext);
+                it->second.downscaleImage->copyUnProcessedChannels(actionArgs.roi, planes.outputPremult, originalImagePremultiplication, processChannels, originalInputImage, true);
                 if (useMaskMix) {
-                    it->second.downscaleImage->applyMaskMix(actionArgs.roi, maskImage.get(), originalInputImage.get(), doMask, false, mix, glContext);
+                    it->second.downscaleImage->applyMaskMix(actionArgs.roi, maskImage.get(), originalInputImage.get(), doMask, false, mix);
                 }
             } // if (renderFullScaleThenDownscale) {
         } // if (it->second.isAllocatedOnTheFly) {
@@ -2978,18 +2760,6 @@ EffectInstance::allocateImagePlaneAndSetInThreadLocalStorage(const ImagePlaneDes
          * Allocate a temporary image for rendering only if using cache
          */
         if (useCache) {
-#ifdef BOOST_NO_CXX11_VARIADIC_TEMPLATES
-            p.tmpImage.reset( new Image(p.renderMappedImage->getComponents(),
-                                        p.renderMappedImage->getRoD(),
-                                        tls->currentRenderArgs.renderWindowPixel,
-                                        p.renderMappedImage->getMipmapLevel(),
-                                        p.renderMappedImage->getPixelAspectRatio(),
-                                        p.renderMappedImage->getBitDepth(),
-                                        p.renderMappedImage->getPremultiplication(),
-                                        p.renderMappedImage->getFieldingOrder(),
-                                        false /*useBitmap*/,
-                                        img->getParams()->getStorageInfo().mode) );
-#else
             p.tmpImage = std::make_shared<Image>(p.renderMappedImage->getComponents(),
                                                    p.renderMappedImage->getRoD(),
                                                    tls->currentRenderArgs.renderWindowPixel,
@@ -3000,7 +2770,6 @@ EffectInstance::allocateImagePlaneAndSetInThreadLocalStorage(const ImagePlaneDes
                                                    p.renderMappedImage->getFieldingOrder(),
                                                    false /*useBitmap*/,
                                                    img->getParams()->getStorageInfo().mode);
-#endif
         } else {
             p.tmpImage = p.renderMappedImage;
         }
@@ -3320,6 +3089,31 @@ EffectInstance::setDoingInteractAction(bool doing)
     _imp->setDuringInteractAction(doing);
 }
 
+namespace {
+// Sets the "during interact action" flag of an effect while one of its overlay actions runs, and clears it when the
+// action ends, also if it throws (#1621)
+class DuringInteractActionSetter
+{
+public:
+    explicit DuringInteractActionSetter(EffectInstance* effect)
+        : _effect(effect)
+    {
+        _effect->setDoingInteractAction(true);
+    }
+
+    ~DuringInteractActionSetter()
+    {
+        _effect->setDoingInteractAction(false);
+    }
+
+    DuringInteractActionSetter(const DuringInteractActionSetter&) = delete;
+    DuringInteractActionSetter& operator=(const DuringInteractActionSetter&) = delete;
+
+private:
+    EffectInstance* const _effect;
+};
+} // anonymous namespace
+
 void
 EffectInstance::drawOverlay_public(double time,
                                    const RenderScale & renderScale,
@@ -3340,13 +3134,12 @@ EffectInstance::drawOverlay_public(double time,
         actualScale = renderScale;
     }
 
-    _imp->setDuringInteractAction(true);
+    DuringInteractActionSetter duringInteractAction(this);
     bool drawHostOverlay = shouldDrawHostOverlay();
     drawOverlay(time, actualScale, view);
     if (drawHostOverlay) {
         getNode()->drawHostOverlay(time, actualScale, view);
     }
-    _imp->setDuringInteractAction(false);
 }
 
 bool
@@ -3376,7 +3169,7 @@ EffectInstance::onOverlayPenDown_public(double time,
     bool ret;
     {
         NON_RECURSIVE_ACTION();
-        _imp->setDuringInteractAction(true);
+        DuringInteractActionSetter duringInteractAction(this);
         bool drawHostOverlay = shouldDrawHostOverlay();
         if (!shouldPreferPluginOverlayOverHostOverlay()) {
             ret = drawHostOverlay ? getNode()->onOverlayPenDownDefault(time, actualScale, view, viewportPos, pos, pressure) : false;
@@ -3389,8 +3182,6 @@ EffectInstance::onOverlayPenDown_public(double time,
                 ret |= getNode()->onOverlayPenDownDefault(time, actualScale, view, viewportPos, pos, pressure);
             }
         }
-
-        _imp->setDuringInteractAction(false);
     }
     checkIfRenderNeeded();
 
@@ -3420,7 +3211,7 @@ EffectInstance::onOverlayPenDoubleClicked_public(double time,
     bool ret;
     {
         NON_RECURSIVE_ACTION();
-        _imp->setDuringInteractAction(true);
+        DuringInteractActionSetter duringInteractAction(this);
         bool drawHostOverlay = shouldDrawHostOverlay();
         if (!shouldPreferPluginOverlayOverHostOverlay()) {
             ret = drawHostOverlay ? getNode()->onOverlayPenDoubleClickedDefault(time, actualScale, view, viewportPos, pos) : false;
@@ -3433,8 +3224,6 @@ EffectInstance::onOverlayPenDoubleClicked_public(double time,
                 ret |= getNode()->onOverlayPenDoubleClickedDefault(time, actualScale, view, viewportPos, pos);
             }
         }
-
-        _imp->setDuringInteractAction(false);
     }
     checkIfRenderNeeded();
 
@@ -3466,7 +3255,7 @@ EffectInstance::onOverlayPenMotion_public(double time,
 
 
     NON_RECURSIVE_ACTION();
-    _imp->setDuringInteractAction(true);
+    DuringInteractActionSetter duringInteractAction(this);
     bool ret;
     bool drawHostOverlay = shouldDrawHostOverlay();
     if (!shouldPreferPluginOverlayOverHostOverlay()) {
@@ -3481,7 +3270,6 @@ EffectInstance::onOverlayPenMotion_public(double time,
         }
     }
 
-    _imp->setDuringInteractAction(false);
     //Don't check if render is needed on pen motion, wait for the pen up
 
     //checkIfRenderNeeded();
@@ -3514,7 +3302,7 @@ EffectInstance::onOverlayPenUp_public(double time,
     bool ret;
     {
         NON_RECURSIVE_ACTION();
-        _imp->setDuringInteractAction(true);
+        DuringInteractActionSetter duringInteractAction(this);
         bool drawHostOverlay = shouldDrawHostOverlay();
         if (!shouldPreferPluginOverlayOverHostOverlay()) {
             ret = drawHostOverlay ? getNode()->onOverlayPenUpDefault(time, actualScale, view, viewportPos, pos, pressure) : false;
@@ -3527,8 +3315,6 @@ EffectInstance::onOverlayPenUp_public(double time,
                 ret |= getNode()->onOverlayPenUpDefault(time, actualScale, view, viewportPos, pos, pressure);
             }
         }
-
-        _imp->setDuringInteractAction(false);
     }
     checkIfRenderNeeded();
 
@@ -3560,12 +3346,11 @@ EffectInstance::onOverlayKeyDown_public(double time,
     bool ret;
     {
         NON_RECURSIVE_ACTION();
-        _imp->setDuringInteractAction(true);
+        DuringInteractActionSetter duringInteractAction(this);
         ret = onOverlayKeyDown(time, actualScale, view, key, modifiers, keyText);
         if (!ret && shouldDrawHostOverlay()) {
             ret |= getNode()->onOverlayKeyDownDefault(time, actualScale, view, key, modifiers);
         }
-        _imp->setDuringInteractAction(false);
     }
     checkIfRenderNeeded();
 
@@ -3597,12 +3382,11 @@ EffectInstance::onOverlayKeyUp_public(double time,
     {
         NON_RECURSIVE_ACTION();
 
-        _imp->setDuringInteractAction(true);
+        DuringInteractActionSetter duringInteractAction(this);
         ret = onOverlayKeyUp(time, actualScale, view, key, modifiers, keyText);
         if (!ret && shouldDrawHostOverlay()) {
             ret |= getNode()->onOverlayKeyUpDefault(time, actualScale, view, key, modifiers);
         }
-        _imp->setDuringInteractAction(false);
     }
     checkIfRenderNeeded();
 
@@ -3633,12 +3417,11 @@ EffectInstance::onOverlayKeyRepeat_public(double time,
     bool ret;
     {
         NON_RECURSIVE_ACTION();
-        _imp->setDuringInteractAction(true);
+        DuringInteractActionSetter duringInteractAction(this);
         ret = onOverlayKeyRepeat(time, actualScale, view, key, modifiers, keyText);
         if (!ret && shouldDrawHostOverlay()) {
             ret |= getNode()->onOverlayKeyRepeatDefault(time, actualScale, view, key, modifiers);
         }
-        _imp->setDuringInteractAction(false);
     }
     checkIfRenderNeeded();
 
@@ -3666,13 +3449,11 @@ EffectInstance::onOverlayFocusGained_public(double time,
     bool ret;
     {
         NON_RECURSIVE_ACTION();
-        _imp->setDuringInteractAction(true);
+        DuringInteractActionSetter duringInteractAction(this);
         ret = onOverlayFocusGained(time, actualScale, view);
         if (shouldDrawHostOverlay()) {
             ret |= getNode()->onOverlayFocusGainedDefault(time, actualScale, view);
         }
-
-        _imp->setDuringInteractAction(false);
     }
     checkIfRenderNeeded();
 
@@ -3701,13 +3482,11 @@ EffectInstance::onOverlayFocusLost_public(double time,
     bool ret;
     {
         NON_RECURSIVE_ACTION();
-        _imp->setDuringInteractAction(true);
+        DuringInteractActionSetter duringInteractAction(this);
         ret = onOverlayFocusLost(time, actualScale, view);
         if (shouldDrawHostOverlay()) {
             ret |= getNode()->onOverlayFocusLostDefault(time, actualScale, view);
         }
-
-        _imp->setDuringInteractAction(false);
     }
     checkIfRenderNeeded();
 
@@ -3778,6 +3557,25 @@ EffectInstance::getTransform_public(double time,
     return getTransform(time, renderScale, draftRender, view, inputToTransform, transform);
 }
 
+// Whether the writer is rendered by a render that is not its own render to disk (its Render button,
+// app.render(), NatronRenderer -w...): a render of a node or of another writer downstream, of the Viewer,
+// of a preview. A render to disk is sequential, and its root is the writer (the embedded writer of a
+// Write node, see DefaultRenderFrameRunnable::renderFrame()) or the Write node that contains it. Read
+// from the arguments of the current render, which this thread set: false outside a render.
+static bool
+isWriterPulledByAnotherRender(const EffectInstance& writer)
+{
+    const ParallelRenderArgsPtr frameArgs = writer.getParallelRenderArgsTLS();
+
+    if (!frameArgs) {
+        return false;
+    }
+    const NodePtr node = writer.getNode();
+    const bool isRoot = frameArgs->treeRoot && ( (frameArgs->treeRoot == node) || (frameArgs->treeRoot == node->getIOContainer()) );
+
+    return !isRoot || !frameArgs->isSequentialRender;
+}
+
 bool
 EffectInstance::isIdentity_public(bool useIdentityCache, // only set to true when calling for the whole image (not for a subrect)
                                   U64 hash,
@@ -3789,6 +3587,17 @@ EffectInstance::isIdentity_public(bool useIdentityCache, // only set to true whe
                                   ViewIdx* inputView,
                                   int* inputNb)
 {
+    // A writer writes its files only in its own render to disk: pulled by another render, it passes its
+    // input through, as its render action does, but without writing a file (#815). This depends on the
+    // current render, not on the hash: never in the identity cache.
+    if ( isWriter() && isWriterPulledByAnotherRender(*this) ) {
+        *inputNb = 0;
+        *inputTime = time;
+        *inputView = view;
+
+        return true;
+    }
+
     if (useIdentityCache) {
         double timeF = 0.;
         bool foundInCache = _imp->actionsCache->getIdentityResult(hash, time, view, inputNb, inputView, &timeF);
@@ -3871,33 +3680,68 @@ EffectInstance::getRegionOfDefinitionFromCache(U64 hash,
 }
 
 namespace {
-// The RoD failures of the traversal in progress on this thread. A failure is not kept in the actions cache
-// (#1602), so without this an effect whose RoD fails (a Read without its file) is asked again once per
-// path to it, which is exponential on chains of diamonds.
-typedef std::pair<std::pair<const EffectInstance*, U64>, std::pair<double, std::pair<int, unsigned int> > > RoDFailureKey;
-
-struct RoDFailureThreadData
+// The RoD failures found on this thread during the outermost getRegionOfDefinition_public() call in progress.
+// A failure is not kept in the actions cache (#1602, #1649), so without this an effect whose RoD fails (a Read
+// without its file) is asked again each time a node downstream asks for it. An OFX effect that replies default
+// asks for the RoD of its Source twice (in HostSupport's default RoD, then in
+// OfxEffectInstance::getRegionOfDefinition()), so a chain of n such effects asked the failing node 2^n times.
+struct RoDFailureKey
 {
-    int depth;
-    std::set<RoDFailureKey> failed;
+    const EffectInstance* effect;
+    U64 hash;
+    double time;
+    int view;
+    unsigned int mipmapLevel;
+
+    bool operator<(const RoDFailureKey& other) const
+    {
+        return std::tie(effect, hash, time, view, mipmapLevel) <
+               std::tie(other.effect, other.hash, other.time, other.view, other.mipmapLevel);
+    }
 };
 
-thread_local RoDFailureThreadData tRoDFailures = {};
+using RoDFailureSet = std::set<RoDFailureKey>;
 
+// The failures of the outermost RoDFailureScope of this thread, null outside any scope. A plain pointer, so the
+// thread_local needs no dynamic initialisation (see GraphDepthGuard).
+thread_local RoDFailureSet* tRoDFailures = nullptr;
+
+// The outermost scope of a thread owns the set of failures, the nested ones use it. The failures are forgotten
+// when the outermost scope ends: the next request asks again (the missing file may be there now).
 class RoDFailureScope
 {
 public:
     RoDFailureScope()
+        : _outermost(tRoDFailures == nullptr)
     {
-        ++tRoDFailures.depth;
+        if (_outermost) {
+            tRoDFailures = &_failures;
+        }
     }
 
     ~RoDFailureScope()
     {
-        if (--tRoDFailures.depth == 0) {
-            tRoDFailures.failed.clear();
+        if (_outermost) {
+            tRoDFailures = nullptr;
         }
     }
+
+    RoDFailureScope(const RoDFailureScope&) = delete;
+    RoDFailureScope& operator=(const RoDFailureScope&) = delete;
+
+    bool hasFailed(const RoDFailureKey& key) const
+    {
+        return tRoDFailures->count(key) != 0;
+    }
+
+    void setFailed(const RoDFailureKey& key)
+    {
+        tRoDFailures->insert(key);
+    }
+
+private:
+    const bool _outermost;
+    RoDFailureSet _failures; // used by the outermost scope only
 };
 } // anon namespace
 
@@ -3922,10 +3766,9 @@ EffectInstance::getRegionOfDefinition_public(U64 hash,
 
     unsigned int mipmapLevel = scale.toMipmapLevel();
     RoDFailureScope failureScope;
-    const RoDFailureKey failureKey( std::make_pair(static_cast<const EffectInstance*>(this), hash),
-                                    std::make_pair( time, std::make_pair( (int)view, mipmapLevel ) ) );
-    if ( tRoDFailures.failed.find(failureKey) != tRoDFailures.failed.end() ) {
-        // already failed in this traversal
+    const RoDFailureKey failureKey = { this, hash, time, view, mipmapLevel };
+    if ( failureScope.hasFailed(failureKey) ) {
+        // already failed during this request
         return eStatusFailed;
     }
     bool foundInCache = _imp->actionsCache->getRoDResult(hash, time, view, mipmapLevel, rod);
@@ -3981,7 +3824,7 @@ EffectInstance::getRegionOfDefinition_public(U64 hash,
             if ( (ret != eStatusOK) && (ret != eStatusReplyDefault) ) {
                 // rod is not valid. Don't cache the failure: it would be taken for an empty RoD (#1602)
                 if (ret == eStatusFailed) {
-                    tRoDFailures.failed.insert(failureKey);
+                    failureScope.setFailed(failureKey);
                 }
 
                 return ret;
@@ -4078,6 +3921,16 @@ EffectInstance::getFrameRange_public(U64 hash,
             }
         }
 
+        // The frame range of an effect usually depends on the frame ranges of its inputs: this recurses upstream, once
+        // per node. Stop before the stack overflows (#1440), with the frame range of an effect that has no input. The
+        // frame ranges computed meanwhile are not cached (ActionsCache::setTimeDomainResult()).
+        GraphDepthGuard depthGuard(eGraphTraversalFrameRange, this);
+        if ( depthGuard.isTooDeep() ) {
+            *first = std::numeric_limits<int>::min();
+            *last = std::numeric_limits<int>::max();
+
+            return;
+        }
         NON_RECURSIVE_ACTION();
         getFrameRange(first, last);
         _imp->actionsCache->setTimeDomainResult(hash, *first, *last);
@@ -4095,7 +3948,7 @@ EffectInstance::beginSequenceRender_public(double first,
                                            bool draftMode,
                                            ViewIdx view,
                                            bool isOpenGLRender,
-                                           const EffectInstance::OpenGLContextEffectDataPtr& glContextData)
+                                           void* glContextData)
 {
     NON_RECURSIVE_ACTION();
     REPORT_CURRENT_THREAD_ACTION( kOfxImageEffectActionBeginSequenceRender, getNode() );
@@ -4118,7 +3971,7 @@ EffectInstance::endSequenceRender_public(double first,
                                          bool draftMode,
                                          ViewIdx view,
                                          bool isOpenGLRender,
-                                         const EffectInstance::OpenGLContextEffectDataPtr& glContextData)
+                                         void* glContextData)
 {
     NON_RECURSIVE_ACTION();
     REPORT_CURRENT_THREAD_ACTION( kOfxImageEffectActionEndSequenceRender, getNode() );
@@ -4131,16 +3984,38 @@ EffectInstance::endSequenceRender_public(double first,
 }
 
 EffectInstancePtr
-EffectInstance::getOrCreateRenderInstance()
+EffectInstance::getOrCreateRenderInstance(const OFX::Host::OpenGL::Context* glContext)
 {
+    // an instance attached to another OpenGL context would have to wait for that context (Attachment)
+    const auto fits = [glContext](const EffectInstance* instance) {
+        if (!glContext) {
+            return true;
+        }
+        const OFX::Host::OpenGL::Context* attached = instance->getAttachedOpenGLContext();
+
+        return !attached || (attached == glContext);
+    };
     QMutexLocker k(&_imp->renderClonesMutex);
-    if (!_imp->isDoingInstanceSafeRender) {
+    if ( !_imp->isDoingInstanceSafeRender && fits(this) ) {
         // The main instance is not rendering, use it
         _imp->isDoingInstanceSafeRender = true;
         return shared_from_this();
     }
     // Ok get a clone
-    if (!_imp->renderClonesPool.empty()) {
+    for (std::list<EffectInstancePtr>::iterator it = _imp->renderClonesPool.begin(); it != _imp->renderClonesPool.end(); ++it) {
+        if ( fits( it->get() ) ) {
+            EffectInstancePtr ret = *it;
+            _imp->renderClonesPool.erase(it);
+            ret->_imp->isDoingInstanceSafeRender = true;
+            refreshRenderCloneState(ret);
+            return ret;
+        }
+    }
+    // No idle instance fits: a new clone, unless there are already as many clones as contexts (then one switches,
+    // waiting for its context, rather than the clones growing with each context they were used on)
+    const bool enoughClones = glContext && appPTR->getGPUContextPool() &&
+                              ( (int)_imp->renderClonesPool.size() >= appPTR->getGPUContextPool()->maxContexts() );
+    if ( (!glContext || enoughClones) && !_imp->renderClonesPool.empty() ) {
         EffectInstancePtr ret =  _imp->renderClonesPool.front();
         _imp->renderClonesPool.pop_front();
         ret->_imp->isDoingInstanceSafeRender = true;
@@ -4160,10 +4035,32 @@ EffectInstance::getOrCreateRenderInstance()
 }
 
 void
-EffectInstance::clearRenderInstances()
+EffectInstance::clearRenderInstances(bool deferOpenGLDetach)
 {
-    QMutexLocker k(&_imp->renderClonesMutex);
-    _imp->renderClonesPool.clear();
+    std::list<EffectInstancePtr> clones;
+    {
+        QMutexLocker k(&_imp->renderClonesMutex);
+        clones.swap(_imp->renderClonesPool);
+    }
+    // A clone attached to an OpenGL context is detached later, by the next frame render that takes that context:
+    // here (often the main thread, on a parameter change) its detach would wait for the render thread holding the
+    // context (GPUContextPool::deferDetach())
+    GPUContextPool* pool = appPTR ? appPTR->getGPUContextPool() : nullptr;
+    if (pool && !deferOpenGLDetach && !_imp->mainInstance) {
+        // the clones deferred before (a clone has none)
+        pool->detachDeferredClonesOf(this);
+    }
+    if (pool && deferOpenGLDetach) {
+        for (std::list<EffectInstancePtr>::iterator it = clones.begin(); it != clones.end(); ) {
+            if ( (*it)->getAttachedOpenGLContext() ) {
+                pool->deferDetach(this, *it);
+                it = clones.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    // the clones are destroyed here, outside the lock: their destructor calls the plug-in
 }
 
 void
@@ -4180,97 +4077,6 @@ EffectInstance::releaseRenderInstance(const EffectInstancePtr& instance)
 
     // Make this instance available again
     _imp->renderClonesPool.push_back(instance);
-}
-
-/**
- * @brief This function calls the implementation specific attachOpenGLContext()
- **/
-StatusEnum
-EffectInstance::attachOpenGLContext_public(const OSGLContextPtr& glContext,
-                                           EffectInstance::OpenGLContextEffectDataPtr* data)
-{
-    NON_RECURSIVE_ACTION();
-    bool concurrentGLRender = supportsConcurrentOpenGLRenders();
-    std::unique_ptr<QtCompat::MutexLock> locker;
-    if (concurrentGLRender) {
-        locker.reset( new QtCompat::MutexLock(&_imp->attachedContextsMutex) );
-    } else {
-        _imp->attachedContextsMutex.lock();
-    }
-
-    OpenGLContextEffectsMap::iterator found = _imp->attachedContexts.find(glContext);
-    if ( found != _imp->attachedContexts.end() ) {
-        // The context is already attached
-        *data = found->second;
-
-        return eStatusOK;
-    }
-
-
-    StatusEnum ret = attachOpenGLContext(data);
-
-    if ( (ret == eStatusOK) || (ret == eStatusReplyDefault) ) {
-        if (!concurrentGLRender) {
-            (*data)->setHasTakenLock(true);
-        }
-        _imp->attachedContexts.insert( std::make_pair(glContext, *data) );
-    } else if (!concurrentGLRender) {
-        // the lock taken above without a locker (concurrent renders: the locker releases it)
-        _imp->attachedContextsMutex.unlock();
-    }
-
-    // Take the lock until dettach is called for plug-ins that do not support concurrent GL renders
-    return ret;
-}
-
-void
-EffectInstance::dettachAllOpenGLContexts()
-{
-    QMutexLocker locker(&_imp->attachedContextsMutex);
-
-    for (EffectInstance::OpenGLContextEffectsMap::iterator it = _imp->attachedContexts.begin(); it != _imp->attachedContexts.end(); ++it) {
-        OSGLContextPtr context = it->first.lock();
-        if (!context) {
-            continue;
-        }
-        context->setContextCurrentNoRender();
-        if (it->second.use_count() == 1) {
-            // If no render is using it, dettach the context
-            dettachOpenGLContext(it->second);
-        }
-    }
-    if ( !_imp->attachedContexts.empty() ) {
-        OSGLContext::unsetCurrentContextNoRender();
-    }
-    _imp->attachedContexts.clear();
-}
-
-/**
- * @brief This function calls the implementation specific dettachOpenGLContext()
- **/
-StatusEnum
-EffectInstance::dettachOpenGLContext_public(const OSGLContextPtr& glContext, const EffectInstance::OpenGLContextEffectDataPtr& data)
-{
-    NON_RECURSIVE_ACTION();
-    bool concurrentGLRender = supportsConcurrentOpenGLRenders();
-    std::unique_ptr<QtCompat::MutexLock> locker;
-    if (concurrentGLRender) {
-        locker.reset( new QtCompat::MutexLock(&_imp->attachedContextsMutex) );
-    }
-
-
-    bool mustUnlock = data->getHasTakenLock();
-    EffectInstance::OpenGLContextEffectsMap::iterator found = _imp->attachedContexts.find(glContext);
-    if ( found != _imp->attachedContexts.end() ) {
-        _imp->attachedContexts.erase(found);
-    }
-
-    StatusEnum ret = dettachOpenGLContext(data);
-    if (mustUnlock) {
-        _imp->attachedContextsMutex.unlock();
-    }
-
-    return ret;
 }
 
 bool
@@ -4307,7 +4113,7 @@ EffectInstance::clearActionsCache()
 
 
 
-void
+EffectInstance::ComponentsNeededStatusEnum
 EffectInstance::getComponentsNeededAndProduced(double time,
                                                ViewIdx view,
                                                EffectInstance::ComponentsNeededMap* comps,
@@ -4320,6 +4126,7 @@ EffectInstance::getComponentsNeededAndProduced(double time,
     std::list<ImagePlaneDesc> passThroughPlanes;
     getComponentsNeededDefault(time, view, comps, &passThroughPlanes,  &processAllRequested, passThroughTime, passThroughView, &processChannels, passThroughInputNb);
 
+    return eComponentsNeededStatusOK;
 }
 
 void
@@ -4482,7 +4289,7 @@ EffectInstance::getComponentsNeededDefault(double time, ViewIdx view,
     } // for each input
 }
 
-void
+StatusEnum
 EffectInstance::getComponentsNeededAndProduced_public(U64 hash,
                                                       double time,
                                                       ViewIdx view,
@@ -4502,7 +4309,7 @@ EffectInstance::getComponentsNeededAndProduced_public(U64 hash,
         bool foundInCache = _imp->actionsCache->getComponentsNeededResults(hash, time, view, comps, processChannels, processAllRequested, passThroughPlanes, passThroughInputNb, &ptView, passThroughTime);
         if (foundInCache) {
             *passThroughView = ptView;
-            return;
+            return eStatusOK;
         }
     }
     
@@ -4510,13 +4317,18 @@ EffectInstance::getComponentsNeededAndProduced_public(U64 hash,
     if ( !isMultiPlanar() ) {
         getComponentsNeededDefault(time, view, comps, passThroughPlanes, processAllRequested, passThroughTime, passThroughView, processChannels, passThroughInputNb);
         _imp->actionsCache->setComponentsNeededResults(hash, time, view, *comps, *processChannels, *processAllRequested, *passThroughPlanes, *passThroughInputNb, ViewIdx(*passThroughView), *passThroughTime);
-        return;
+        return eStatusOK;
     }
 
 
-    // call the getClipComponents action
-
-    getComponentsNeededAndProduced(time, view, comps, passThroughTime, passThroughView, passThroughInputNb);
+    // call the getClipComponents action. Only a success is cached: otherwise, the next call calls the action
+    // again (#2063).
+    const ComponentsNeededStatusEnum actionStatus = getComponentsNeededAndProduced(time, view, comps, passThroughTime, passThroughView, passThroughInputNb);
+    if (actionStatus == eComponentsNeededStatusFailed) {
+        return eStatusFailed;
+    } else if (actionStatus == eComponentsNeededStatusOutOfMemory) {
+        return eStatusOutOfMemory;
+    }
 
 
     // upstreamAvailableLayers now contain all available planes in input of this node
@@ -4571,8 +4383,11 @@ EffectInstance::getComponentsNeededAndProduced_public(U64 hash,
     
     *processAllRequested = false;
 
-    _imp->actionsCache->setComponentsNeededResults(hash, time, view, *comps, *processChannels, *processAllRequested, *passThroughPlanes, *passThroughInputNb, ViewIdx(*passThroughView), *passThroughTime);
+    if (actionStatus == eComponentsNeededStatusOK) {
+        _imp->actionsCache->setComponentsNeededResults(hash, time, view, *comps, *processChannels, *processAllRequested, *passThroughPlanes, *passThroughInputNb, ViewIdx(*passThroughView), *passThroughTime);
+    }
 
+    return eStatusOK;
 } // EffectInstance::getComponentsNeededAndProduced_public
 
 
@@ -4601,7 +4416,8 @@ EffectInstance::getAvailableLayers(double time, ViewIdx view, int inputNb, std::
         int passThroughInputNb = -1; // prevent infinite recursion, because getComponentsNeededAndProduced_public() may call getAvailableLayers()
         std::bitset<4> processChannels;
         bool processAll = false;
-        effect->getComponentsNeededAndProduced_public(getRenderHash(), time, view, &comps, &passThroughLayers, &processAll, &passThroughTime, &passThroughView, &processChannels, &passThroughInputNb);
+        // if the getClipComponents action of the effect fails, it has no layers
+        ignore_result( effect->getComponentsNeededAndProduced_public(getRenderHash(), time, view, &comps, &passThroughLayers, &processAll, &passThroughTime, &passThroughView, &processChannels, &passThroughInputNb) );
 
         // Merge pass-through planes produced + pass-through available planes and make it as the pass-through planes for this node
         // if they are not produced by this node
@@ -4866,20 +4682,6 @@ EffectInstance::onKnobValueChanged_public(KnobI* k,
             if (isAbortable) {
                 isAbortable->setAbortInfo( isRenderUserInteraction, abortInfo, node->getEffectInstance() );
             }
-#ifdef BOOST_NO_CXX11_VARIADIC_TEMPLATES
-            setter.reset( new ParallelRenderArgsSetter( time,
-                                                        viewIdx, //view
-                                                        isRenderUserInteraction, // isRenderUserInteraction
-                                                        isSequentialRender, // isSequential
-                                                        abortInfo, // abortInfo
-                                                        node, // treeRoot
-                                                        0, //texture index
-                                                        getApp()->getTimeLine().get(),
-                                                        NodePtr(), // activeRotoPaintNode
-                                                        true, // isAnalysis
-                                                        false, // draftMode
-                                                        RenderStatsPtr() ) );
-#else
             setter = std::make_shared<ParallelRenderArgsSetter>( time,
                                                                   viewIdx, //view
                                                                   isRenderUserInteraction, // isRenderUserInteraction
@@ -4892,7 +4694,6 @@ EffectInstance::onKnobValueChanged_public(KnobI* k,
                                                                   true, // isAnalysis
                                                                   false, // draftMode
                                                                   RenderStatsPtr() );
-#endif
         }
         {
             RECURSIVE_ACTION();
@@ -5343,31 +5144,73 @@ EffectInstance::isFrameVaryingOrAnimated_Recursive() const
 {
     // Iterative, with a set of visited nodes: the recursion overflowed the stack on very deep graphs
     // (#1440), and it visited a node once per path to it, which is exponential on chains of diamonds.
+    // renderRoI() calls this on every node of the tree: the result of each visited node is kept in its
+    // render args of this thread, if it has some, so that a render doesn't walk the graph upstream of
+    // every node again, which is quadratic in the depth of the graph.
+    struct Visit
+    {
+        const EffectInstance* effect;
+        EffectInstancePtr keepAlive; // keeps the visited input alive (null for this)
+        ParallelRenderArgsPtr args; // where its result is kept (null if it has no render args)
+        int nextInput;
+    };
     std::set<const EffectInstance*> visited;
-    std::vector<EffectInstancePtr> toVisit; // the inputs to visit, kept alive until they are visited
-    EffectInstancePtr current; // keeps the visited input alive
-    const EffectInstance* node = this;
+    std::vector<Visit> path; // from this to the node whose inputs are being visited
 
-    for (;;) {
-        if ( visited.insert(node).second ) {
-            if ( node->isFrameVarying() || node->getHasAnimation() || node->getNode()->getRotoContext() ) {
-                return true;
-            }
-            const int maxInputs = node->getNInputs();
-            for (int i = maxInputs - 1; i >= 0; --i) { // input 0 is visited first, as before
-                EffectInstancePtr input = node->getInput(i);
-                if (input) {
-                    toVisit.push_back(input);
-                }
-            }
-        }
-        if ( toVisit.empty() ) {
+    // Returns true if effect, or the graph upstream of it, is frame varying or animated, as far as it is
+    // known. Otherwise, effect is pushed on path if its inputs remain to be visited.
+    auto visit = [&visited, &path](const EffectInstance* effect,
+                                   EffectInstancePtr keepAlive) {
+        if ( !visited.insert(effect).second ) {
+            // already visited: the graph has no cycle, so its result is false (true ends the walk)
             return false;
         }
-        current = toVisit.back();
-        toVisit.pop_back();
-        node = current.get();
+        ParallelRenderArgsPtr args = effect->getParallelRenderArgsTLS();
+        if (args) {
+            const signed char known = args->frameVaryingOrAnimatedRecursive.load(std::memory_order_relaxed);
+            if (known >= 0) {
+                return known == 1;
+            }
+        }
+        if ( effect->isFrameVarying() || effect->getHasAnimation() || effect->getNode()->getRotoContext() ) {
+            if (args) {
+                args->frameVaryingOrAnimatedRecursive.store(1, std::memory_order_relaxed);
+            }
+
+            return true;
+        }
+        path.push_back( Visit { effect, std::move(keepAlive), std::move(args), 0 } );
+
+        return false;
+    };
+
+    bool result = visit( this, EffectInstancePtr() );
+    while ( !result && !path.empty() ) {
+        // not a reference: visit() may reallocate path
+        const EffectInstance* const effect = path.back().effect;
+        const int inputNb = path.back().nextInput++;
+        if ( inputNb < effect->getNInputs() ) {
+            // input 0 is visited first, as before
+            EffectInstancePtr input = effect->getInput(inputNb);
+            if (input) {
+                const EffectInstance* const inputEffect = input.get();
+                result = visit( inputEffect, std::move(input) );
+            }
+        } else {
+            if (path.back().args) {
+                path.back().args->frameVaryingOrAnimatedRecursive.store(0, std::memory_order_relaxed);
+            }
+            path.pop_back();
+        }
     }
+    // the nodes left on path are downstream of the one that is frame varying or animated
+    for (std::vector<Visit>::const_iterator it = path.begin(); it != path.end(); ++it) {
+        if (it->args) {
+            it->args->frameVaryingOrAnimatedRecursive.store(1, std::memory_order_relaxed);
+        }
+    }
+
+    return result;
 }
 
 bool

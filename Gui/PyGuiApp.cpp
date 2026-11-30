@@ -26,6 +26,7 @@
 #include "PyGuiApp.h"
 
 #include <algorithm> // max
+#include <cstdio> // snprintf
 #include <stdexcept>
 
 CLANG_DIAG_OFF(deprecated)
@@ -732,8 +733,25 @@ PyViewer::redraw()
     _viewer->redrawGLWidgets();
 }
 
-// defined below, with saveScreenshot()
-static bool isMainThread();
+// The GUI functions may only run in the main thread: some Python callbacks (e.g. afterFrameRender) run in
+// render threads
+static bool
+isMainThread()
+{
+    return QThread::currentThread() == QCoreApplication::instance()->thread();
+}
+
+// True in the main thread, else raises RuntimeError
+static bool
+checkMainThread(const char* function)
+{
+    if ( isMainThread() ) {
+        return true;
+    }
+    PyErr_Format(PyExc_RuntimeError, "%s must be called from the main thread", function);
+
+    return false;
+}
 
 ViewerGL*
 PyViewer::getViewerGL() const
@@ -750,7 +768,7 @@ PyViewer::getViewerGL() const
 void
 PyViewer::fit()
 {
-    if ( getViewerGL() ) {
+    if ( checkMainThread("PyViewer.fit()") && getViewerGL() ) {
         _viewer->centerViewer();
     }
 }
@@ -766,14 +784,16 @@ PyViewer::getZoom() const
 void
 PyViewer::setZoom(double zoom)
 {
-    ViewerGL* gl = getViewerGL();
-
-    if (!gl) {
-        return;
-    }
     if ( !(zoom > 0.) ) {
         PyErr_SetString(PyExc_ValueError, "the zoom factor must be positive");
 
+        return;
+    }
+    if ( !checkMainThread("PyViewer.setZoom()") ) {
+        return;
+    }
+    ViewerGL* gl = getViewerGL();
+    if (!gl) {
         return;
     }
     gl->setZoomFactorAroundCenter(zoom);
@@ -800,8 +820,10 @@ void
 PyViewer::setCenter(double x,
                     double y)
 {
+    if ( !checkMainThread("PyViewer.setCenter()") ) {
+        return;
+    }
     ViewerGL* gl = getViewerGL();
-
     if (gl) {
         gl->setCenter(x, y);
     }
@@ -852,15 +874,17 @@ PyViewer::getPixel(double x,
 
         return ret;
     }
-    if ( !isMainThread() ) {
-        PyErr_SetString(PyExc_RuntimeError, "PyViewer.getPixel() must be called from the main thread");
-
+    if ( !checkMainThread("PyViewer.getPixel()") ) {
         return ret;
     }
     float r, g, b, a;
     unsigned int mipmapLevel;
     if ( !gl || !gl->getColorAt(x, y, true /*forceLinear*/, input, &r, &g, &b, &a, &mipmapLevel) ) {
-        PyErr_Format(PyExc_ValueError, "the viewer shows no image at (%g, %g)", x, y);
+        // PyErr_Format() has no floating-point conversions (Python 3.12+ raises SystemError on %g): format
+        // the message first
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "the viewer shows no image at (%g, %g)", x, y);
+        PyErr_SetString(PyExc_ValueError, msg);
 
         return ret;
     }
@@ -887,9 +911,7 @@ PyViewer::getImage(RectD* bounds,
 
         return false;
     }
-    if ( !isMainThread() ) {
-        PyErr_SetString(PyExc_RuntimeError, "PyViewer.getImage() must be called from the main thread");
-
+    if ( !checkMainThread("PyViewer.getImage()") ) {
         return false;
     }
     if ( !gl || !gl->getLinearImage(input, region ? *region : RectD(), bounds, pixels) ) {
@@ -1102,14 +1124,6 @@ PyViewer::getCurrentView() const
     return _viewer->getCurrentView().value();
 }
 
-// The GUI functions below may only run in the main thread: some Python callbacks (e.g.
-// afterFrameRender) run in render threads
-static bool
-isMainThread()
-{
-    return QThread::currentThread() == QCoreApplication::instance()->thread();
-}
-
 /**
  * @brief Renders widget into an image with QWidget::grab(), and pastes the framebuffer of
  * the visible QOpenGLWidget's it contains at their position: grab() may leave them black.
@@ -1139,6 +1153,12 @@ grabWidgetWithOpenGL(QWidget* widget)
         if ( fb.isNull() ) {
             continue;
         }
+        // The framebuffer is displayed opaque, but grabFramebuffer() returns it as Format_RGB32 with the
+        // framebuffer's alpha left in the unused byte (e.g. the viewer draws its image without blending, so
+        // there it is the image's alpha; the histogram clears with alpha 0), and drawImage() copies that
+        // byte into the screenshot. The conversion sets it to 255 (no Natron GL widget requests an alpha
+        // buffer, so the image is always Format_RGB32; Qt 5.15 and Qt 6 read it back the same way).
+        fb = fb.convertToFormat(QImage::Format_ARGB32_Premultiplied);
         const QPoint pos = (gl == widget) ? QPoint(0, 0) : gl->mapTo( widget, QPoint(0, 0) );
         // only paint the part of the GL widget that is not hidden by its parents (e.g. a scroll area)
         p.save();

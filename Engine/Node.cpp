@@ -32,6 +32,8 @@
 #include <cassert>
 #include <stdexcept>
 #include <sstream> // stringstream
+#include <unordered_set>
+#include <vector>
 
 #include "Global/Macros.h"
 
@@ -76,6 +78,7 @@
 #include "Engine/MemoryInfo.h" // printAsRAM
 #include "Engine/NodeGroup.h"
 #include "Engine/NodeGuiI.h"
+#include "Engine/NodeGuiSerialization.h"
 #include "Engine/NodeSerialization.h"
 #include "Engine/OfxEffectInstance.h"
 #include "Engine/ProjectSerialization.h"
@@ -224,6 +227,23 @@ Node::createRotoContextConditionnally()
         _imp->rotoContext = RotoContext::create( shared_from_this() );
         _imp->effect->endChanges(true);
         _imp->rotoContext->createBaseLayer();
+    }
+    if ( isRotoPaintingNode() ) {
+        // The shapes of the Roto and RotoPaint nodes are rendered by internal nodes of openfx-misc (see
+        // RotoDrawableItem::createNodes()): without them, no shape can be created. Fail here, as the Tracker
+        // node does without its internal nodes, so that createNode() returns null (#1828). After the context
+        // is created: the destruction of a Roto or RotoPaint node needs it.
+        const char* const requiredIDs[] = { PLUGINID_OFX_ROTO, PLUGINID_OFX_MERGE };
+        for (const char* id : requiredIDs) {
+            try {
+                Plugin* plugin = appPTR->getPluginBinary(QString::fromUtf8(id), -1, -1, false);
+                Q_UNUSED(plugin);
+            } catch (const std::invalid_argument&) { // not found
+                throw std::runtime_error( tr("The %1 node requires the %2 plug-in of openfx-misc (Misc.ofx.bundle) to be installed")
+                                          .arg( _imp->plugin->getPluginLabel() )
+                                          .arg( QString::fromUtf8(id) ).toStdString() );
+            }
+        }
     }
 }
 
@@ -863,6 +883,50 @@ Node::getCacheID() const
     return _imp->cacheID;
 }
 
+/**
+ * @brief Visits the nodes in the order of the recursion
+ *     void visit(node) { if (node is in visited) return; add node to visited; for (n : visitNode(node)) visit(n); }
+ * without its stack frame per node, which overflowed the stack on deep graphs (#1611). visitNode(node) does the work on
+ * node and returns the nodes to visit next, in order. visited may be shared by several searches.
+ **/
+template <typename NodeT, typename VisitNode>
+static void
+visitNodesDepthFirst(NodeT* root,
+                     std::unordered_set<const Node*>& visited,
+                     VisitNode visitNode)
+{
+    std::vector<NodePtr> toVisit;
+    const auto visit = [&visited, &visitNode, &toVisit](NodeT* node) {
+        if ( visited.insert(node).second ) {
+            const NodesList next = visitNode(node);
+            toVisit.insert( toVisit.end(), next.rbegin(), next.rend() );
+        }
+    };
+
+    visit(root);
+    while ( !toVisit.empty() ) {
+        const NodePtr node = std::move( toVisit.back() );
+        toVisit.pop_back();
+        visit( node.get() );
+    }
+}
+
+// The nodes of nodes that still exist, in order
+static NodesList
+lockNodes(const NodesWList& nodes)
+{
+    NodesList locked;
+
+    for (NodesWList::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
+        NodePtr node = it->lock();
+        if (node) {
+            locked.push_back( std::move(node) );
+        }
+    }
+
+    return locked;
+}
+
 bool
 Node::computeHashInternal()
 {
@@ -961,21 +1025,16 @@ Node::computeHashInternal()
     return hashChanged;
 } // Node::computeHashInternal
 
-void
-Node::computeHashRecursive(std::list<Node*>& marked)
+NodesList
+Node::computeHashOfThisNode()
 {
-    if ( std::find(marked.begin(), marked.end(), this) != marked.end() ) {
-        return;
-    }
-
     bool hasChanged = computeHashInternal();
-    marked.push_back(this);
     if (!hasChanged) {
         //Nothing changed, no need to recurse on outputs
-        return;
+        return NodesList();
     }
 
-
+    NodesList nodesToVisit;
     bool isRotoPaint = _imp->effect->isRotoPaintNode();
 
     ///call it on all the outputs
@@ -989,7 +1048,7 @@ Node::computeHashRecursive(std::list<Node*>& marked)
         if ( isRotoPaint && attachedStroke && (attachedStroke->getContext()->getNode().get() == this) ) {
             continue;
         }
-        (*it)->computeHashRecursive(marked);
+        nodesToVisit.push_back(*it);
     }
 
 
@@ -997,11 +1056,20 @@ Node::computeHashRecursive(std::list<Node*>& marked)
     if (_imp->rotoContext) {
         NodesList allItems;
         _imp->rotoContext->getRotoPaintTreeNodes(&allItems);
-        for (NodesList::iterator it = allItems.begin(); it != allItems.end(); ++it) {
-            (*it)->computeHashRecursive(marked);
-        }
+        nodesToVisit.splice(nodesToVisit.end(), allItems);
     }
-}
+
+    return nodesToVisit;
+} // Node::computeHashOfThisNode
+
+void
+Node::computeHashDownstream(std::unordered_set<const Node*>& marked)
+{
+    // The order of the visits changes the hashes, which are cache keys: keep it (see maintainers/cache.rst).
+    visitNodesDepthFirst( this, marked, [](Node* node) {
+        return node->computeHashOfThisNode();
+    } );
+} // Node::computeHashDownstream
 
 void
 Node::removeAllImagesFromCacheWithMatchingIDAndDifferentKey(U64 nodeHashKey)
@@ -1025,20 +1093,22 @@ Node::removeAllImagesFromCacheWithMatchingIDAndDifferentKey(U64 nodeHashKey)
     }
 }
 
-void
+bool
 Node::removeAllImagesFromCache(bool blocking)
 {
     AppInstancePtr app = getApp();
 
     if (!app) {
-        return;
+        return false;
     }
     ProjectPtr proj = app->getProject();
 
     if ( proj->isProjectClosing() || proj->isLoadingProject() ) {
-        return;
+        return false;
     }
     appPTR->removeAllCacheEntriesForHolder(this, blocking);
+
+    return true;
 }
 
 void
@@ -1056,9 +1126,24 @@ Node::computeHash()
 
         return;
     }
-    std::list<Node*> marked;
-    computeHashRecursive(marked);
+    std::unordered_set<const Node*> marked;
+    computeHashDownstream(marked);
 } // computeHash
+
+void
+Node::computeHashAfterInputChange()
+{
+    AppInstancePtr app = getApp();
+
+    // While a node tree is created, not after each connection: the tree is not complete yet. Before #1847 the hashes
+    // were not computed at all, so that a pasted node kept the hash it had before its inputs were connected: after a
+    // disconnection, its hash was the same, and the images cached while it was connected were used.
+    if ( app && app->computeHashAfterNodeTreeCreation( shared_from_this() ) ) {
+        return;
+    }
+    computeHash();
+    _imp->ifGroupForceHashChangeOfInputs();
+}
 
 
 void
@@ -1228,7 +1313,11 @@ Node::loadKnob(const KnobIPtr & knob,
         const bool keepSecret = _imp->effect->isWriter() && (knob->getName() == kWriteOIIOParamViewsSelector);
         const bool wasSecret = knob->getIsSecret();
 
-        knob->cloneDefaultValues( serializedKnob.get() );
+        // The default of a StrChoice param is an option index: the options may have changed since the project
+        // was saved, so it stays the plug-in's default.
+        if ( !isChoice || (isChoice->getOptionRestoration() != KnobChoice::eOptionRestorationExactIDOrDefault) ) {
+            knob->cloneDefaultValues( serializedKnob.get() );
+        }
 
         if (isChoice) {
             const TypeExtraData* extraData = (*it)->getExtraData();
@@ -1396,62 +1485,54 @@ Node::isRenderingPreview() const
 
 
 void
-Node::Implementation::abortPreview_non_blocking()
-{
-    bool computing;
-    {
-        QMutexLocker locker(&computingPreviewMutex);
-        computing = computingPreview;
-    }
-
-    if (computing) {
-        QMutexLocker l(&mustQuitPreviewMutex);
-        ++mustQuitPreview;
-    }
-}
-
-void
 Node::Implementation::abortPreview_blocking(bool allowPreviewRenders)
 {
-    bool computing;
-    {
-        QMutexLocker locker(&computingPreviewMutex);
-        computing = computingPreview;
-        previewThreadQuit = !allowPreviewRenders;
-    }
+    QMutexLocker l(&computingPreviewMutex);
 
-    if (computing) {
-        QMutexLocker l(&mustQuitPreviewMutex);
-        assert(!mustQuitPreview);
-        ++mustQuitPreview;
-        while (mustQuitPreview) {
-            mustQuitPreviewCond.wait(l.mutex());
-        }
+    // No preview starts while this waits
+    previewThreadQuit = true;
+    while (computingPreview) {
+        computingPreviewCond.wait( l.mutex() );
     }
+    // destroyNode() forbids the previews for good (it doesn't hold isBeingDestroyedMutex while it locks
+    // computingPreviewMutex, so this lock order is safe)
+    bool beingDestroyed;
+    {
+        QMutexLocker k(&isBeingDestroyedMutex);
+        beingDestroyed = isBeingDestroyed;
+    }
+    previewThreadQuit = !allowPreviewRenders || beingDestroyed;
 }
 
 bool
-Node::Implementation::checkForExitPreview()
+Node::Implementation::tryBeginPreview()
 {
-    {
-        QMutexLocker locker(&mustQuitPreviewMutex);
-        if (mustQuitPreview || previewThreadQuit) {
-            mustQuitPreview = 0;
-            mustQuitPreviewCond.wakeOne();
+    QMutexLocker l(&computingPreviewMutex);
 
-            return true;
-        }
-
+    if (previewThreadQuit) {
         return false;
     }
+    computingPreview = true;
+
+    return true;
+}
+
+void
+Node::Implementation::endPreview()
+{
+    QMutexLocker l(&computingPreviewMutex);
+
+    computingPreview = false;
+    computingPreviewCond.wakeAll();
 }
 
 bool
 Node::areAllProcessingThreadsQuit() const
 {
     {
-        QMutexLocker locker(&_imp->mustQuitPreviewMutex);
-        if (!_imp->previewThreadQuit) {
+        QMutexLocker locker(&_imp->computingPreviewMutex);
+        // A preview could start after this returns if previews were not forbidden
+        if (!_imp->previewThreadQuit || _imp->computingPreview) {
             return false;
         }
     }
@@ -1484,9 +1565,6 @@ Node::quitAnyProcessing_non_blocking()
     if (isOutput) {
         isOutput->getRenderEngine()->quitEngine(true);
     }
-
-    //Returns when the preview is done computign
-    _imp->abortPreview_non_blocking();
 
     TrackerContextPtr trackerContext = getTrackerContext();
     if (trackerContext) {
@@ -1556,8 +1634,6 @@ Node::abortAnyProcessing_non_blocking()
     if (trackerContext) {
         trackerContext->abortTracking();
     }
-
-    _imp->abortPreview_non_blocking();
 }
 
 void
@@ -1718,13 +1794,13 @@ Node::makeInfoForInput(int inputNumber) const
     }
     {
         double first = 1., last = 1.;
-        input->getFrameRange_public(getHashValue(), &first, &last);
+        input->getFrameRange_public(input->getHash(), &first, &last);
         ss << "<b>" << tr("Frame range:").toStdString() << "</b> <font color=#c8c8c8>" << first << " - " << last << "</font><br />";
     }
     {
         RectD rod;
         bool isProjectFormat;
-        StatusEnum stat = input->getRegionOfDefinition_public(getHashValue(),
+        StatusEnum stat = input->getRegionOfDefinition_public(input->getHash(),
                                                               time,
                                                               RenderScale::identity, ViewIdx(0), &rod, &isProjectFormat);
         if (stat != eStatusFailed) {
@@ -2123,6 +2199,7 @@ Node::createMaskSelectors(const std::vector<std::pair<bool, bool> >& hasMaskChan
 
         KnobChoicePtr channel = AppManager::createKnob<KnobChoice>(_imp->effect.get(), std::string(), 1, false);
         // By default if connected it should be filled with None, Color.R, Color.G, Color.B, Color.A (@see refreshChannelSelectors)
+        // (Color.A of an RGBA menu; for other menus, refreshChannelSelectors() selects Color.A by ID, #1685)
         channel->setDefaultValue(4);
         channel->setAnimationEnabled(false);
         channel->setHintToolTip( tr("Use this channel from the original input to mix the output with the original input. "
@@ -2751,70 +2828,51 @@ Node::getEffectInstance() const
     return _imp->effect;
 }
 
-void
-Node::hasViewersConnectedInternal(std::list<ViewerInstance* >* viewers,
-                                 std::list<const Node*>* markedNodes) const
+/**
+ * @brief Appends to found the effects downstream of root (root included) that are a T for which isFound() is true, in
+ * the order of the former recursion
+ *     void visit(n) {
+ *         if (n is marked) return;
+ *         mark n;
+ *         if (the effect of n is found) add it to found; else for (output : outputs of n, in order) visit(output);
+ *     }
+ * without its stack frame per node, which overflowed the stack on every connection in a deep chain (#1950)
+ **/
+template <typename T, typename IsFound>
+static void
+findEffectsDownstream(const Node* root,
+                      std::list<T*>* found,
+                      IsFound isFound)
 {
+    std::unordered_set<const Node*> visited;
 
-    if (std::find(markedNodes->begin(), markedNodes->end(), this) != markedNodes->end()) {
-        return;
-    }
-
-    markedNodes->push_back(this);
-    ViewerInstance* thisViewer = dynamic_cast<ViewerInstance*>( _imp->effect.get() );
-
-    if (thisViewer) {
-        viewers->push_back(thisViewer);
-    } else {
+    visitNodesDepthFirst( root, visited, [found, &isFound](const Node* node) {
         NodesList outputs;
-        getOutputsWithGroupRedirection(outputs);
-
-        for (NodesList::iterator it = outputs.begin(); it != outputs.end(); ++it) {
-            assert(*it);
-            (*it)->hasViewersConnectedInternal(viewers, markedNodes);
+        T* effect = dynamic_cast<T*>( node->getEffectInstance().get() );
+        if ( effect && isFound(effect) ) {
+            found->push_back(effect);
+        } else {
+            node->getOutputsWithGroupRedirection(outputs);
         }
-    }
-}
 
-void
-Node::hasOutputNodesConnectedInternal(std::list<OutputEffectInstance* >* writers,
-                                     std::list<const Node*>* markedNodes) const
-{
-    if (std::find(markedNodes->begin(), markedNodes->end(), this) != markedNodes->end()) {
-        return;
-    }
-
-    markedNodes->push_back(this);
-
-    OutputEffectInstance* thisWriter = dynamic_cast<OutputEffectInstance*>( _imp->effect.get() );
-
-    if ( thisWriter && thisWriter->isOutput() && !dynamic_cast<GroupOutput*>(thisWriter) ) {
-        writers->push_back(thisWriter);
-    } else {
-        NodesList outputs;
-        getOutputsWithGroupRedirection(outputs);
-
-        for (NodesList::iterator it = outputs.begin(); it != outputs.end(); ++it) {
-            assert(*it);
-            (*it)->hasOutputNodesConnectedInternal(writers, markedNodes);
-        }
-    }
+        return outputs;
+    } );
 }
 
 void
 Node::hasOutputNodesConnected(std::list<OutputEffectInstance* >* writers) const
 {
-    std::list<const Node*> m;
-    hasOutputNodesConnectedInternal(writers, &m);
+    findEffectsDownstream( this, writers, [](const OutputEffectInstance* writer) {
+        return writer->isOutput() && !dynamic_cast<const GroupOutput*>(writer);
+    } );
 }
 
 void
 Node::hasViewersConnected(std::list<ViewerInstance* >* viewers) const
 {
-
-    std::list<const Node*> m;
-    hasViewersConnectedInternal(viewers, &m);
-
+    findEffectsDownstream( this, viewers, [](const ViewerInstance*) {
+        return true;
+    } );
 }
 
 
@@ -2894,7 +2952,6 @@ Node::deactivate(const std::list<NodePtr> & outputsToDisconnect,
     //quitAnyProcessing();
     if (!beingDestroyed) {
         _imp->effect->abortAnyEvaluation(false /*keepOldestRender*/);
-        _imp->abortPreview_non_blocking();
     }
 
     NodeCollectionPtr parentCol = getGroup();
@@ -3092,13 +3149,18 @@ Node::deactivate(const std::list<NodePtr> & outputsToDisconnect,
     }
 
 
-    ///If the node is a group, deactivate all nodes within the group
+    ///If the node is a group, deactivate all nodes within the group. The nodes already deactivated
+    ///(deleted by the user, but kept for undo) are not remembered, so that activate() leaves them deactivated.
     NodeGroup* isGrp = dynamic_cast<NodeGroup*>( _imp->effect.get() );
     if (isGrp) {
         isGrp->setIsDeactivatingGroup(true);
+        _imp->nodesDeactivatedWithGroup.clear();
         NodesList nodes = isGrp->getNodes();
         for (NodesList::iterator it = nodes.begin(); it != nodes.end(); ++it) {
-            (*it)->deactivate(std::list<NodePtr>(), false, false, true, false);
+            if ( (*it)->isActivated() ) {
+                _imp->nodesDeactivatedWithGroup.push_back(*it);
+                (*it)->deactivate(std::list<NodePtr>(), false, false, true, false);
+            }
         }
         isGrp->setIsDeactivatingGroup(false);
     }
@@ -3219,13 +3281,17 @@ Node::activate(const std::list<NodePtr> & outputsToRestore,
     getApp()->recheckInvalidExpressions();
 
 
-    ///If the node is a group, activate all nodes within the group first
+    ///If the node is a group, activate the nodes within the group that deactivate() deactivated with it
     NodeGroup* isGrp = dynamic_cast<NodeGroup*>( _imp->effect.get() );
     if (isGrp) {
         isGrp->setIsActivatingGroup(true);
-        NodesList nodes = isGrp->getNodes();
-        for (NodesList::iterator it = nodes.begin(); it != nodes.end(); ++it) {
-            (*it)->activate(std::list<NodePtr>(), false, false);
+        NodesWList nodes;
+        nodes.swap(_imp->nodesDeactivatedWithGroup);
+        for (NodesWList::iterator it = nodes.begin(); it != nodes.end(); ++it) {
+            NodePtr node = it->lock();
+            if (node) {
+                node->activate(std::list<NodePtr>(), false, false);
+            }
         }
         isGrp->setIsActivatingGroup(false);
     }
@@ -3366,20 +3432,28 @@ NATRON_NAMESPACE_ANONYMOUS_EXIT
 class ComputingPreviewSetter_RAII
 {
     Node::Implementation* _imp;
+    const bool _started;
 
 public:
-    ComputingPreviewSetter_RAII(Node::Implementation* imp)
+    explicit ComputingPreviewSetter_RAII(Node::Implementation* imp)
         : _imp(imp)
+        , _started( imp->tryBeginPreview() )
     {
-        _imp->setComputingPreview(true);
     }
+
+    ComputingPreviewSetter_RAII(const ComputingPreviewSetter_RAII&) = delete;
+    ComputingPreviewSetter_RAII& operator=(const ComputingPreviewSetter_RAII&) = delete;
 
     ~ComputingPreviewSetter_RAII()
     {
-        _imp->setComputingPreview(false);
+        if (_started) {
+            _imp->endPreview();
+        }
+    }
 
-        bool mustQuitPreview = _imp->checkForExitPreview();
-        Q_UNUSED(mustQuitPreview);
+    bool started() const
+    {
+        return _started;
     }
 };
 
@@ -3399,12 +3473,11 @@ Node::makePreviewImage(SequenceTime time,
         }
     }
 
-    if ( _imp->checkForExitPreview() ) {
+    ComputingPreviewSetter_RAII computingPreviewRAII( _imp.get() );
+    if ( !computingPreviewRAII.started() ) {
         return false;
     }
 
-    /// prevent 2 previews to occur at the same time since there's only 1 preview instance
-    ComputingPreviewSetter_RAII computingPreviewRAII( _imp.get() );
     RectD rod;
     bool isProjectFormat;
     if (!_imp->effect) {
@@ -4063,22 +4136,24 @@ Node::getPersistentMessage(QString* message,
 }
 
 void
-Node::clearPersistentMessageRecursive(std::list<Node*>& markedNodes)
+Node::clearPersistentMessageUpstream()
 {
-    if ( std::find(markedNodes.begin(), markedNodes.end(), this) != markedNodes.end() ) {
-        return;
-    }
-    markedNodes.push_back(this);
-    clearPersistentMessageInternal();
+    std::unordered_set<const Node*> visited;
 
-    int nInputs = getNInputs();
-    ///No need to lock, guiInputs is only written to by the main-thread
-    for (int i = 0; i < nInputs; ++i) {
-        NodePtr input = getInput(i);
-        if (input) {
-            input->clearPersistentMessageRecursive(markedNodes);
+    visitNodesDepthFirst( this, visited, [](Node* node) {
+        node->clearPersistentMessageInternal();
+        NodesList inputs;
+        int nInputs = node->getNInputs();
+        ///No need to lock, guiInputs is only written to by the main-thread
+        for (int i = 0; i < nInputs; ++i) {
+            NodePtr input = node->getInput(i);
+            if (input) {
+                inputs.push_back( std::move(input) );
+            }
         }
-    }
+
+        return inputs;
+    } );
 }
 
 void
@@ -4118,8 +4193,7 @@ Node::clearPersistentMessage(bool recurse)
         return;
     }
     if (recurse) {
-        std::list<Node*> markedNodes;
-        clearPersistentMessageRecursive(markedNodes);
+        clearPersistentMessageUpstream();
     } else {
         clearPersistentMessageInternal();
     }
@@ -4269,72 +4343,28 @@ Node::getRenderInstancesSharedMutex()
     return _imp->renderInstancesSharedMutex;
 }
 
-static void
-refreshPreviewsRecursivelyUpstreamInternal(double time,
-                                           Node* node,
-                                           std::list<Node*>& marked)
-{
-    if ( std::find(marked.begin(), marked.end(), node) != marked.end() ) {
-        return;
-    }
-
-    if ( node->isPreviewEnabled() ) {
-        node->refreshPreviewImage( time );
-    }
-
-    marked.push_back(node);
-
-    std::vector<NodeWPtr> inputs = node->getInputs_copy();
-
-    for (std::size_t i = 0; i < inputs.size(); ++i) {
-        NodePtr input = inputs[i].lock();
-        if (input) {
-            input->refreshPreviewsRecursivelyUpstream(time);
-        }
-    }
-}
-
-void
-Node::refreshPreviewsRecursivelyUpstream(double time)
-{
-    std::list<Node*> marked;
-
-    refreshPreviewsRecursivelyUpstreamInternal(time, this, marked);
-}
-
-static void
-refreshPreviewsRecursivelyDownstreamInternal(double time,
-                                             Node* node,
-                                             std::list<Node*>& marked)
-{
-    if ( std::find(marked.begin(), marked.end(), node) != marked.end() ) {
-        return;
-    }
-
-    if ( node->isPreviewEnabled() ) {
-        node->refreshPreviewImage( time );
-    }
-
-    marked.push_back(node);
-
-    NodesWList outputs;
-    node->getOutputs_mt_safe(outputs);
-    for (NodesWList::iterator it = outputs.begin(); it != outputs.end(); ++it) {
-        NodePtr output = it->lock();
-        if (output) {
-            output->refreshPreviewsRecursivelyDownstream(time);
-        }
-    }
-}
-
 void
 Node::refreshPreviewsRecursivelyDownstream(double time)
 {
     if ( !getNodeGui() ) {
         return;
     }
-    std::list<Node*> marked;
-    refreshPreviewsRecursivelyDownstreamInternal(time, this, marked);
+    // Each node is refreshed once (before #1611, once per path to it). The nodes without a GUI stop the walk.
+    std::unordered_set<const Node*> visited;
+
+    visitNodesDepthFirst( this, visited, [time](Node* node) {
+        if ( node->isPreviewEnabled() ) {
+            node->refreshPreviewImage( time );
+        }
+        NodesWList outputs;
+        node->getOutputs_mt_safe(outputs);
+        NodesList next = lockNodes(outputs);
+        next.remove_if( [](const NodePtr& output) {
+            return !output->getNodeGui();
+        } );
+
+        return next;
+    } );
 }
 
 void
@@ -5068,11 +5098,11 @@ Node::onEffectKnobValueChanged(KnobI* what,
             ///When a group is disabled we have to force a hash change of all nodes inside otherwise the image will stay cached
 
             NodesList nodes = isGroup->getNodes();
-            std::list<Node*> markedNodes;
+            std::unordered_set<const Node*> markedNodes;
             for (NodesList::iterator it = nodes.begin(); it != nodes.end(); ++it) {
                 //This will not trigger a hash recomputation
                 (*it)->incrementKnobsAge_internal();
-                (*it)->computeHashRecursive(markedNodes);
+                (*it)->computeHashDownstream(markedNodes);
             }
         }
     } else if ( what == _imp->nodeLabelKnob.lock().get() ) {
@@ -5939,21 +5969,17 @@ Node::dequeueActions()
     }
 } // Node::dequeueActions
 
-static void
-addIdentityNodesRecursively(const Node* caller,
-                            const Node* node,
-                            double time,
-                            ViewIdx view,
-                            std::list<const Node*>* outputs,
-                            std::list<const Node*>* markedNodes)
+/**
+ * @brief Visits node for addIdentityNodesDownstream(): if it is not an identity at time and view, adds it to outputs
+ * and returns nothing, else returns the nodes to visit next, in order (its outputs).
+ **/
+static NodesWList
+addIdentityNode(const Node* caller,
+                const Node* node,
+                double time,
+                ViewIdx view,
+                std::list<const Node*>* outputs)
 {
-    if ( std::find(markedNodes->begin(), markedNodes->end(), node) != markedNodes->end() ) {
-        return;
-    }
-
-    markedNodes->push_back(node);
-
-
     if (caller != node) {
         ParallelRenderArgsPtr inputFrameArgs = node->getEffectInstance()->getParallelRenderArgsTLS();
         const FrameViewRequest* request = 0;
@@ -5985,7 +6011,7 @@ addIdentityNodesRecursively(const Node* caller,
         if (!isIdentity) {
             outputs->push_back(node);
 
-            return;
+            return NodesWList();
         }
     }
 
@@ -6026,13 +6052,26 @@ addIdentityNodesRecursively(const Node* caller,
 
     }
     nodeOutputs.insert( nodeOutputs.end(), outputsToAdd.begin(), outputsToAdd.end() );
-    for (NodesWList::iterator it = nodeOutputs.begin(); it != nodeOutputs.end(); ++it) {
-        NodePtr node = it->lock();
-        if (node) {
-            addIdentityNodesRecursively(caller, node.get(), time, view, outputs, markedNodes);
-        }
-    }
-} // addIdentityNodesRecursively
+
+    return nodeOutputs;
+} // addIdentityNode
+
+/**
+ * @brief Adds to outputs the first nodes downstream of caller that are not identities at time and view (the identity
+ * nodes are skipped, and the nodes downstream of them are added instead).
+ **/
+static void
+addIdentityNodesDownstream(const Node* caller,
+                           double time,
+                           ViewIdx view,
+                           std::list<const Node*>* outputs)
+{
+    std::unordered_set<const Node*> visited;
+
+    visitNodesDepthFirst( caller, visited, [caller, time, view, outputs](const Node* node) {
+        return lockNodes( addIdentityNode(caller, node, time, view, outputs) );
+    } );
+} // addIdentityNodesDownstream
 
 bool
 Node::shouldCacheOutput(bool isFrameVaryingOrAnimated,
@@ -6056,10 +6095,7 @@ Node::shouldCacheOutput(bool isFrameVaryingOrAnimated,
      */
 
     std::list<const Node*> outputs;
-    {
-        std::list<const Node*> markedNodes;
-        addIdentityNodesRecursively(this, this, time, view, &outputs, &markedNodes);
-    }
+    addIdentityNodesDownstream(this, time, view, &outputs);
     std::size_t sz = outputs.size();
 
     if (sz > 1) {
@@ -6294,54 +6330,78 @@ Node::refreshAllInputRelatedData(bool /*canChangeValues*/,
     return hasChanged;
 } // Node::refreshAllInputRelatedData
 
-bool
-Node::refreshInputRelatedDataInternal(bool domarking, std::set<Node*>& markedNodes)
+void
+Node::refreshInputRelatedDataInternal(InputRelatedDataRefresh& refresh)
 {
+    // The former recursion, on this node (which the caller has visited downstream), with mark = false, and on its
+    // inputs, with mark = true:
+    //     void refresh(n, mark) {
+    //         if ( !n->isInputRelatedDataDirty() || (mark && n is visited downstream or refreshed upstream) ) return;
+    //         for (i : inputs of n, in order) {
+    //             if (n->getRealInput(i) is dirty) refresh(n->getRealInput(i), true);
+    //             inputs[i] = n->getInput(i);
+    //             if (inputs[i] is dirty) refresh(inputs[i], true);
+    //         }
+    //         if (mark) n is refreshed upstream;
+    //         n->refreshAllInputRelatedData(false, inputs);
+    //         if (n is a RotoPaint node) its bottom Merge node->refreshInputRelatedDataRecursiveInternal(refresh);
+    //     }
+    // without its stack frame per node, which may overflow the stack on project load (#1628). The walk downstream of the
+    // bottom Merge node stays nested once: the nodes downstream of it are inside the RotoPaint node, and none of them is a
+    // RotoPaint node.
+    // getInput() skips the Group nodes, their Output nodes and their Input nodes: the input as connected
+    // (getRealInput()), which may be one of them, is refreshed first, so that a refresh from the node after a Group
+    // reaches the Group and its Input nodes, as on project load (#2100). The inputs passed to
+    // refreshAllInputRelatedData() are still those of getInput().
+    if ( !isInputRelatedDataDirty() ) {
+        return;
+    }
+    const auto mustRefresh = [&refresh](const NodePtr& node) {
+        return node && node->isInputRelatedDataDirty() &&
+               !refresh.visitedDownstream.count( node.get() ) && !refresh.refreshedUpstream.count( node.get() );
+    };
+    struct Refresh
     {
-        QMutexLocker k(&_imp->pluginsPropMutex);
-        if (!_imp->mustComputeInputRelatedData) {
-            //We didn't change
-            return false;
+        NodePtr node;
+        std::vector<NodeWPtr> inputs;
+        int nextInput;
+    };
+    std::vector<Refresh> toRefresh; // the path from this node to the current one
+    toRefresh.push_back( Refresh{shared_from_this(), std::vector<NodeWPtr>( getNInputs() ), 0} );
+    while ( !toRefresh.empty() ) {
+        Refresh& current = toRefresh.back();
+        if ( current.nextInput < (int)current.inputs.size() ) {
+            const int i = current.nextInput;
+            // the input as connected first; once it is refreshed (or if it needn't be), the input of getInput()
+            NodePtr input = current.node->getRealInput(i);
+            if ( !mustRefresh(input) ) {
+                ++current.nextInput;
+                input = current.node->getInput(i);
+                current.inputs[i] = input;
+            }
+            if ( mustRefresh(input) ) {
+                const int nInputs = input->getNInputs();
+                toRefresh.push_back( Refresh{std::move(input), std::vector<NodeWPtr>(nInputs), 0} ); // invalidates current
+            }
+            continue;
+        }
+        const Refresh refreshed = std::move(current);
+        toRefresh.pop_back(); // invalidates current
+        if ( !toRefresh.empty() ) { // not this node
+            refresh.refreshedUpstream.insert( refreshed.node.get() );
+        }
+        refreshed.node->refreshAllInputRelatedData(false, refreshed.inputs);
+
+        if ( refreshed.node->isRotoPaintingNode() ) {
+            RotoContextPtr roto = refreshed.node->getRotoContext();
+            assert(roto);
+            NodePtr bottomMerge = roto->getRotoPaintBottomMergeNode();
+            if (bottomMerge) {
+                bottomMerge->refreshInputRelatedDataRecursiveInternal(refresh);
+            }
         }
     }
-
-    if (domarking) {
-        std::set<Node*>::iterator found = markedNodes.find(this);
-
-        if ( found != markedNodes.end() ) {
-            return false;
-        }
-    }
-
-    ///Check if inputs must be refreshed first
-
-    int maxInputs = getNInputs();
-    std::vector<NodeWPtr> inputsCopy(maxInputs);
-    for (int i = 0; i < maxInputs; ++i) {
-        NodePtr input = getInput(i);
-        inputsCopy[i] = input;
-        if ( input && input->isInputRelatedDataDirty() ) {
-            input->refreshInputRelatedDataInternal(true, markedNodes);
-        }
-    }
-
-    if (domarking) {
-        markedNodes.insert(this);
-    }
-
-    bool hasChanged = refreshAllInputRelatedData(false, inputsCopy);
-
-    if ( isRotoPaintingNode() ) {
-        RotoContextPtr roto = getRotoContext();
-        assert(roto);
-        NodePtr bottomMerge = roto->getRotoPaintBottomMergeNode();
-        if (bottomMerge) {
-            bottomMerge->refreshInputRelatedDataRecursiveInternal(markedNodes);
-        }
-    }
-
-    return hasChanged;
-}
+} // Node::refreshInputRelatedDataInternal
 
 bool
 Node::isInputRelatedDataDirty() const
@@ -6355,19 +6415,8 @@ void
 Node::forceRefreshAllInputRelatedData()
 {
     markInputRelatedDataDirtyRecursive();
-
-    NodeGroup* isGroup = dynamic_cast<NodeGroup*>( _imp->effect.get() );
-    if (isGroup) {
-        NodesList inputs;
-        isGroup->getInputsOutputs(&inputs, false);
-        for (NodesList::iterator it = inputs.begin(); it != inputs.end(); ++it) {
-            if ( (*it) ) {
-                (*it)->refreshInputRelatedDataRecursive();
-            }
-        }
-    } else {
-        refreshInputRelatedDataRecursive();
-    }
+    // on a Group, the Group node, then its Input nodes and the nodes downstream of them (#1989, #2100)
+    refreshInputRelatedDataRecursive();
 }
 
 void
@@ -6389,62 +6438,57 @@ Node::markAllInputRelatedDataDirty()
 }
 
 void
-Node::markInputRelatedDataDirtyRecursiveInternal(std::list<Node*>& markedNodes,
-                                                 bool recurse)
-{
-    std::list<Node*>::iterator found = std::find(markedNodes.begin(), markedNodes.end(), this);
-
-    if ( found != markedNodes.end() ) {
-        return;
-    }
-    markAllInputRelatedDataDirty();
-    markedNodes.push_back(this);
-    if (recurse) {
-        NodesList outputs;
-        getOutputsWithGroupRedirection(outputs);
-        for (NodesList::const_iterator it = outputs.begin(); it != outputs.end(); ++it) {
-            (*it)->markInputRelatedDataDirtyRecursiveInternal( markedNodes, true );
-        }
-    }
-}
-
-void
 Node::markInputRelatedDataDirtyRecursive()
 {
-    std::list<Node*> marked;
+    // This node and every node downstream (getInputRelatedDataOutputs()), each once, in the order of the former
+    // recursion (#1628)
+    std::unordered_set<const Node*> marked;
 
-    markInputRelatedDataDirtyRecursiveInternal(marked, true);
+    visitNodesDepthFirst( this, marked, [](Node* node) {
+        node->markAllInputRelatedDataDirty();
+        NodesList outputs;
+        node->getInputRelatedDataOutputs(outputs);
+
+        return outputs;
+    } );
 }
 
 void
-Node::refreshInputRelatedDataRecursiveInternal(std::set<Node*>& markedNodes)
+Node::refreshInputRelatedDataRecursiveInternal(InputRelatedDataRefresh& refresh)
 {
-    if ( getApp()->isCreatingNodeTree() ) {
-        return;
-    }
-    std::set<Node*>::iterator found = markedNodes.find(this);
-
-    if ( found != markedNodes.end() ) {
-        return;
-    }
-
-    markedNodes.insert(this);
-    refreshInputRelatedDataInternal(false, markedNodes);
-
-    ///Now notify outputs we have changed
-    NodesList outputs;
-    getOutputsWithGroupRedirection(outputs);
-    for (NodesList::const_iterator it = outputs.begin(); it != outputs.end(); ++it) {
-        (*it)->refreshInputRelatedDataRecursiveInternal( markedNodes );
+    // The former recursion
+    //     void refreshDownstream(n) {
+    //         if ( n->getApp()->isCreatingNodeTree() || n is visited downstream ) return;
+    //         n is visited downstream; n->refreshInputRelatedDataInternal(refresh);
+    //         for (output : outputs of n, in order) refreshDownstream(output);
+    //     }
+    // without its stack frame per node (#1628). A node that refreshInputRelatedDataInternal() refreshed upstream, through
+    // the dirty inputs of a node, is still visited here (it is already clean, so it isn't refreshed again): its other
+    // outputs, which may not be downstream of that node, are refreshed too (#1951).
+    std::vector<NodePtr> toVisit; // the nodes to visit, last first
+    NodePtr node = shared_from_this();
+    for (;;) {
+        if ( !node->getApp()->isCreatingNodeTree() && refresh.visitedDownstream.insert( node.get() ).second ) {
+            node->refreshInputRelatedDataInternal(refresh);
+            // Now notify the outputs that we have changed
+            NodesList outputs;
+            node->getInputRelatedDataOutputs(outputs);
+            toVisit.insert( toVisit.end(), outputs.rbegin(), outputs.rend() );
+        }
+        if ( toVisit.empty() ) {
+            break;
+        }
+        node = std::move( toVisit.back() );
+        toVisit.pop_back();
     }
 }
 
 void
 Node::refreshInputRelatedDataRecursive()
 {
-    std::set<Node*> markedNodes;
+    InputRelatedDataRefresh refresh;
 
-    refreshInputRelatedDataRecursiveInternal(markedNodes);
+    refreshInputRelatedDataRecursiveInternal(refresh);
 }
 
 bool
@@ -6455,6 +6499,44 @@ Node::isDraftModeUsed() const
     return _imp->draftModeUsed;
 }
 
+NATRON_NAMESPACE_ANONYMOUS_ENTER
+// A node that sets its GUI data while a Python project is loaded: the file has GUI data (see
+// Project::fileHasGuiData())
+void
+notifyGuiDataSet(const Node& node)
+{
+    // the nodes of a PyPlug instance are placed by the PyPlug, not by the file
+    for (NodeCollectionPtr collection = node.getGroup(); collection; ) {
+        NodeGroup* isGroup = dynamic_cast<NodeGroup*>( collection.get() );
+        if (!isGroup) {
+            break;
+        }
+        NodePtr groupNode = isGroup->getNode();
+        if ( !groupNode || groupNode->isPyPlug() ) {
+            return;
+        }
+        collection = groupNode->getGroup();
+    }
+    AppInstancePtr app = node.getApp();
+    ProjectPtr project = app ? app->getProject() : ProjectPtr();
+
+    if (project) {
+        project->onGuiDataSet();
+    }
+}
+
+// The GUI data of a node without a NodeGui, created if it has none (see Node::getGuiDataWithoutGui())
+NodeGuiSerialization&
+guiDataWithoutGui(NodeGuiSerializationPtr& data)
+{
+    if (!data) {
+        data = std::make_shared<NodeGuiSerialization>();
+    }
+
+    return *data;
+}
+NATRON_NAMESPACE_ANONYMOUS_EXIT
+
 void
 Node::setPosition(double x,
                   double y)
@@ -6463,7 +6545,11 @@ Node::setPosition(double x,
 
     if (gui) {
         gui->setPosition(x, y);
+    } else {
+        QMutexLocker l(&_imp->guiDataMutex);
+        guiDataWithoutGui(_imp->guiDataWithoutGui).setPosition(x, y);
     }
+    notifyGuiDataSet(*this);
 }
 
 void
@@ -6475,8 +6561,14 @@ Node::getPosition(double *x,
     if (gui) {
         gui->getPosition(x, y);
     } else {
-        *x = 0.;
-        *y = 0.;
+        QMutexLocker l(&_imp->guiDataMutex);
+        if (_imp->guiDataWithoutGui) {
+            *x = _imp->guiDataWithoutGui->getX();
+            *y = _imp->guiDataWithoutGui->getY();
+        } else {
+            *x = 0.;
+            *y = 0.;
+        }
     }
 }
 
@@ -6488,7 +6580,11 @@ Node::setSize(double w,
 
     if (gui) {
         gui->setSize(w, h);
+    } else {
+        QMutexLocker l(&_imp->guiDataMutex);
+        guiDataWithoutGui(_imp->guiDataWithoutGui).setSize(w, h);
     }
+    notifyGuiDataSet(*this);
 }
 
 void
@@ -6500,8 +6596,13 @@ Node::getSize(double* w,
     if (gui) {
         gui->getSize(w, h);
     } else {
-        *w = 0.;
-        *h = 0.;
+        QMutexLocker l(&_imp->guiDataMutex);
+        if (_imp->guiDataWithoutGui) {
+            _imp->guiDataWithoutGui->getSize(w, h);
+        } else {
+            *w = 0.;
+            *h = 0.;
+        }
     }
 }
 
@@ -6514,13 +6615,24 @@ Node::getColor(double* r,
 
     if (gui) {
         gui->getColor(r, g, b);
+
         return true;
-    } else {
-        *r = 0.;
-        *g = 0.;
-        *b = 0.;
-        return false;
     }
+    QMutexLocker l(&_imp->guiDataMutex);
+    if ( _imp->guiDataWithoutGui && _imp->guiDataWithoutGui->colorWasFound() ) {
+        float fr, fg, fb;
+        _imp->guiDataWithoutGui->getColor(&fr, &fg, &fb);
+        *r = fr;
+        *g = fg;
+        *b = fb;
+
+        return true;
+    }
+    *r = 0.;
+    *g = 0.;
+    *b = 0.;
+
+    return false;
 }
 
 void
@@ -6532,7 +6644,95 @@ Node::setColor(double r,
 
     if (gui) {
         gui->setColor(r, g, b);
+    } else {
+        QMutexLocker l(&_imp->guiDataMutex);
+        guiDataWithoutGui(_imp->guiDataWithoutGui).setColor( static_cast<float>(r), static_cast<float>(g), static_cast<float>(b) );
     }
+    notifyGuiDataSet(*this);
+}
+
+void
+Node::getDefaultColor(double* r,
+                      double* g,
+                      double* b) const
+{
+    SettingsPtr settings = appPTR->getCurrentSettings();
+    EffectInstancePtr effect = getEffectInstance();
+    std::list<std::string> grouping;
+
+    getPluginGrouping(&grouping);
+    const std::string majGroup = grouping.empty() ? "" : grouping.front();
+    float fr, fg, fb;
+    if ( effect && effect->isReader() ) {
+        settings->getReaderColor(&fr, &fg, &fb);
+    } else if ( dynamic_cast<Backdrop*>( effect.get() ) ) {
+        settings->getDefaultBackdropColor(&fr, &fg, &fb);
+    } else if ( effect && effect->isWriter() ) {
+        settings->getWriterColor(&fr, &fg, &fb);
+    } else if ( effect && effect->isGenerator() ) {
+        settings->getGeneratorColor(&fr, &fg, &fb);
+    } else if (majGroup == PLUGIN_GROUP_COLOR) {
+        settings->getColorGroupColor(&fr, &fg, &fb);
+    } else if (majGroup == PLUGIN_GROUP_FILTER) {
+        settings->getFilterGroupColor(&fr, &fg, &fb);
+    } else if (majGroup == PLUGIN_GROUP_CHANNEL) {
+        settings->getChannelGroupColor(&fr, &fg, &fb);
+    } else if (majGroup == PLUGIN_GROUP_KEYER) {
+        settings->getKeyerGroupColor(&fr, &fg, &fb);
+    } else if (majGroup == PLUGIN_GROUP_MERGE) {
+        settings->getMergeGroupColor(&fr, &fg, &fb);
+    } else if (majGroup == PLUGIN_GROUP_PAINT) {
+        settings->getDrawGroupColor(&fr, &fg, &fb);
+    } else if (majGroup == PLUGIN_GROUP_TIME) {
+        settings->getTimeGroupColor(&fr, &fg, &fb);
+    } else if (majGroup == PLUGIN_GROUP_TRANSFORM) {
+        settings->getTransformGroupColor(&fr, &fg, &fb);
+    } else if (majGroup == PLUGIN_GROUP_MULTIVIEW) {
+        settings->getViewsGroupColor(&fr, &fg, &fb);
+    } else if (majGroup == PLUGIN_GROUP_DEEP) {
+        settings->getDeepGroupColor(&fr, &fg, &fb);
+    } else {
+        settings->getDefaultNodeColor(&fr, &fg, &fb);
+    }
+    *r = Image::clamp<double>(fr, 0., 1.);
+    *g = Image::clamp<double>(fg, 0., 1.);
+    *b = Image::clamp<double>(fb, 0., 1.);
+}
+
+bool
+Node::hasGuiData() const
+{
+    if ( _imp->guiPointer.lock() ) {
+        return true;
+    }
+    QMutexLocker l(&_imp->guiDataMutex);
+
+    return (bool)_imp->guiDataWithoutGui;
+}
+
+NodeGuiSerializationPtr
+Node::getGuiDataWithoutGui() const
+{
+    if ( _imp->guiPointer.lock() ) {
+        return NodeGuiSerializationPtr();
+    }
+    QMutexLocker l(&_imp->guiDataMutex);
+    if (!_imp->guiDataWithoutGui) {
+        return NodeGuiSerializationPtr();
+    }
+
+    return std::make_shared<NodeGuiSerialization>(*_imp->guiDataWithoutGui);
+}
+
+void
+Node::setGuiDataWithoutGui(const NodeGuiSerialization& data)
+{
+    NodeGuiSerializationPtr copy = std::make_shared<NodeGuiSerialization>(data);
+
+    // the children are the GUI data of the nodes of a group, which they keep
+    copy->setChildren( std::list<NodeGuiSerializationPtr>() );
+    QMutexLocker l(&_imp->guiDataMutex);
+    _imp->guiDataWithoutGui = copy;
 }
 
 void
@@ -6637,6 +6837,40 @@ Node::getAttachedRotoItem() const
     return _imp->paintStroke.lock();
 }
 
+// In background mode, the variables of the nodes of the first project are attributes of "app" (see
+// AppInstance::getAppIDString()), which a script may rebind to another App object than app1 (#1525). app1.<node>
+// was then not defined, and an expression that uses it, as the GUI writes them, failed and read 0 (#1251). This
+// makes app1.<nodeName> what app.<nodeName> is, or deletes it if app has no such attribute. Only the variables of
+// the top-level nodes: those of the nodes inside a Group are attributes of the Group, the same object for both.
+static void
+mirrorNodeVariableOnApp1(const AppInstancePtr& app,
+                         const std::string& nodeName)
+{
+    if ( !app || (app->getAppIDString() != "app") || (nodeName.find('.') != std::string::npos) ) {
+        return;
+    }
+    {
+        // Usually "app" is app1: nothing to do, without running a script for each node (#1565)
+        PythonGILLocker pgl;
+        PyObject* globals = PyModule_GetDict( appPTR->getMainModule() ); // borrowed
+        PyObject* appObj = globals ? PyDict_GetItemString(globals, "app") : 0; // borrowed
+        PyObject* app1Obj = globals ? PyDict_GetItemString(globals, "app1") : 0; // borrowed
+        if ( !appObj || !app1Obj || (appObj == app1Obj) ) {
+            return;
+        }
+    }
+    const std::string script =
+        "if \"app1\" in globals() and app is not app1:\n"
+        "    if hasattr(app, \"" + nodeName + "\"):\n"
+        "        app1." + nodeName + " = app." + nodeName + "\n"
+        "    elif hasattr(app1, \"" + nodeName + "\"):\n"
+        "        del app1." + nodeName + "\n";
+    std::string err;
+    if ( !NATRON_PYTHON_NAMESPACE::interpretPythonScript(script, &err, 0) ) {
+        qDebug() << err.c_str();
+    }
+}
+
 void
 Node::declareNodeVariableToPython(const std::string& nodeName)
 {
@@ -6679,6 +6913,7 @@ Node::declareNodeVariableToPython(const std::string& nodeName)
             qDebug() << err.c_str();
         }
     }
+    mirrorNodeVariableOnApp1(getApp(), nodeName);
 }
 
 void
@@ -6702,6 +6937,8 @@ Node::setNodeVariableToPython(const std::string& oldName,
     if ( !NATRON_PYTHON_NAMESPACE::interpretPythonScript(script, &err, 0) ) {
         qDebug() << err.c_str();
     }
+    mirrorNodeVariableOnApp1(getApp(), oldName);
+    mirrorNodeVariableOnApp1(getApp(), newName);
 }
 
 void
@@ -6744,6 +6981,7 @@ Node::deleteNodeVariableToPython(const std::string& nodeName)
             qDebug() << err.c_str();
         }
     }
+    mirrorNodeVariableOnApp1(app, nodeName);
 }
 
 void
@@ -6940,6 +7178,7 @@ Node::Implementation::runOnNodeCreatedCBInternal(const std::string& cb,
     ss << ")\n";
     std::string output;
     std::string script = ss.str();
+    PythonCallbackScope callbackScope;
     if ( !NATRON_PYTHON_NAMESPACE::interpretPythonScript(script, &error, &output) ) {
         _publicInterface->getApp()->appendToScriptEditor("Failed to run onNodeCreated callback: " + error);
     } else if ( !output.empty() ) {
@@ -6989,6 +7228,7 @@ Node::Implementation::runOnNodeDeleteCBInternal(const std::string& cb)
 
     std::string err;
     std::string output;
+    PythonCallbackScope callbackScope;
     if ( !NATRON_PYTHON_NAMESPACE::interpretPythonScript(ss.str(), &err, &output) ) {
         _publicInterface->getApp()->appendToScriptEditor("Failed to run onNodeDeletion callback: " + err);
     } else if ( !output.empty() ) {
@@ -7012,15 +7252,18 @@ Node::Implementation::runOnNodeCreatedCB(bool userEdited)
         runOnNodeCreatedCBInternal(cb, userEdited);
     }
 
+    // Then the Group's own callback: that of the Group containing this node, or that of this node if it is a Group.
+    // A node at the top level of the project has none: the project's callback must not run again (#488).
     NodeGroup* isGroup = dynamic_cast<NodeGroup*>( group.get() );
     KnobStringPtr nodeCreatedCbKnob = nodeCreatedCallback.lock();
+    std::string groupCb;
     if (!nodeCreatedCbKnob && isGroup) {
-        cb = isGroup->getNode()->getAfterNodeCreatedCallback();
+        groupCb = isGroup->getNode()->getAfterNodeCreatedCallback();
     } else if (nodeCreatedCbKnob) {
-        cb = nodeCreatedCbKnob->getValue();
+        groupCb = nodeCreatedCbKnob->getValue();
     }
-    if ( !cb.empty() ) {
-        runOnNodeCreatedCBInternal(cb, userEdited);
+    if ( !groupCb.empty() ) {
+        runOnNodeCreatedCBInternal(groupCb, userEdited);
     }
 }
 
@@ -7045,18 +7288,20 @@ Node::Implementation::runOnNodeDeleteCB()
     }
 
 
+    // Then the Group's own callback, as in runOnNodeCreatedCB(): never the project's callback again (#488).
     NodeGroup* isGroup = dynamic_cast<NodeGroup*>( group.get() );
     KnobStringPtr nodeDeletedKnob = nodeRemovalCallback.lock();
+    std::string groupCb;
     if (!nodeDeletedKnob && isGroup) {
         NodePtr grpNode = isGroup->getNode();
         if (grpNode) {
-            cb = grpNode->getBeforeNodeRemovalCallback();
+            groupCb = grpNode->getBeforeNodeRemovalCallback();
         }
     } else if (nodeDeletedKnob) {
-        cb = nodeDeletedKnob->getValue();
+        groupCb = nodeDeletedKnob->getValue();
     }
-    if ( !cb.empty() ) {
-        runOnNodeDeleteCBInternal(cb);
+    if ( !groupCb.empty() ) {
+        runOnNodeDeleteCBInternal(groupCb);
     }
 }
 
@@ -7177,6 +7422,7 @@ Node::Implementation::runInputChangedCallback(int index,
 
     std::string script = ss.str();
     std::string output;
+    PythonCallbackScope callbackScope;
     if ( !NATRON_PYTHON_NAMESPACE::interpretPythonScript(script, &error, &output) ) {
         _publicInterface->getApp()->appendToScriptEditor( tr("Failed to execute callback: %1").arg( QString::fromUtf8( error.c_str() ) ).toStdString() );
     } else {
@@ -7374,6 +7620,20 @@ Node::refreshChannelSelectors()
 
 
         KnobChoicePtr channelKnob = it->second.channel.lock();
+
+        // The default, the 5th entry, is Color.A for an RGBA input only. Until the user or a script
+        // chooses an entry, select Color.A by ID when the menu has it, e.g. the 2nd entry of
+        // None, Color.A for an alpha-only input, where the 5th entry does not exist and the mask
+        // selected nothing (#1685).
+        if ( !channelKnob->hasModifications() ) {
+            const ChoiceOption alpha = ImagePlaneDesc::getRGBAComponents().getChannelOption(3);
+            for (std::size_t c = 0; c < choices.size(); ++c) {
+                if (choices[c].id == alpha.id) {
+                    channelKnob->setActiveEntry(alpha);
+                    break;
+                }
+            }
+        }
 
         hasChanged |= channelKnob->populateChoices(choices);
 

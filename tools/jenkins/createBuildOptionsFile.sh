@@ -39,9 +39,6 @@ NATRON_BUILD_CONFIG=""
 NATRON_BUILD_NUMBER=""
 NATRON_CUSTOM_BUILD_USER_NAME=""
 
-# If set to 1, natron will be built without crash reporting capabilities
-DISABLE_BREAKPAD=""
-
 
 # Url of the git that triggered the build
 GIT_TRIGGER_URL=""
@@ -54,7 +51,6 @@ GIT_URL_OPENFX_IO=""
 GIT_URL_OPENFX_MISC=""
 GIT_URL_OPENFX_ARENA=""
 GIT_URL_OPENFX_GMIC=""
-GIT_URL_OPENFX_OPENCV=""
 
 NATRON_GIT_BRANCH=""
 
@@ -62,7 +58,6 @@ OPENFX_IO_GIT_BRANCH=""
 OPENFX_MISC_GIT_BRANCH=""
 OPENFX_ARENA_GIT_BRANCH=""
 OPENFX_GMIC_GIT_BRANCH=""
-OPENFX_OPENCV_GIT_BRANCH=""
 
 
 # Set by checkout-natron.sh
@@ -86,7 +81,6 @@ OPENFX_IO_GIT_COMMIT=""
 OPENFX_MISC_GIT_COMMIT=""
 OPENFX_ARENA_GIT_COMMIT=""
 OPENFX_GMIC_GIT_COMMIT=""
-OPENFX_OPENCV_GIT_COMMIT=""
 
 
 # Either [relwithdebinfo, release, debug]

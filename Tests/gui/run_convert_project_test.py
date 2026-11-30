@@ -30,37 +30,41 @@ c.convert_and_quit(...)", with commands on the standard input that must not
 run: convert_and_quit() must end the session, without starting the prompt.
 Tests/data/ProjectFileFormat-2.5.ntp (a text project saved by Natron 2.5.0,
 with a group, user parameters, animation and an expression) is converted
-text -> binary -> text. Each file must have the requested format, and load
-with the same nodes, links and parameter values (keyframes, expressions) as
-the original. A copy with GUI data is converted only with discard_gui=True,
-and a copy with a node whose plug-in is missing is not converted (exit status
-1, no output file). The other load errors are tested by
-run_project_load_info_test.py.
+text -> binary -> text, and text -> python -> text, then the Python project
+to binary with the default destination (its name with the .ntp extension).
+Each file must have the requested format, and load with the same nodes, links
+and parameter values (keyframes, expressions) as the original. A destination
+whose extension is not the one of the format is refused; extensions are
+case-insensitive; a Python project converted to Python without a destination
+is saved in place; without a destination, an existing file next to the
+project is not replaced. The projects saved by the Natron GUI,
+Tests/data/ProjectGuiData.ntp and ProjectGuiData.py (node positions, sizes and
+colours, and a Viewer), keep their GUI data in text -> binary -> text, and
+keep the positions, sizes and colours of their nodes in conversions to and
+from the Python format; those, which lose the Viewer, are done only with
+discard_gui=True, and the Python project without a Viewer that the first one
+gives converts to text and back to Python without it. A copy with a node whose
+plug-in is missing (.ntp or .py) is not converted (exit status 1, no output
+file). The other load errors are tested by run_project_load_info_test.py.
 
 Exit status: 0 on success, 1 on failure, 2 on a usage error.
---debugger runs NatronRenderer under natron-lldb.sh (see
-run_gui_smoke_test.py), or set NATRON_TEST_WRAPPER.
+--debugger runs NatronRenderer under natron-lldb.sh, or set
+NATRON_TEST_WRAPPER (see natronrunner.py).
 """
 
 import json
 import os
-import shlex
 import shutil
-import subprocess
 import sys
 import tempfile
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-PROJECT = os.path.join(os.path.dirname(HERE), "data",
-                       "ProjectFileFormat-2.5.ntp")
+import natronrunner
+
 BINARY_MAGIC = b"\x01\x16serialization::archive"
 # Given to the -t prompt, which must not start after convert_and_quit()
 PROMPT_STDIN = 'import sys; sys.stdout.write("PROMPT STARTED\\n")\n'
 PROMPT_MARKER = "PROMPT STARTED"
 TIMEOUT = 60  # seconds, for each run of NatronRenderer (about 2 s here)
-BACKGROUND_TAG = b"<Background_project>1</Background_project>"
-DOT_PLUGIN_TAG = b"<Plugin_id>fr.inria.built-in.Dot</Plugin_id>"
-MISSING_PLUGIN_TAG = b"<Plugin_id>fr.inria.built-in.NoSuchPlugin</Plugin_id>"
 
 # Loads NATRON_DUMP_INPUT and writes a description of its nodes and
 # parameters to NATRON_DUMP_OUTPUT (JSON).
@@ -127,59 +131,75 @@ except Exception:  # anything: print it, and quit with status 1
 natron.quit(status)
 """
 
+# Loads NATRON_DUMP_INPUT and writes [projectFileHasGuiData(), {name:
+# [position, size, colour]}] for the names NODES (see GUI_TEST_NODES in
+# natronrunner.py) to NATRON_DUMP_OUTPUT (JSON).
+GUI_DUMP_SCRIPT = r"""
+import json
+import os
+import traceback
+
+from NatronEngine import natron
+
+NODES = %r
+
+status = 1
+try:
+    app = natron.getInstance(0)
+    loaded = app.loadProject(os.environ["NATRON_DUMP_INPUT"])
+    if loaded is None:
+        raise RuntimeError("load failed")
+    nodes = {}
+    for name in NODES:
+        names = name.split(".")
+        n = loaded.getNode(names[0])
+        for child in names[1:]:
+            n = n.getNode(child) if n is not None else None
+        nodes[name] = None if n is None else [
+            [round(v) for v in n.getPosition()],
+            [round(v) for v in n.getSize()],
+            [round(v, 2) for v in n.getColor()]]
+    with open(os.environ["NATRON_DUMP_OUTPUT"], "w") as f:
+        json.dump([loaded.projectFileHasGuiData(), nodes], f)
+    status = 0
+except Exception:  # anything: print it, and quit with status 1
+    traceback.print_exc()
+natron.quit(status)
+""" % (sorted(natronrunner.GUI_TEST_NODES),)
+
 
 class Runner:
     """Runs NatronRenderer with a private cache and environment."""
 
-    def __init__(self, renderer, wrapper, tmp_dir):
+    def __init__(self, renderer, cmd_wrapper, tmp_dir):
         self.renderer = renderer
-        self.wrapper = wrapper
-        self.env = dict(os.environ)
-        # no image cache in the user's directory
-        self.env["NATRON_DISK_CACHE_PATH"] = os.path.join(tmp_dir, "cache")
-        # Debug builds: no trapped floating point exception (#1537)
-        self.env["NATRON_NO_FP_TRAPS"] = "1"
+        self.wrapper = cmd_wrapper
+        self.env = natronrunner.natron_env(
+            tmp_dir, NATRON_DISK_CACHE_PATH=os.path.join(tmp_dir, "cache"))
         self.stdin = os.path.join(tmp_dir, "prompt_stdin.py")
         with open(self.stdin, "w") as f:
             f.write(PROMPT_STDIN)
-        # natron-lldb.sh reads the standard input of the program from there
-        self.env["NATRON_LLDB_STDIN"] = self.stdin
 
     def run(self, args, extra_env=None):
         """Runs NatronRenderer --no-settings args; returns (status, output).
 
-        The standard input is PROMPT_STDIN.
+        The standard input is PROMPT_STDIN. The status is -1 after a timeout.
         """
         extra_env = extra_env or {}
-        env = dict(self.env)
-        env.update(extra_env)
+        if extra_env:
+            print("With %s:" % " ".join("%s=%s" % kv
+                                        for kv in sorted(extra_env.items())))
         cmd = self.wrapper + [self.renderer, "--no-settings"] + args
-        print("Running: %s %s" % (
-            " ".join("%s=%s" % kv for kv in sorted(extra_env.items())),
-            " ".join(shlex.quote(a) for a in cmd)))
-        sys.stdout.flush()
-        with open(self.stdin, "rb") as stdin:
-            proc = subprocess.Popen(cmd, env=env, stdin=stdin,
-                                    stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT)
-            try:
-                out, _ = proc.communicate(timeout=TIMEOUT)
-            except subprocess.TimeoutExpired:
-                # SIGTERM first: natron-lldb.sh then kills the program too
-                proc.terminate()
-                try:
-                    proc.communicate(timeout=20)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.communicate()
-                print("FAILED: timeout")
-                return -1, ""
-        out = out.decode(errors="replace")
+        status, out = natronrunner.run(cmd, dict(self.env, **extra_env),
+                                       TIMEOUT, stdin=self.stdin)
         # the plug-in loading messages are not interesting
         sys.stdout.write("".join(line for line in out.splitlines(True)
                                  if not line.startswith("OpenFX: loading")))
-        print("exit status %d" % proc.returncode)
-        return proc.returncode, out
+        if status is None:
+            print("FAILED: timeout")
+            return -1, out
+        print("exit status %d" % status)
+        return status, out
 
     def convert(self, *args, **kwargs):
         """Runs natron_convert_project.convert_and_quit(*args, **kwargs)."""
@@ -190,22 +210,24 @@ class Runner:
 
 
 def file_format(path):
-    """Returns "binary", "text" or None, from the first bytes of path."""
+    """Returns "binary", "text", "python" or None, from the start of path."""
+    if not os.path.isfile(path):
+        return None
     with open(path, "rb") as f:
-        head = f.read(64)
+        head = f.read(256)
     if head.startswith(BINARY_MAGIC):
         return "binary"
     if head.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"<?xml"):
         return "text"
+    if natronrunner.is_python_project(path):
+        return "python"
     return None
 
 
 def write_variant(data, old, new, path):
     """Writes data, with its first old replaced by new, to path."""
-    if old not in data:
-        raise ValueError("%r is not in the test project" % (old,))
     with open(path, "wb") as f:
-        f.write(data.replace(old, new, 1))
+        f.write(natronrunner.replace_first(data, old, new))
 
 
 class ConvertProjectTest:
@@ -215,11 +237,15 @@ class ConvertProjectTest:
         self.runner = runner
         self.tmp_dir = tmp_dir
         self.failures = []
+        self.reference = None  # the dump of the original, see test_chains()
         self.dump_script = self.path("dump.py")
         with open(self.dump_script, "w") as f:
             f.write(DUMP_SCRIPT)
+        self.gui_dump_script = self.path("gui_dump.py")
+        with open(self.gui_dump_script, "w") as f:
+            f.write(GUI_DUMP_SCRIPT)
         self.src = self.path("original.ntp")
-        shutil.copyfile(PROJECT, self.src)
+        shutil.copyfile(natronrunner.TEST_PROJECT, self.src)
         with open(self.src, "rb") as f:
             self.data = f.read()
 
@@ -257,11 +283,15 @@ class ConvertProjectTest:
         self.check(error in out, "%s: %r is not in the output" % (what, error))
         self.check(not os.path.exists(dst), "%s: %s was written" % (what, dst))
 
-    def dump(self, path):
-        """Returns the nodes and parameters of the project path (JSON)."""
+    def dump(self, path, script=None):
+        """Returns the nodes and parameters of the project path (JSON).
+
+        With script, what that dump script writes instead (see
+        GUI_DUMP_SCRIPT).
+        """
         out = path + ".json"
         status, _ = self.runner.run(
-            ["-t", self.dump_script],
+            ["-t", script or self.dump_script],
             {"NATRON_DUMP_INPUT": path, "NATRON_DUMP_OUTPUT": out})
         if not self.check(status == 0 and os.path.isfile(out),
                           "could not load %s" % path):
@@ -269,43 +299,213 @@ class ConvertProjectTest:
         with open(out) as f:
             return json.load(f)
 
-    def test_chain(self):
-        """text -> binary -> text, same nodes and values."""
-        reference = self.dump(self.src)
-        if not self.check(reference and "Group1" in reference["nodes"] and
-                          "Dot1" in reference["nodes"],
+    def test_chains(self):
+        """text -> binary -> text and text -> python -> text -> ... binary.
+
+        Each file has the nodes and values of the original. The last
+        conversion has no destination: it is the Python project with the
+        .ntp extension.
+        """
+        self.reference = self.dump(self.src)
+        if not self.check(self.reference and
+                          "Group1" in self.reference["nodes"] and
+                          "Dot1" in self.reference["nodes"],
                           "the reference project has no Group1 or Dot1"):
             return
-        prev = self.src
-        for to, name in (("binary", "1.bin.ntp"), ("text", "2.text.ntp")):
-            dst = self.path(name)
-            if not self.check_converted(self.runner.convert(prev, dst, to),
-                                        dst, to, "%s -> %s" % (prev, to)):
+        self.convert_chain((("binary", "1.bin.ntp"), ("text", "2.text.ntp")))
+        self.convert_chain((("python", "3.py"), ("text", "4.text.ntp")))
+        self.convert_chain((("binary", None),), self.path("3.py"),
+                           self.path("3.ntp"))
+
+    def convert_chain(self, steps, src=None, default_dst=None):
+        """Converts src (default: the original) with each (to, name) of steps.
+
+        Each conversion converts the file of the previous one. A name None
+        gives no destination: the file is then default_dst.
+        """
+        prev = src or self.src
+        for to, name in steps:
+            if name:
+                dst = self.path(name)
+                result = self.runner.convert(prev, dst, to)
+            else:
+                dst = default_dst
+                result = self.runner.convert(prev, to=to)
+            if not self.check_converted(result, dst, to,
+                                        "%s -> %s" % (prev, to)):
                 return
-            self.check(self.dump(dst) == reference,
+            self.check(self.dump(dst) == self.reference,
                        "%s does not have the nodes and values of the original"
                        % dst)
             prev = dst
 
+    def test_extension_mismatch(self):
+        """A destination without the extension of the format is refused."""
+        for to, name, ext in (("text", "mismatch.py", ".ntp"),
+                              ("binary", "mismatch.txt", ".ntp"),
+                              ("python", "mismatch.ntp", ".py")):
+            dst = self.path(name)
+            self.check_refused(self.runner.convert(self.src, dst, to), dst,
+                               "ValueError: %s: a %s project must have the "
+                               "%s extension" % (dst, to, ext),
+                               "%s to %s" % (to, name))
+
+    def check_gui_data(self, path, what):
+        """The project path must have the GUI data of the GUI test projects.
+
+        Those that a conversion keeps: projectFileHasGuiData(), and the
+        positions, sizes and colours of the nodes.
+        """
+        dump = self.dump(path, self.gui_dump_script)
+        if dump is None:
+            return
+        has_gui_data, nodes = dump
+        self.check(has_gui_data, "%s: %s has no GUI data" % (what, path))
+        for name, expected in sorted(natronrunner.GUI_TEST_NODES.items()):
+            self.check(nodes.get(name) == expected,
+                       "%s: %s has [position, size, colour] %r, expected %r"
+                       % (what, name, nodes.get(name), expected))
+
+    def check_viewer(self, path, expected, what):
+        """The project path must have a Viewer if expected, else none."""
+        with open(path, "rb") as f:
+            has_viewer = natronrunner.VIEWER_PLUGIN_ID in f.read()
+        self.check(has_viewer == expected, "%s: %s %s a Viewer" % (
+            what, path, "has no" if expected else "has"))
+
+    def convert_gui_project(self, src, dst, to, what, refused=True):
+        """Converts src, which has GUI data, to dst; checks dst.
+
+        If refused (src or dst is a Python project, and src has a Viewer),
+        the conversion is refused without discard_gui, and converted with it,
+        with a warning. dst must have the node positions, sizes and colours
+        of src (the callers check its Viewer, see check_viewer()).
+
+        Returns:
+            True if dst was converted.
+        """
+        if refused:
+            self.check_refused(self.runner.convert(src, dst, to), dst,
+                               "RuntimeError: %s has Viewers" % src, what)
+            result = self.runner.convert(src, dst, to, discard_gui=True)
+            what += ", discard_gui=True"
+        else:
+            result = self.runner.convert(src, dst, to)
+        if not self.check_converted(result, dst, to, what):
+            return False
+        if refused:
+            self.check("the Viewers of %s are not converted" % src
+                       in result[1], "%s: no warning" % what)
+        self.check_gui_data(dst, what)
+        return True
+
     def test_gui_data(self):
-        """A project with GUI data is converted only with discard_gui."""
-        # Only the flag: NatronRenderer does not read the GUI part
-        with_gui = self.path("withgui.ntp")
-        write_variant(self.data, BACKGROUND_TAG,
-                      b"<Background_project>0</Background_project>", with_gui)
-        dst = self.path("withgui.bin.ntp")
-        self.check_refused(self.runner.convert(with_gui, dst, "binary"), dst,
-                           "RuntimeError: %s has GUI data" % with_gui,
-                           "a project with GUI data")
-        result = self.runner.convert(with_gui, dst, "binary", discard_gui=True)
-        if self.check_converted(result, dst, "binary", "discard_gui=True"):
-            self.check("the GUI data of %s are not converted" % with_gui
-                       in result[1], "discard_gui=True: no warning")
+        """The projects saved by the GUI keep their GUI data.
+
+        All of them in .ntp files, their node positions, sizes and colours in
+        conversions to and from the Python format, which lose their Viewer:
+        those are done only with discard_gui=True.
+        """
+        ntp = self.path("gui.ntp")
+        shutil.copyfile(natronrunner.GUI_TEST_PROJECT, ntp)
+        binary = self.path("gui.bin.ntp")
+        text = self.path("gui.text.ntp")
+        if (self.convert_gui_project(ntp, binary, "binary", "GUI .ntp -> "
+                                     "binary", refused=False) and
+                self.convert_gui_project(binary, text, "text", "GUI binary "
+                                         "-> text", refused=False)):
+            self.check_viewer(text, True, "GUI binary -> text")
+        # the Viewer is also found in a binary project
+        dst = self.path("gui.bin.py")
+        self.check_refused(self.runner.convert(binary, dst, "python"), dst,
+                           "RuntimeError: %s has Viewers" % binary,
+                           "GUI binary -> python")
+        python = self.path("gui.py")
+        if self.convert_gui_project(ntp, python, "python",
+                                    "GUI .ntp -> python"):
+            self.check_viewer(python, False, "GUI .ntp -> python")
+            # without a Viewer, the Python project converts both ways
+            back = self.path("gui.py.ntp")
+            if self.convert_gui_project(python, back, "text", "GUI python "
+                                        "without a Viewer -> text",
+                                        refused=False):
+                self.convert_gui_project(back, self.path("gui2.py"), "python",
+                                         "GUI text without a Viewer -> "
+                                         "python", refused=False)
+        # saved as Python by the GUI, with its Viewer
+        python = self.path("guiviewer.py")
+        shutil.copyfile(natronrunner.GUI_TEST_PYTHON_PROJECT, python)
+        dst = self.path("guiviewer.py.ntp")
+        if self.convert_gui_project(python, dst, "text", "GUI python -> text"):
+            self.check_viewer(dst, False, "GUI python -> text")
+
+    def python_project(self):
+        """Returns the Python project written by test_chains(), or None."""
+        python = self.path("3.py")
+        if not self.check(file_format(python) == "python",
+                          "%s was not written by test_chains()" % python):
+            return None
+        with open(python, "rb") as f:
+            return f.read()
+
+    def test_extension_rules(self):
+        """Extensions in upper case, in-place and existing destinations.
+
+        Needs the Python project of test_chains().
+        """
+        dst = self.path("upper.NTP")
+        self.check_converted(self.runner.convert(self.src, dst, "binary"),
+                             dst, "binary", "binary to upper.NTP")
+        data = self.python_project()
+        if data is None:
+            return
+        # in place: the project is rebuilt, and saved again in the same file
+        in_place = self.path("inplace.py")
+        with open(in_place, "wb") as f:
+            f.write(data)
+        if self.check_converted(self.runner.convert(in_place, to="python"),
+                                in_place, "python", "python in place"):
+            self.check(self.dump(in_place) == self.reference,
+                       "%s does not have the nodes and values of the original"
+                       % in_place)
+        # the file next to the project that dst=None stands for is kept
+        src = self.path("exists.ntp")
+        shutil.copyfile(self.src, src)
+        script = self.path("exists.py")
+        script_data = b"print('a script, not a project')\n"
+        with open(script, "wb") as f:
+            f.write(script_data)
+        status, out = self.runner.convert(src, to="python")
+        what = "python next to an existing script"
+        self.check(status == 1, "%s: exit status %d, expected 1"
+                   % (what, status))
+        self.check("FileExistsError: %s exists" % script in out,
+                   "%s: no FileExistsError" % what)
+        with open(script, "rb") as f:
+            self.check(f.read() == script_data,
+                       "%s: %s was replaced" % (what, script))
+
+    def test_python_load_error(self):
+        """A Python project with a missing plug-in is not loaded.
+
+        Needs the Python project of test_chains().
+        """
+        data = self.python_project()
+        if data is None:
+            return
+        missing = self.path("missingplugin.py")
+        write_variant(data, b'"fr.inria.built-in.Dot"',
+                      b'"fr.inria.built-in.NoSuchPlugin"', missing)
+        dst = self.path("missingplugin.py.ntp")
+        self.check_refused(self.runner.convert(missing, dst, "binary"), dst,
+                           "RuntimeError: %s could not be loaded" % missing,
+                           "a Python project with a missing plug-in")
 
     def test_load_error(self):
         """A project that loads with errors (a missing plug-in) is refused."""
         missing = self.path("missingplugin.ntp")
-        write_variant(self.data, DOT_PLUGIN_TAG, MISSING_PLUGIN_TAG, missing)
+        write_variant(self.data, natronrunner.DOT_PLUGIN_TAG,
+                      natronrunner.MISSING_PLUGIN_TAG, missing)
         dst = self.path("missingplugin.bin.ntp")
         self.check_refused(self.runner.convert(missing, dst, "binary"), dst,
                            "RuntimeError: there were errors while loading %s"
@@ -317,16 +517,16 @@ def main(argv):
     if len(argv) < 2:
         sys.stderr.write(__doc__)
         return 2
-    wrapper = []
-    if "--debugger" in argv[2:]:
-        wrapper = [os.path.join(HERE, "natron-lldb.sh")]
-    elif os.environ.get("NATRON_TEST_WRAPPER"):
-        wrapper = shlex.split(os.environ["NATRON_TEST_WRAPPER"])
+    cmd_wrapper = natronrunner.wrapper(argv[2:])
     tmp_dir = tempfile.mkdtemp(prefix="natron-convert-project-test-")
     try:
-        test = ConvertProjectTest(Runner(argv[1], wrapper, tmp_dir), tmp_dir)
-        test.test_chain()
+        runner = Runner(argv[1], cmd_wrapper, tmp_dir)
+        test = ConvertProjectTest(runner, tmp_dir)
+        test.test_chains()
+        test.test_extension_mismatch()
         test.test_gui_data()
+        test.test_extension_rules()
+        test.test_python_load_error()
         test.test_load_error()
         if test.failures:
             print("%d failure(s)" % len(test.failures))

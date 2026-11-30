@@ -3,7 +3,7 @@ Instructions for installing Natron from sources on macOS
 
 These are step-by-step instructions to compile Natron on macOS. This file is the reference for macOS installs. There are two ways to build:
 
-- **In a VM, fully automated:** `tools/tart/README.md` builds the same MacPorts SDK in a clean macOS 14 (Sonoma) [tart](https://tart.run) VM, starting from the stock `ghcr.io/cirruslabs/macos-sonoma-base` image (see [0. A clean macOS 14 VM](#0-a-clean-macos-14-vm-tart)), builds the `.dmg` in a throw-away clone, and runs the regression tests on the `.dmg` in a bare clone of the base image. Its provisioning script (`tools/tart/provision.sh`) runs the MacPorts steps below. tart only runs on **Apple Silicon Macs** and only produces arm64 builds; for Intel or universal builds, or for macOS 11 and older, use the MacPorts steps below on an Intel Mac (see "Notes for older systems"). On any Mac, the MacPorts steps below can also be run natively.
+- **In a VM, fully automated:** `tools/tart/README.md` builds the same MacPorts SDK in a clean macOS 14 (Sonoma) [tart](https://tart.run) VM, starting from the stock `ghcr.io/cirruslabs/macos-sonoma-base` image (see [0. A clean macOS 14 VM](#0-a-clean-macos-14-vm-tart)), builds the `.dmg` in a throw-away clone, and runs the regression tests on the `.dmg` in a bare clone of the base image. Its provisioning script (`tools/tart/provision.sh`) runs the MacPorts steps below. tart only runs on **Apple Silicon Macs** and only produces arm64 builds. Both release DMGs, arm64 and x86_64, are built on GitHub's macOS 15 runners (`macos-15`, `macos-15-intel`) by `.github/workflows/macos_arm64.yml` and `macos_x86_64.yml`, for macOS 14.0, with the same provisioning script (see "The DMGs on GitHub" in `tools/tart/README.md`); tart is not part of the release path: it validated the GitHub-built arm64 DMG once on a clean macOS 14 (#2047), and stays a maintainer tool; for other Intel or universal builds, or for macOS 11 and older, use the MacPorts steps below on an Intel Mac (see "Notes for older systems"). On any Mac, the MacPorts steps below can also be run natively.
 - **On your Mac:** follow the [MacPorts section](#macports-from-scratch) below.
 
 The official macOS binaries are built with [MacPorts](https://www.macports.org) plus the custom ports in `tools/MacPorts`, using the `tools/jenkins/launchBuildMain.sh` script. That script does everything: checks out the sources, compiles the plugins and Natron, builds the `.dmg`, runs the tests and archives the result. The [MacPorts section](#macports-from-scratch) below describes how to prepare a Mac for it from scratch. On Apple Silicon it produces native arm64 binaries.
@@ -16,7 +16,7 @@ The workflow around the release build is documented in the Maintainer Guide (`Do
 
 ## Before you start
 
-**macOS 14 (Sonoma) is the distribution baseline** of Natron 2.6 (maintainer decision, 2026-11-21): the release is built on macOS 14, for macOS 14.0 and later, with only the Xcode Command Line Tools and their macOS 14 SDK (no Xcode). GitHub's CI uses `macos-15` runners, only because GitHub has no macOS 14 runners. The steps below also work on a newer macOS, with the extra settings of section 2.
+**macOS 14 (Sonoma) is the distribution baseline** of Natron 2.6 (maintainer decision, 2026-11-21): the release runs on macOS 14.0 and later: every Mach-O file targets 14.0 and loads only system libraries that macOS 14 has (`tools/tart/check-minos.sh`, `check-system-libs.sh`); the GitHub-built DMG was tested once on a clean macOS 14 (#2047). These steps build on macOS 14 itself, with only the Xcode Command Line Tools and their macOS 14 SDK (no Xcode), as the tart SDK image does. The release DMGs (#2047, 2026-11-28) and GitHub's CI use `macos-15` runners, because GitHub has no macOS 14 runners: a build runner is at most one macOS release above the deployment target, with an Xcode (16.4, macOS 15.5 SDK) that still supports it, and moves when the target moves, with a MacPorts and OSMesa SDK built for macOS 14.0; tart is not part of the release path (it validated the GitHub-built arm64 DMG once on a clean macOS 14, #2047). The steps below also work on a newer macOS, with the extra settings of section 2.
 
 A from-scratch MacPorts install builds LLVM, Mesa (OSMesa), Qt 5's patched `qtbase` and a few ports with Natron variants from source, and installs the other ports from MacPorts' binary archives: plan for several hours and about 60 GB of free disk space. Run the long steps inside `caffeinate -i` or `tmux`.
 
@@ -148,11 +148,11 @@ services | while read -r s; do sudo networksetup -setsocksfirewallproxy "$s" 127
 services | while read -r s; do sudo networksetup -setsocksfirewallproxystate "$s" off; done
 ```
 
-The `clt` step of `tools/tart/provision.sh` does this inside the VM, and checks that the default SDK is macOS 14's and that small C++17 and C++20 programs (concepts, ranges, `std::span`, `<=>`, `std::format`) build for macOS 14.0. (On a Mac of your own running macOS 14, `xcode-select --install` installs the newest Command Line Tools offered, 16.x, which is fine for development builds.)
+The `clt` step of `tools/tart/provision.sh` does this inside the VM, and checks that the default SDK is macOS 14's and that small C++17 and C++20 programs (concepts, ranges, `std::span`, `<=>`) build for macOS 14.0; it also reports whether `std::format` is usable. (On a Mac of your own running macOS 14, `xcode-select --install` installs the newest Command Line Tools offered, 16.x, which is fine for development builds.)
 
 If Apple stops offering the Command Line Tools 15.3 through `softwareupdate`, download "Command Line Tools for Xcode 15.3" from <https://developer.apple.com/download/all/> (this needs an Apple ID), copy the `.dmg` into the VM, and install it: `hdiutil attach Command_Line_Tools_for_Xcode_15.3.dmg`, then `sudo installer -pkg "/Volumes/Command Line Developer Tools/Command Line Tools.pkg" -target /`. The version is set by `NATRON_MACOS_CLT_VERSION` in `tools/jenkins/macos-release.sh`.
 
-The release scripts build Natron and the plug-ins with this Apple clang (`tools/jenkins/compiler-common.sh`, #1134), as long as it supports the C++ standard of the build (C++17 with Qt5, C++20 with Qt6) and links with MacPorts' `libomp` (section 5): Natron's `CMakeLists.txt` and the plug-ins (`OFX_LIBOMP_ROOT`, passed by `build-plugins.sh`) find it, as in "Developing with the MacPorts SDK". Apple clang's driver has no `-fopenmp` (only `-Xpreprocessor -fopenmp`) and Xcode ships no OpenMP runtime, so the builds that pass `-fopenmp` to the compiler, the deprecated qmake build (`NATRON_BUILD_SYSTEM=qmake`, `CONFIG+=openmp`) and the plug-ins' Makefiles (`PLUGINS_BUILD_SYSTEM=make`, `OPENMP=1`), use a MacPorts clang instead (section 5), as does `NATRON_MACOS_CLANG=macports`. Apple clang also builds the ports whose Portfile selects it.
+The release scripts build Natron and the plug-ins with this Apple clang (`tools/jenkins/compiler-common.sh`, #1134), as long as it supports the C++ standard of the build (C++17 with Qt5, C++20 with Qt6) and links with MacPorts' `libomp` (section 5): Natron's `CMakeLists.txt` and the plug-ins (`OFX_LIBOMP_ROOT`, passed by `build-plugins.sh`) find it, as in "Developing with the MacPorts SDK". Apple clang's driver has no `-fopenmp` (only `-Xpreprocessor -fopenmp`) and Xcode ships no OpenMP runtime, so the deprecated qmake build (`NATRON_BUILD_SYSTEM=qmake`, `CONFIG+=openmp`), which passes `-fopenmp` to the compiler, uses a MacPorts clang instead (section 5), as does `NATRON_MACOS_CLANG=macports`. Apple clang also builds the ports whose Portfile selects it.
 
 On a Mac (not needed in the VM), under *System Settings › Privacy & Security › Developer Tools* (*System Preferences › Security & Privacy › Privacy › Developer Tools* before macOS 13), enable your terminal application. This avoids Gatekeeper scans on every freshly built binary.
 
@@ -191,7 +191,7 @@ On a **newer** macOS, a release SDK also needs `buildfromsource	always`: MacPort
 
 #### 3. Natron's custom ports
 
-Natron needs modified ports. Examples: the `+natron` variants of ImageMagick, ImageMagick7 and openimageio and the `+natronmini` variant of ffmpeg; libraw 0.22.3 with the GPL demosaic packs restored by a patch; x265 with the 10- and 12-bit libraries (#1658); the subports `ffmpeg-lgpl`, `libraw-lgpl` and `libheif-lgpl` for COMMERCIAL builds; freetype 2.15.0 with an upstream fix for rotated text backported; onetbb with a patch for a crash at exit (#1253); qt5-qtbase with a patch for a QMutex lost wake-up that hangs render threads on Apple Silicon (#1451); ffmpeg and ffmpeg-lgpl with patches for black 1-pixel columns in 10-bit DNxHD/DNxHR decoded on Apple Silicon ([openfx-io#266](https://github.com/NatronGitHub/openfx-io/issues/266)) and for a DNxHR encoder abort on high-entropy images ([openfx-io#267](https://github.com/NatronGitHub/openfx-io/issues/267)). If you already have a MacPorts SDK with qt5, run `sudo port -v upgrade qt5-qtbase` after `./sync.sh` below: the patched revision (5.15.19_1) has no binary archive, so it builds from source. Likewise, run `sudo port -v upgrade ffmpeg` (and `ffmpeg-lgpl`, if installed) to get the patched FFmpeg (9.0.2_5). Run `sudo port -v upgrade x265` to get the 10- and 12-bit HEVC encoder (4.2_101; `x265 --version` shows `8bit+10bit+12bit`); FFmpeg needs no rebuild. MacPorts reads them from a copy of `tools/MacPorts` in `/opt/MacPorts-Natron`. A copy is used rather than the source tree itself, because MacPorts accesses the ports as an unprivileged user that usually can't read your home directory.
+Natron needs modified ports. Examples: the `+natron` variants of ImageMagick, ImageMagick7 and openimageio and the `+natronmini` variant of ffmpeg; libraw 0.22.3 with the GPL demosaic packs restored by a patch; x265 with the 10- and 12-bit libraries (#1658); the subports `ffmpeg-lgpl`, `libraw-lgpl` and `libheif-lgpl` for COMMERCIAL builds; freetype 2.15.0 with an upstream fix for rotated text backported, and without HVF when building for macOS 14; onetbb with a patch for a crash at exit (#1253); qt5-qtbase with a patch for a QMutex lost wake-up that hangs render threads on Apple Silicon (#1451); ffmpeg and ffmpeg-lgpl with patches for black 1-pixel columns in 10-bit DNxHD/DNxHR decoded on Apple Silicon ([openfx-io#266](https://github.com/NatronGitHub/openfx-io/issues/266)) and for a DNxHR encoder abort on high-entropy images ([openfx-io#267](https://github.com/NatronGitHub/openfx-io/issues/267)). If you already have a MacPorts SDK with qt5, run `sudo port -v upgrade qt5-qtbase` after `./sync.sh` below: the patched revision (5.15.19_1) has no binary archive, so it builds from source. Likewise, run `sudo port -v upgrade ffmpeg` (and `ffmpeg-lgpl`, if installed) to get the patched FFmpeg (9.0.2_5). Run `sudo port -v upgrade x265` to get the 10- and 12-bit HEVC encoder (4.2_101; `x265 --version` shows `8bit+10bit+12bit`); FFmpeg needs no rebuild. MacPorts reads them from a copy of `tools/MacPorts` in `/opt/MacPorts-Natron`. A copy is used rather than the source tree itself, because MacPorts accesses the ports as an unprivileged user that usually can't read your home directory.
 
 ```Shell
 sudo mkdir -p /opt/MacPorts-Natron
@@ -222,35 +222,23 @@ MacPorts only installs a port from a binary archive if the port's own ports tree
 
 #### 4. OSMesa and LLVM
 
-Natron and the openfx-misc plugins use a mangled OSMesa (software OpenGL, used for headless rendering) installed in `/opt/osmesa`, with a static LLVM in `/opt/llvm`. Build both with [osmesa-install](https://github.com/devernay/osmesa-install) **before** installing the other ports. The Mesa 18 build needs `python` to be Python 2.7, which is only selected for this step.
+Natron and the openfx-misc plugins use a mangled OSMesa (software OpenGL, used for headless rendering) installed in `/opt/osmesa`, with a static LLVM in `/opt/llvm`. Build both with [osmesa-install](https://github.com/devernay/osmesa-install) **before** installing the other ports. Natron 2.6 uses Mesa 25.0.7, the last Mesa release with OSMesa, and LLVM 19.1.7, as on Linux and Windows: OSMesa is thread-safe, and the Shadertoy plugin gets OpenGL 4.5 compatibility contexts. The meson build needs meson, ninja and Python 3.11 with mako, PyYAML and packaging.
 
 ```Shell
 sudo mkdir -p /opt/osmesa /opt/llvm
 sudo chown $(id -un):staff /opt/osmesa /opt/llvm
-sudo port -v -N install python27 cmake autoconf automake libtool pkgconfig gsed
-sudo port select --set python python27
+sudo port -v -N install cmake autoconf automake libtool pkgconfig xz meson ninja python311 py311-mako py311-yaml py311-packaging
 
 cd $NATRON_SRC/..   # anywhere outside the Natron checkout (not in tools/MacPorts)
 git clone https://github.com/devernay/osmesa-install.git
 mkdir osmesa-install/build && cd osmesa-install/build
-env LLVM_BUILD=1 MKJOBS=8 MACOSX_DEPLOYMENT_TARGET=14.0 ../osmesa-install.sh     # LLVM 6.0.1 into /opt/llvm, Mesa 18.3.6 into /opt/osmesa; no sudo
-
-sudo port select --set python none
+env OSMESA_VERSION=25.0.7 LLVM_VERSION=19.1.7 LLVM_BUILD=1 PYTHON=/opt/local/bin/python3.11 \
+    MKJOBS=8 MACOSX_DEPLOYMENT_TARGET=14.0 ../osmesa-install.sh   # LLVM 19.1.7 into /opt/llvm, then Mesa 25.0.7 into /opt/osmesa; no sudo
 ```
 
-Use osmesa-install master: it has the LLVM and Mesa build fixes needed with recent macOS SDKs and Xcode versions (verified with Xcode 27.2).
+Use osmesa-install master: it has the LLVM and Mesa build fixes needed with recent macOS SDKs and Xcode versions (verified with Xcode 27.2). Set `OSMESA_VERSION` and `LLVM_VERSION` anyway: they are osmesa-install's defaults today, but Natron's build shouldn't depend on them (osmesa-install commits before a450c88 defaulted to Mesa 18.3.6 with LLVM 6.0.1).
 
-**Mesa 25.0.7 (optional).** osmesa-install also builds Mesa 25.0.7 with LLVM 19.1.7, which gives thread-safe OSMesa and OpenGL 4.5 compatibility contexts to the Shadertoy plugin; Mesa 18.3.6 remains the default. It needs meson, ninja and a Python 3 with mako and PyYAML instead of Python 2.7 and gsed. Install it next to the default one, and select it for the Natron build with `OSMESA_PREFIX` and `LLVM_PREFIX`:
-
-```Shell
-sudo port -v -N install meson ninja py311-mako py311-yaml
-sudo mkdir -p /opt/osmesa-25.0.7 /opt/llvm-19.1.7
-sudo chown $(id -un):staff /opt/osmesa-25.0.7 /opt/llvm-19.1.7
-cd $NATRON_SRC/../osmesa-install/build   # the osmesa-install checkout of the step above
-env OSMESA_VERSION=25.0.7 OSMESA_PREFIX=/opt/osmesa-25.0.7 LLVM_PREFIX=/opt/llvm-19.1.7 \
-    PYTHON=/opt/local/bin/python3.11 MKJOBS=8 MACOSX_DEPLOYMENT_TARGET=14.0 ../osmesa-install.sh   # builds LLVM 19.1.7 first; no sudo
-# then build Natron (step 10) with: env OSMESA_PREFIX=/opt/osmesa-25.0.7 LLVM_PREFIX=/opt/llvm-19.1.7 ...
-```
+**Upgrading from Mesa 18.3.6** (the default until 2026-11): delete the old installation first, so that no LLVM 6 or Mesa 18 files are left: `sudo rm -rf /opt/osmesa /opt/llvm`, then run the commands above. Python 2.7 was only needed for Mesa 18: if `port select --show python` still shows `python27`, run `sudo port select --set python python311` (install section 8), and `sudo port uninstall python27` if nothing else uses it. Keep `gsed`: the build scripts use it (section 6).
 
 Don't use a MacPorts or Homebrew LLVM (`LLVM_SYSTEM=1`) for release builds: the Shadertoy plugin would then depend on their dylibs.
 
@@ -263,7 +251,7 @@ sudo port -v -N install libomp
 sudo port setrequested libomp
 ```
 
-The deprecated qmake build, the plug-ins' Makefiles and `NATRON_MACOS_CLANG=macports` need a MacPorts clang (with `-fopenmp`), and so do the release scripts if Apple clang can't build the C++ standard with `libomp` (`compiler-common.sh` warns then). The `tools/tart` SDK image has one, for these fallbacks. Install the version MacPorts uses by default on your OS:
+The deprecated qmake build and `NATRON_MACOS_CLANG=macports` need a MacPorts clang (with `-fopenmp`), and so do the release scripts if Apple clang can't build the C++ standard with `libomp` (`compiler-common.sh` warns then). The `tools/tart` SDK image has one, for these fallbacks. Install the version MacPorts uses by default on your OS:
 
 | macOS | clang port |
 |---|---|
@@ -283,9 +271,8 @@ In those cases, `tools/jenkins/compiler-common.sh` uses the newest installed `cl
 On a new macOS or clang version, check that OpenMP programs, built with Apple clang and with the MacPorts clang, link against the system libc++ and MacPorts' libomp (`tools/tart/provision.sh` does the same):
 
 ```Shell
-printf '#include <omp.h>\nint main(){ int n = 0;\n#pragma omp parallel for schedule(dynamic) reduction(+:n)\nfor (int i = 0; i < 4; ++i) n += i;\nreturn n == 6 && omp_get_max_threads() > 0 ? 0 : 1; }\n' > /tmp/t.cpp
-/usr/bin/clang++ -Xpreprocessor -fopenmp -I/opt/local/include/libomp /tmp/t.cpp -o /tmp/t -L/opt/local/lib/libomp -lomp && otool -L /tmp/t
-clang++-mp-$CLANG -stdlib=libc++ -fopenmp /tmp/t.cpp -o /tmp/t && otool -L /tmp/t
+/usr/bin/clang++ -std=c++17 -DREQUIRED_CPLUSPLUS=201703L -Xpreprocessor -fopenmp -I/opt/local/include/libomp $NATRON_SRC/tools/jenkins/omp-probe.cpp -o /tmp/t -L/opt/local/lib/libomp -lomp && /tmp/t && otool -L /tmp/t
+clang++-mp-$CLANG -stdlib=libc++ -std=c++17 -DREQUIRED_CPLUSPLUS=201703L -fopenmp $NATRON_SRC/tools/jenkins/omp-probe.cpp -o /tmp/t && /tmp/t && otool -L /tmp/t
 # expect /usr/lib/libc++.1.dylib and /opt/local/lib/libomp/libomp.dylib
 ```
 
@@ -293,8 +280,10 @@ clang++-mp-$CLANG -stdlib=libc++ -fopenmp /tmp/t.cpp -o /tmp/t && otool -L /tmp/
 
 ```Shell
 sudo port -v -N install gsed gawk coreutils findutils keychain tmux gzip bash wget bison flex doxygen \
-    texinfo meson ninja help2man unzip tcl expect
+    texinfo meson ninja help2man unzip tcl expect gtest
 ```
+
+(`gtest` is Google Test, required to build the unit tests: a static library, linked into the `Tests` program only, so not part of the DMG.)
 
 #### 7. Libraries
 
@@ -321,7 +310,10 @@ sudo port -v -N install opencolorio1 -quartz -python27 -python38 -python39 -pyth
 # openfx-io (SeExpr 2.11 only, for SEEXPR_HOME)
 sudo port -v -N install seexpr211
 
-# openfx-arena
+# openfx-arena (pango without X11, like cairo: its default +x11 can't be rebuilt from source
+# against cairo -x11, and would bundle libX11, libXft... in the DMG)
+sudo port -v -N install pango -x11   # or, if pango +x11 is installed already:
+# sudo port -v -N -n upgrade --enforce-variants pango -x11
 sudo port -v -N install librsvg -quartz
 sudo port -v -N install poppler librevenge libcdr-0.1 sox libzip
 sudo sed -i '' -e 's/Zstd::Zstd/zstd/' /opt/local/lib/pkgconfig/libzip.pc
@@ -373,27 +365,27 @@ See [macOS packaging tools](#macos-packaging-tools) below.
 mkdir -p $HOME/Development/workspace
 cd $NATRON_SRC/tools/jenkins
 # NATRON_MACOS_MIN: the release target, NATRON_MACOS_RELEASE_MIN in tools/jenkins/macos-release.sh
-env NATRON_MACOS_MIN=14.0 NOUPDATE=1 WORKSPACE=$HOME/Development/workspace DISABLE_BREAKPAD=1 NATRON_LICENSE=GPL \
+env NATRON_MACOS_MIN=14.0 NOUPDATE=1 WORKSPACE=$HOME/Development/workspace NATRON_LICENSE=GPL \
     GIT_URL=https://github.com/NatronGitHub/Natron.git GIT_BRANCH=RB-2.6 \
     UNIT_TESTS=false BUILD_NAME=natron_github_RB2 BUILD_NUMBER=1 \
     COMPILE_TYPE=release MKJOBS=8 \
     ./launchBuildMain.sh
 ```
 
-`launchBuildMain.sh` builds Natron with CMake (`tools/jenkins/build-natron.sh` configures it with the release options, runs `cmake --install` with `NATRON_INSTALL_LAYOUT=PORTABLE`, and stages the result for the installer script). Extra CMake options go in `NATRON_EXTRA_CMAKE_FLAGS`, e.g. `NATRON_EXTRA_CMAKE_FLAGS=-DNATRON_FAST_MATH=ON`. `NATRON_BUILD_SYSTEM=qmake` selects the deprecated qmake build, the only one with the Breakpad crash reporter (the CMake build implies `DISABLE_BREAKPAD=1`). It checks out Natron (`GIT_URL`, `GIT_BRANCH`) and the plug-ins from GitHub: local changes in `$NATRON_SRC` are not built, except for the `tools/` scripts and the overlay. To build local changes, see "Developing with the MacPorts SDK".
+`launchBuildMain.sh` builds Natron with CMake (`tools/jenkins/build-natron.sh` configures it with the release options, runs `cmake --install` with `NATRON_INSTALL_LAYOUT=PORTABLE`, and stages the result for the installer script). Extra CMake options go in `NATRON_EXTRA_CMAKE_FLAGS`, e.g. `NATRON_EXTRA_CMAKE_FLAGS=-DNATRON_FAST_MATH=ON`. `NATRON_BUILD_SYSTEM=qmake` selects the deprecated qmake build. Natron has no crash reporter until #1183. It checks out Natron (`GIT_URL`, `GIT_BRANCH`) and the plug-ins from GitHub: local changes in `$NATRON_SRC` are not built, except for the `tools/` scripts and the overlay. To build local changes, see "Developing with the MacPorts SDK".
 
 The `.dmg` ends up in `$HOME/Development/workspace/builds_archive/natron_github_RB2/1/`, named `Natron-<branch>-<date>-<commit>-macOS<version>-<arch>.dmg`, where `<version>` is the oldest macOS it runs on. **Release or development target.** With `NATRON_MACOS_MIN=14.0`, as above (release builds; `tools/tart/provision.sh` sets it from `NATRON_MACOS_RELEASE_MIN` in `tools/jenkins/macos-release.sh`), `tools/jenkins/common.sh` builds Natron and the plug-ins for macOS 14.0, and `launchBuildMain.sh` then runs `tools/tart/check-minos.sh` on the `.dmg`, which fails the build if a Mach-O file in it needs a newer macOS (the list is in `<dmg name>-minos.txt`; `tools/tart/natron-build.sh` checks it again on the host). This only works with ports built for 14.0 (install section 2). Without `NATRON_MACOS_MIN` (development builds), Natron and the plug-ins are built for the build Mac's own macOS, so that the plug-ins can bundle MacPorts' ordinary binary archives (their deploy step, `OFX_DEPLOY_STRICT_MINOS`, rejects a library built for a newer macOS than the target), and the DMG is named after it. An explicit `MACOSX_DEPLOYMENT_TARGET` wins over both. Use `UNIT_TESTS=true` to also run the render regression suite (Natron-Tests); this adds `-tests.txt` and `-unit_tests_failures.zip` next to the DMG. `BUILD_FROM=N` / `BUILD_TO=N` run only some of the six steps (checkout, plugins, Natron, installer, tests, archive).
 
-**Check the DMG on a bare macOS 14: required before every macOS release.** A DMG that runs in the SDK VM may still depend on something that only the SDK has (a MacPorts library that wasn't bundled, the Command Line Tools, Python modules). With tart, `tools/tart/natron-test.sh Natron-….dmg` runs the full [Natron-Tests](https://github.com/NatronGitHub/Natron-Tests) suite against the DMG's `NatronRenderer` in a throw-away clone of the stock `macos-sonoma-base` image, from which it removes the Command Line Tools and Homebrew, and writes `<dmg name>-tests.txt` and `<dmg name>-unit_tests_failures.zip` next to the DMG. **Attach both files to the GitHub release, next to the DMG**, as for v2.5.0 (e.g. `Natron-2.5.0-macOS12-x86_64-tests.txt`). Its exit status is 1 if a test fails that isn't a known failure: the known failures are listed in Natron-Tests (`known_failures/common.txt` and `macos.txt`, reported as `KNOWN FAIL`; a listed test that passes is reported as `UNEXPECTED PASS`, and the list must then be updated). Review the failures, and add the accepted ones to those lists, with their issue, through a Natron-Tests pull request (see `tools/tart/README.md`). Without tart, copy `Natron.app` and Natron-Tests to a Mac running macOS 14 without MacPorts, and run `runTests.sh` as shown in "Testing" in `Documentation/source/maintainers/build-macos.rst` (it needs a `gtimeout`; it sets a private, empty `NATRON_DISK_CACHE_PATH` itself unless one is given).
+**Check a DMG on a bare macOS 14.** The release DMGs are built and tested on GitHub (see `tools/tart/README.md`); a check on a bare macOS 14 was done once for the GitHub-built arm64 DMG (#2047), and is worth repeating after a change of the SDK or of the deployment target, and for any DMG built by hand. A DMG that runs in the SDK VM may still depend on something that only the SDK has (a MacPorts library that wasn't bundled, the Command Line Tools, Python modules). With tart, `tools/tart/natron-test.sh Natron-….dmg` runs the full [Natron-Tests](https://github.com/NatronGitHub/Natron-Tests) suite against the DMG's `NatronRenderer` in a throw-away clone of the stock `macos-sonoma-base` image, from which it removes the Command Line Tools and Homebrew, and writes `<dmg name>-tests.txt` and `<dmg name>-unit_tests_failures.zip` next to the DMG. For a DMG built by hand, **attach both files to the GitHub release, next to the DMG**, as for v2.5.0 (e.g. `Natron-2.5.0-macOS12-x86_64-tests.txt`). Not for a DMG built on GitHub: on a pre-release tag its workflow has already attached its own test results under the same names, which a second upload would fail on or overwrite. `natron-test.sh` exits with status 1 if a test fails that isn't a known failure, or if a known failure passes: the known failures are listed in Natron-Tests (`known_failures/common.txt`, `macos.txt` and `arm64.txt` or `x86_64.txt`, reported as `KNOWN FAIL`; a listed test that passes is reported as `UNEXPECTED PASS` and fails the run, and the list must then be updated). Review the failures, and add the accepted ones to those lists, with their issue, through a Natron-Tests pull request (see `tools/tart/README.md`). Without tart, copy `Natron.app` and Natron-Tests to a Mac running macOS 14 without MacPorts, and run `runTests.sh` as shown in "Testing" in `Documentation/source/maintainers/build-macos.rst` (it needs a `gtimeout`; it sets a private, empty `NATRON_DISK_CACHE_PATH` itself unless one is given).
 
-The plug-ins (openfx-misc, openfx-io, openfx-arena, openfx-gmic) are built with their CMake builds, with `-DOFX_DEPLOY_BUNDLES=ON` (`tools/jenkins/build-plugins.sh`); `PLUGINS_BUILD_SYSTEM=make` builds them with their Makefiles instead.
+The plug-ins (openfx-misc, openfx-io, openfx-arena, openfx-gmic) are built with their CMake builds, with `-DOFX_DEPLOY_BUNDLES=ON` (`tools/jenkins/build-plugins.sh`): Natron builds the plug-ins with CMake only.
 
 For a release, build a tag instead of a branch:
 
 ```Shell
 # NATRON_MACOS_MIN: NATRON_MACOS_RELEASE_MIN in tools/jenkins/macos-release.sh
 env NATRON_MACOS_MIN=14.0 NATRON_DEV_STATUS=STABLE RELEASE_TAG=2.6.0 NATRON_BUILD_NUMBER=1 NOUPDATE=1 WORKSPACE=$HOME/Development/workspace \
-    DISABLE_BREAKPAD=1 NATRON_LICENSE=GPL GIT_URL=https://github.com/NatronGitHub/Natron.git \
+    NATRON_LICENSE=GPL GIT_URL=https://github.com/NatronGitHub/Natron.git \
     UNIT_TESTS=true BUILD_NAME=natron_github_RB2 BUILD_NUMBER=1 COMPILE_TYPE=release MKJOBS=8 \
     ./launchBuildMain.sh
 ```
@@ -414,7 +406,7 @@ Do this every few weeks, and before a release build. Each step is safe to stop a
    cd $NATRON_SRC && git switch RB-2.6 && git pull
    ```
 
-2. **Use MacPorts, not Homebrew, in this terminal.** Run `port_switch` (see "MacPorts from scratch" above), or `export PATH=/opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin; unset HOMEBREW_PREFIX HOMEBREW_CELLAR HOMEBREW_REPOSITORY`. Then check that none of these resolve to `/opt/homebrew` or `/usr/local`:
+2. **Use MacPorts, not Homebrew, in this terminal.** Run `port_switch` (see "MacPorts from scratch" above), or `. $NATRON_SRC/tools/MacPorts/macports-env.sh`. Then check that none of these resolve to `/opt/homebrew` or `/usr/local`:
 
    ```Shell
    which port pkg-config cmake python3
@@ -445,7 +437,7 @@ Do this every few weeks, and before a release build. Each step is safe to stop a
    |---|---|---|
    | `graphics/libraw` | 0.22.3 (upstream: 0.22.2) + patch | the GPL demosaic packs (`+gpl2`) are restored by a Natron patch |
    | `graphics/opencolorio` | 2.6.0 (upstream: 2.5.1) | VFX Reference Platform CY2027; keep it until upstream reaches 2.6, and rev-bump `openimageio` when the OCIO minor version changes |
-   | `print/freetype` | 2.15.0_1 (upstream: 2.15.0_0) + patch | backport of FreeType's unreleased fix 05f343a: 2.15.0 resets reflected transforms rotated within about 1.8° of 45°, 135°, 225° or 315° to the identity, so such text in openfx-arena's Text comes out unrotated (openfx-arena #86, #88); unpin when MacPorts ships a FreeType release that contains 05f343a (2.15.1 or later). Check that upstream has 05f343a before unpinning: `check.sh` only compares version and revision, so a rev-bump alone isn't enough. `sudo port -v upgrade outdated` picks up the revision bump |
+   | `print/freetype` | 2.15.0_2 (upstream: 2.15.0_0) + patch | no HVF (`/usr/lib/libhvf.dylib`, macOS 15.4+) when `macosx_deployment_target` is older than 15.4: built with a macOS 15.4+ SDK, FreeType's `-lhvf` made `Arena.ofx` fail to load on macOS 14 (#2047); and a backport of FreeType's unreleased fix 05f343a: 2.15.0 resets reflected transforms rotated within about 1.8° of 45°, 135°, 225° or 315° to the identity, so such text in openfx-arena's Text comes out unrotated (openfx-arena #86, #88); unpin when MacPorts ships a FreeType release that contains 05f343a (2.15.1 or later). Check that upstream has 05f343a before unpinning: `check.sh` only compares version and revision, so a rev-bump alone isn't enough. `sudo port -v upgrade outdated` picks up the revision bump |
 
 5. **See what would be upgraded,** now that the overlay is published:
 
@@ -486,9 +478,9 @@ Do this every few weeks, and before a release build. Each step is safe to stop a
 
    `port clean --work --dist installed` removes the build directories and the downloaded source archives of the installed ports, and keeps their logs. Don't delete `/opt/local/var/macports/software`: MacPorts needs those archives to deactivate and reactivate ports.
 
-9. **Rebuild and test,** if the upgrade touched anything Natron or the plug-ins link to: `qt5`, `py311-pyside2`, `python311`, `boost`, `ffmpeg`, `openimageio`, `opencolorio`, `libraw`, `openexr`, `ImageMagick`, `ImageMagick7`, `poppler`, `cairo`, `freetype`, … Rebuild from a fresh build directory (install section 10, or "Developing with the MacPorts SDK" below), clear Natron's cache (`rm -rf ~/Library/Caches/INRIA/Natron`), and run the unit tests (see [Testing](#testing)). Before a release, also run the Natron-Tests regression suite on the new DMG on a bare macOS 14 (required, `tools/tart/natron-test.sh`, see install section 10), and attach its `-tests.txt` and `-unit_tests_failures.zip` to the release.
+9. **Rebuild and test,** if the upgrade touched anything Natron or the plug-ins link to: `qt5`, `py311-pyside2`, `python311`, `boost`, `ffmpeg`, `openimageio`, `opencolorio`, `libraw`, `openexr`, `ImageMagick`, `ImageMagick7`, `poppler`, `cairo`, `freetype`, … Rebuild from a fresh build directory (install section 10, or "Developing with the MacPorts SDK" below), clear Natron's cache (`rm -rf ~/Library/Caches/INRIA/Natron`), and run the unit tests (see [Testing](#testing)). The release DMGs get the Natron-Tests regression suite in their GitHub workflows, which attach its `-tests.txt` and `-unit_tests_failures.zip` to the release; for a DMG built by hand, run it on a bare macOS 14 (`tools/tart/natron-test.sh`, see install section 10).
 
-With the tart VMs (`tools/tart`), `tools/tart/natron-sdk.sh update` does steps 3 to 7 inside a copy of the SDK image: it installs the MacPorts version set by `MACPORTS_VERSION` in `tools/tart/provision.sh` and syncs the ports tree (instead of `selfupdate`), copies the host checkout's `tools/` into the VM (so update the host checkout first, step 1), runs `check.sh` (and only warns if the overlay is behind upstream: reintegrate on the host first), `./sync.sh`, reinstalls the pinned ports whose installed version differs from the overlay, upgrades the outdated ports one by one, installs `ImageMagick7 +natron` if the image doesn't have it yet, rebuilds from source the ports (and OSMesa/LLVM) built for a macOS newer than 14.0, if any (see "Building for an older macOS"; on the macOS 14 image there should be none), and re-applies the fixups. The previous image is kept as `natron-sdk-sonoma-prev`. See `tools/tart/README.md`.
+With the tart VMs (`tools/tart`), `tools/tart/natron-sdk.sh update` does steps 3 to 7 inside a copy of the SDK image: it installs the MacPorts version set by `MACPORTS_VERSION` in `tools/tart/provision.sh` and syncs the ports tree (instead of `selfupdate`), copies the host checkout's `tools/` into the VM (so update the host checkout first, step 1), runs `check.sh` (and only warns if the overlay is behind upstream: reintegrate on the host first), `./sync.sh`, reinstalls the pinned ports whose installed version differs from the overlay, upgrades the outdated ports one by one, installs `ImageMagick7 +natron` if the image doesn't have it yet, rebuilds from source the ports (and OSMesa/LLVM) built for a macOS newer than 14.0, if any (see "Building for an older macOS"; on the macOS 14 image there should be none), rebuilds OSMesa/LLVM if they are not Mesa 25.0.7 / LLVM 19.1.7 (install section 4), and re-applies the fixups. The previous image is kept as `natron-sdk-sonoma-prev`. See `tools/tart/README.md`.
 
 #### Switching from Python 3.10 to 3.11
 
@@ -515,7 +507,7 @@ sudo ln -sfn shiboken2-3.11 /opt/local/bin/shiboken2
 sudo ln -sfn dmgbuild-3.11 /opt/local/bin/dmgbuild   # if py311-dmgbuild is installed
 ```
 
-If you built Mesa 25.0.7 (install section 4), also `sudo port -v -N install py311-mako py311-yaml`; it only needs them to rebuild Mesa.
+Also `sudo port -v -N install py311-mako py311-yaml py311-packaging`: they are needed to rebuild OSMesa (install section 4).
 
 Check that the build sees Python 3.11: `python3 --version`, `ls -l /opt/local/bin/shiboken2`, and `port installed openimageio` (it must show `+python311`). `opencolorio` and `opencolorio1` are installed without Python bindings and need no change. Then rebuild Natron from a **fresh** build directory, with `-DPython3_EXECUTABLE=/opt/local/bin/python3.11` (a build directory configured with Python 3.10 keeps it in its CMake cache), and run the tests (step 9).
 
@@ -611,17 +603,17 @@ sudo port -n -s upgrade --force $(cat ~/rebuild.txt)   # one port at a time is a
 
 `launchBuildMain.sh` builds everything from fresh checkouts. To work on Natron or the plugins directly, build them from your own checkouts.
 
-The OpenFX plugins ([openfx-io](https://github.com/NatronGitHub/openfx-io), [openfx-misc](https://github.com/NatronGitHub/openfx-misc), [openfx-arena](https://github.com/NatronGitHub/openfx-arena), [openfx-gmic](https://github.com/NatronGitHub/openfx-gmic)) build the way `tools/jenkins/build-plugins.sh` builds them: openfx-misc, openfx-io and openfx-arena with CMake (#1203, #1280), openfx-gmic with `make`. The bundles go to `~/OFX/Natron-release`, which is the directory that `OFX_PLUGIN_PATH` points to in the commands below.
+The OpenFX plugins ([openfx-io](https://github.com/NatronGitHub/openfx-io), [openfx-misc](https://github.com/NatronGitHub/openfx-misc), [openfx-arena](https://github.com/NatronGitHub/openfx-arena), [openfx-gmic](https://github.com/NatronGitHub/openfx-gmic)) build the way `tools/jenkins/build-plugins.sh` builds them, with CMake (#1203, #1280, #1181: Natron builds the plug-ins with CMake only). The bundles go to `~/OFX/Natron-release`, which is the directory that `OFX_PLUGIN_PATH` points to in the commands below.
 
 ```Shell
 mkdir -p ~/src && cd ~/src
 for p in openfx-io openfx-misc openfx-arena openfx-gmic; do git clone --recursive https://github.com/NatronGitHub/$p.git; done
 ```
 
-openfx-misc, openfx-io and openfx-arena use openfx's CMake helpers. Build them with Apple clang and MacPorts' `libomp` (`OFX_LIBOMP_ROOT`, as `build-plugins.sh` does; `-DCMAKE_CXX_COMPILER=clang++-mp-$CLANG -DCMAKE_CXX_FLAGS=-stdlib=libc++` works too), as C++17 with a Qt5 Natron (`-DOFX_CXX_STANDARD=20` with Qt6), and install the bundles straight into `~/OFX/Natron-release`. openfx-arena needs the ImageMagick 7 of install section 7 (`ImageMagick7 +natron`, in `/opt/local/lib/ImageMagick7`): its pkg-config files must come first, as `build-plugins.sh` does with `MAGICK7_PREFIX`, or pkg-config finds the ImageMagick 6 of `/opt/local` instead.
+They use openfx's CMake helpers. Build them with Apple clang and MacPorts' `libomp` (`OFX_LIBOMP_ROOT`, as `build-plugins.sh` does; `-DCMAKE_CXX_COMPILER=clang++-mp-$CLANG -DCMAKE_CXX_FLAGS=-stdlib=libc++` works too), as C++17 with a Qt5 Natron (`-DOFX_CXX_STANDARD=20` with Qt6), and install the bundles straight into `~/OFX/Natron-release`. openfx-arena needs the ImageMagick 7 of install section 7 (`ImageMagick7 +natron`, in `/opt/local/lib/ImageMagick7`): its pkg-config files must come first, as `build-plugins.sh` does with `MAGICK7_PREFIX`, or pkg-config finds the ImageMagick 6 of `/opt/local` instead.
 
 ```Shell
-for p in openfx-misc openfx-io openfx-arena; do
+for p in openfx-misc openfx-io openfx-arena openfx-gmic; do
   cd ~/src/$p
   env PKG_CONFIG_PATH=/opt/local/lib/ImageMagick7/lib/pkgconfig \
     cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -632,24 +624,7 @@ for p in openfx-misc openfx-io openfx-arena; do
 done
 ```
 
-CMake's `Release` uses `-O3`, and `build-plugins.sh` uses `-O3 -g` for its `RelWithDebInfo` builds, without fast math (`-Ofast` would break the plug-ins' NaN and infinity checks). `build-plugins.sh` also passes `-DOFX_DEPLOY_BUNDLES=ON`, which copies the MacPorts libraries into the bundles for the DMG; a development build doesn't need it. `SEEXPR_HOME` is only used by openfx-io, and `PKG_CONFIG_PATH` only by openfx-arena: the others ignore them (openfx-misc warns that `SEEXPR_HOME` is unused). For CPU rendering in Shadertoy, add `-DUSE_OSMESA=ON` for openfx-misc. It uses the OSMesa and LLVM of install section 4: `/opt/osmesa` and `/opt/llvm` by default, or set `-DOSMESA_PATH` and `-DLLVM_PATH`. openfx-arena builds with OpenMP, as Natron's ImageMagick 7 does. The CMake options are listed in each repository's `README.md` and `CMakeLists.txt`.
-
-openfx-gmic builds with `make` (`CONFIG=debug` or `release`, OpenMP with the MacPorts clang, no OpenGL), at `-O3` like the CMake builds:
-
-```Shell
-cd ~/src/openfx-gmic
-env OPENMP=1 CXX="clang++-mp-$CLANG -stdlib=libc++ -std=c++17" OPTFLAG=-O3 \
-    CXXFLAGS_EXTRA="-isysroot $(xcrun --sdk macosx --show-sdk-path)" \
-    CONFIG=release make -j8
-```
-
-Use `-std=c++17` with a Qt5 Natron and `-std=c++20` with a Qt6 Natron (RB-2.6 policy; the packaging scripts do this automatically).
-
-The bundle is written to `GMIC_OFX/Darwin-64-release/GMIC.ofx.bundle`. To use it, symlink it next to the others (or use `/Library/OFX/Plugins`):
-
-```Shell
-ln -sf ~/src/openfx-gmic/GMIC_OFX/Darwin-64-release/GMIC.ofx.bundle ~/OFX/Natron-release/
-```
+CMake's `Release` uses `-O3`, and `build-plugins.sh` uses `-O3 -g` for its `RelWithDebInfo` builds, without fast math (`-Ofast` would break the plug-ins' NaN and infinity checks). `build-plugins.sh` also passes `-DOFX_DEPLOY_BUNDLES=ON`, which copies the MacPorts libraries into the bundles for the DMG; a development build doesn't need it. `SEEXPR_HOME` is only used by openfx-io, and `PKG_CONFIG_PATH` only by openfx-arena: the others ignore them (openfx-misc warns that `SEEXPR_HOME` is unused). For CPU rendering in Shadertoy, add `-DUSE_OSMESA=ON` for openfx-misc. It uses the OSMesa and LLVM of install section 4: `/opt/osmesa` and `/opt/llvm` by default, or set `-DOSMESA_PATH` and `-DLLVM_PATH`. openfx-arena builds with OpenMP, as Natron's ImageMagick 7 does. openfx-gmic downloads the G'MIC sources (`-DGMIC_DOWNLOAD_DIR` keeps them in a directory of your choice) and uses pocketfft for its FFT. The CMake options are listed in each repository's `README.md` and `CMakeLists.txt`.
 
 Natron itself builds with CMake, the system (Apple) clang and the MacPorts libraries (see [Building with CMake](#building-with-cmake) below), from `$NATRON_SRC`, with Homebrew off the `PATH`:
 
@@ -689,7 +664,7 @@ Clear the OFX plugin cache (`~/Library/Caches/INRIA/Natron`) after rebuilding pl
 
 #### Notes for older systems
 
-Natron 2.6 runs on macOS 14 or later, on arm64 and x86_64. The x86_64 (Intel) builds are made with the MacPorts steps above on an Intel Mac, or in a macOS VM on one: due to the macOS Software License Agreement, macOS may only be virtualized on Mac hardware. To keep such a VM small, keep only macOS and the Command Line Tools in it and put `/opt` on a sparsebundle disk image stored on the host. Create it on the host with Disk Utility, using a name without spaces (MacPorts doesn't support paths with spaces), e.g. `opt`, with a maximum size of about 100 GB. In the guest, mount the host share (`open smb://<host-ip>/<user>`), attach the image with `sudo hdiutil attach -owners on /Volumes/<user>/path/to/opt.sparsebundle`, and link it: `sudo rmdir /opt; sudo ln -s /Volumes/opt /`.
+Natron 2.6 runs on macOS 14 or later, on arm64 and x86_64. The x86_64 (Intel) release DMG is built on GitHub's `macos-15-intel` runner (`.github/workflows/macos_x86_64.yml`), as the arm64 one is on `macos-15` (`macos_arm64.yml`). By hand, x86_64 builds are made with the MacPorts steps above on an Intel Mac, or in a macOS VM on one: due to the macOS Software License Agreement, macOS may only be virtualized on Mac hardware. To keep such a VM small, keep only macOS and the Command Line Tools in it and put `/opt` on a sparsebundle disk image stored on the host. Create it on the host with Disk Utility, using a name without spaces (MacPorts doesn't support paths with spaces), e.g. `opt`, with a maximum size of about 100 GB. In the guest, mount the host share (`open smb://<host-ip>/<user>`), attach the image with `sudo hdiutil attach -owners on /Volumes/<user>/path/to/opt.sparsebundle`, and link it: `sudo rmdir /opt; sudo ln -s /Volumes/opt /`.
 
 The notes for building on much older systems (OS X 10.6 universal builds, libc++ on older systems, OS X 10.9 VMs with Xcode 6.2) are in the RB-2.5 branch of `INSTALL_MACOS.md`.
 
@@ -765,7 +740,7 @@ cmake -S . -B build-xcode -G Xcode \
 open build-xcode/Natron.xcodeproj
 ```
 
-The compiler options are not needed: the project uses Xcode's clang. Natron's debug definitions (`DEBUG`, `qDebug()` output) follow `CMAKE_BUILD_TYPE`, not Xcode's Debug or Release configuration: add `-DCMAKE_BUILD_TYPE=Debug` to debug Natron in Xcode.
+The compiler options are not needed: the project uses Xcode's clang. Natron's debug definitions (`DEBUG`, `qDebug()` output) follow the Debug or Release configuration chosen in Xcode.
 
 The Xcode generator needs a full Xcode and uses its SDK. With `SDKROOT` or `CMAKE_OSX_SYSROOT` set to a Command Line Tools SDK, CMake finds no compiler. So the `SDKROOT` workaround above for shiboken2 doesn't work here: if the Python bindings fail to generate, use the Makefile or Ninja build.
 

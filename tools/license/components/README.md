@@ -16,9 +16,7 @@ Natron binaries include components from the following libraries:
 * openfx-arena (GPLv2) https://github.com/NatronGitHub/openfx-arena
 * openfx-gmic (CeCILL-C, LGPL-like) https://github.com/NatronGitHub/openfx-gmic
 * Eigen 3 (MPL 2.0) https://libeigen.gitlab.io/
-* Ceres Solver (New BSD) http://ceres-solver.org/
-* gflags (New BSD) http://gflags.github.io/gflags/
-* glog (New BSD) https://github.com/google/glog
+* Ceres Solver (New BSD; two headers from Abseil under the Apache License 2.0) http://ceres-solver.org/
 * libmv (BSD) https://developer.blender.org/project/profile/59/
 * openMVG (MPL 2.0) http://imagine.enpc.fr/~moulonp/openMVG/
 * qhttpserver (BSD) https://github.com/nikhilm/qhttpserver
@@ -65,6 +63,9 @@ Natron binaries include components from the following libraries:
 * libjpeg (Modified BSD) http://ijg.org (used by openfx-io via OpenImageIO) 
 * openjpeg (2-clauses BSD) http://www.openjpeg.org (used by openfx-io via OpenImageIO) 
 * webp (Modified BSD) https://developers.google.com/speed/webp (used by openfx-io via OpenImageIO) 
+* libjxl (Modified BSD, with a patent grant) https://github.com/libjxl/libjxl (used by openfx-io via OpenImageIO)
+* Highway (Apache 2.0 or Modified BSD) https://github.com/google/highway (used by openfx-io via libjxl)
+* Brotli (MIT) https://github.com/google/brotli (used by openfx-io via libjxl)
 * HDF5 (Modified BSD) https://www.hdfgroup.org/HDF5 (used by openfx-io via OpenImageIO) 
 * Field3D (Modified BSD) https://github.com/imageworks/Field3D (used by openfx-io via OpenImageIO) 
 * GIFLIB (X Consortium-like licence) http://giflib.sourceforge.net (used by openfx-io via OpenImageIO) 

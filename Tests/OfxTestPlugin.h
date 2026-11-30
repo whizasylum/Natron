@@ -27,6 +27,7 @@
 
 #include "Global/Macros.h"
 
+#include <initializer_list>
 #include <iostream>
 #include <list>
 #include <map>
@@ -53,6 +54,8 @@
 #include "Engine/Project.h"
 #include "Engine/TimeLine.h"
 
+#include "TestUtils.h"
+
 // The OFX plug-ins of Tests/OfxTestPlugin/NatronTestPlugin.cpp, built with the tests (see
 // Tests/CMakeLists.txt) and loaded by the host like any other OFX plug-in.
 #define kNatronTestPluginParamInteract "net.natron.test.ParamInteract"
@@ -67,34 +70,60 @@
 #define kNatronTestPluginTimeBlur "net.natron.test.TimeBlur"
 #define kNatronTestPluginGPURenderFailed "net.natron.test.GPURenderFailed"
 #define kNatronTestPluginGPUOnlyRenderFailed "net.natron.test.GPUOnlyRenderFailed"
+#define kNatronTestPluginGLErrMemory "net.natron.test.GLErrMemory"
+#define kNatronTestPluginGLOnlyErrMemory "net.natron.test.GLOnlyErrMemory"
+#define kNatronTestPluginGLTextureFailed "net.natron.test.GLTextureFailed"
+#define kNatronTestPluginGLOnlyTextureFailed "net.natron.test.GLOnlyTextureFailed"
+#define kNatronTestPluginGLTextureFailedInRender "net.natron.test.GLTextureFailedInRender"
 #define kNatronTestPluginQuestion "net.natron.test.Question"
 #define kNatronTestPluginOverlayV1V2 "net.natron.test.OverlayV1V2"
 #define kNatronTestPluginOverlayV2 "net.natron.test.OverlayV2"
 #define kNatronTestPluginParamRoD "net.natron.test.ParamRoD"
+#define kNatronTestPluginMaskIdentity "net.natron.test.MaskIdentity"
+#define kNatronTestPluginMaskIdentityNoTiles "net.natron.test.MaskIdentityNoTiles"
+#define kNatronTestPluginInOrder "net.natron.test.InOrder"
+#define kNatronTestPluginActionStatus "net.natron.test.ActionStatus"
 
 namespace NatronTestPlugin {
-// true if the host loaded the plug-in
+using NatronTest::createNode;
+
+// true if the host loaded the test plug-in
 inline bool
 isAvailable(const char* pluginID)
 {
-    try {
-        NATRON_NAMESPACE::Plugin* p = NATRON_NAMESPACE::appPTR->getPluginBinary(QString::fromUtf8(pluginID), -1, -1, false);
-
-        return p && p->getOfxPlugin();
-    } catch (...) {
-        return false;
-    }
+    return NatronTest::isPluginAvailable(pluginID);
 }
 
-// The bundled google-test predates GTEST_SKIP(): the tests return early and are reported as passed,
-// so say clearly that they did not run.
+// A test plug-in was not loaded. The test plug-ins are built with the tests, in NATRON_TESTS_OFX_PLUGIN_DIR,
+// which wmain.cpp puts in OFX_PLUGIN_PATH: when they were built, this is a failure (e.g. a plug-in ID that
+// changed, or a plug-in that failed to load). The test is skipped only when Tests runs without them.
 inline void
-reportSkipped(const char* pluginID)
+reportMissing(const char* pluginID)
 {
-    const testing::TestInfo* info = testing::UnitTest::GetInstance()->current_test_info();
+#ifdef NATRON_TESTS_OFX_PLUGIN_DIR
+    if ( QDir( QString::fromUtf8(NATRON_TESTS_OFX_PLUGIN_DIR "/NatronTestPlugin.ofx.bundle") ).exists() ) {
+        ADD_FAILURE() << "test plug-in " << pluginID << " not loaded from " NATRON_TESTS_OFX_PLUGIN_DIR "/NatronTestPlugin.ofx.bundle";
 
-    std::cerr << "[  SKIPPED ] " << info->test_case_name() << '.' << info->name() << ": plug-in " << pluginID
-              << " not found (the test plug-in built with the tests, NatronTestPlugin.ofx.bundle)" << std::endl;
+        return;
+    }
+#endif
+    NatronTest::skip(std::string("test plug-in ") + pluginID + " not found (NatronTestPlugin.ofx.bundle, built with the tests)");
+}
+
+// false if one of the test plug-ins was not loaded, after reportMissing() on the first missing one (the test
+// fails or is skipped); the caller returns
+[[nodiscard]] inline bool
+requireTestPlugins(std::initializer_list<const char*> pluginIDs)
+{
+    for (const char* id : pluginIDs) {
+        if ( !isAvailable(id) ) {
+            reportMissing(id);
+
+            return false;
+        }
+    }
+
+    return true;
 }
 
 #ifdef NATRON_TESTS_OFX_PLUGIN_BINARY
@@ -173,27 +202,56 @@ setCounter(const std::string& name,
 #endif
 }
 
-// Create a node of the top-level app's project, without undo/redo command and without connecting it.
-inline NATRON_NAMESPACE::NodePtr
-createNode(const char* pluginID)
+// A test with a node of the net.natron.test.Params plug-in (_node), destroyed after each test. A test
+// returns at once if skipped() is true (the plug-in was not loaded: see reportMissing()).
+class ParamsNodeTest
+    : public ::testing::Test
 {
-    NATRON_NAMESPACE::AppInstancePtr app = NATRON_NAMESPACE::appPTR->getTopLevelInstance();
-    NATRON_NAMESPACE::CreateNodeArgs args( pluginID, app->getProject() );
+protected:
+    NATRON_NAMESPACE::NodePtr _node;
 
-    args.setProperty<bool>(kCreateNodeArgsPropAddUndoRedoCommand, false);
-    args.setProperty<bool>(kCreateNodeArgsPropAutoConnect, false);
-    args.setProperty<bool>(kCreateNodeArgsPropSettingsOpened, false);
+    virtual void SetUp() OVERRIDE
+    {
+        if ( !isAvailable(kNatronTestPluginParams) ) {
+            return;
+        }
+        NATRON_NAMESPACE::AppInstancePtr app = NATRON_NAMESPACE::appPTR->getTopLevelInstance();
+        NATRON_NAMESPACE::CreateNodeArgs args( kNatronTestPluginParams, app->getProject() );
+        args.setProperty<bool>(kCreateNodeArgsPropAddUndoRedoCommand, false);
+        _node = app->createNode(args);
+    }
 
-    return app->createNode(args);
-}
+    virtual void TearDown() OVERRIDE
+    {
+        if (_node) {
+            _node->destroyNode(true /*blockingDestroy*/, false /*autoReconnect*/);
+            _node.reset();
+        }
+    }
+
+    bool skipped()
+    {
+        if (!_node) {
+            reportMissing(kNatronTestPluginParams);
+
+            return true;
+        }
+
+        return false;
+    }
+};
 
 // Render the output of node at time, view 0 and scale 1, as an interactive render (like the preview
-// render of Node::makePreviewImage()). allowGPURendering is passed to renderRoI(). Returns the
-// rendered image, or a null image if the render failed.
+// render of Node::makePreviewImage()). allowGPURendering is passed to renderRoI(). abortInfo, if not
+// null, is the abort info of the render, which a test may abort; otherwise the render can't be aborted.
+// window, if not null, is the region to render (pixels), instead of the whole region of definition.
+// Returns the rendered image, or a null image if the render failed.
 inline NATRON_NAMESPACE::ImagePtr
 renderFrame(const NATRON_NAMESPACE::NodePtr& node,
             double time,
-            bool allowGPURendering = true)
+            bool allowGPURendering = true,
+            NATRON_NAMESPACE::AbortableRenderInfoPtr abortInfo = NATRON_NAMESPACE::AbortableRenderInfoPtr(),
+            const NATRON_NAMESPACE::RectI* window = nullptr)
 {
     NATRON_NAMESPACE_USING
     EffectInstancePtr effect = node->getEffectInstance();
@@ -207,9 +265,11 @@ renderFrame(const NATRON_NAMESPACE::NodePtr& node,
     if ( (stat == eStatusFailed) || rod.isNull() ) {
         return ImagePtr();
     }
-    const RectI renderWindow = rod.toPixelEnclosing( mipmapLevel, effect->getAspectRatio(-1) );
+    const RectI renderWindow = window ? *window : rod.toPixelEnclosing( mipmapLevel, effect->getAspectRatio(-1) );
     RenderingFlagSetter flagIsRendering(node);
-    AbortableRenderInfoPtr abortInfo = AbortableRenderInfo::create(false, 0);
+    if (!abortInfo) {
+        abortInfo = AbortableRenderInfo::create(false, 0);
+    }
     ParallelRenderArgsSetter frameRenderArgs( time, view,
                                               true, // isRenderUserInteraction
                                               false, // isSequential

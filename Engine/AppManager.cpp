@@ -25,7 +25,6 @@
 // ***** END PYTHON BLOCK *****
 
 #include "AppManager.h"
-//#include "AppManagerPrivate.h" // include breakpad after Engine, because it includes /usr/include/AssertMacros.h on OS X which defines a check(x) macro, which conflicts with boost
 
 #if defined(__APPLE__) && defined(_LIBCPP_VERSION)
 #include <AvailabilityMacros.h>
@@ -51,6 +50,7 @@
 #include <csignal>
 #include <cstddef>
 #include <cassert>
+#include <limits>
 #include <stdexcept>
 #include <cstring> // for std::memcpy
 #include <iostream>
@@ -100,6 +100,7 @@
 #include <QDateTime>
 #include <QDebug>
 #include <QDir>
+#include <QSet>
 #include <QCoreApplication>
 #include <QFile>
 #include <QSysInfo>
@@ -129,7 +130,6 @@
 #include "Engine/CLArgs.h"
 #include "Engine/DiskCacheNode.h"
 #include "Engine/Dot.h"
-#include "Engine/ExistenceCheckThread.h"
 #include "Engine/FileSystemModel.h"
 #include "Engine/GroupInput.h"
 #include "Engine/GroupOutput.h"
@@ -141,7 +141,6 @@
 #include "Engine/OfxImageEffectInstance.h"
 #include "Engine/OfxEffectInstance.h"
 #include "Engine/OfxHost.h"
-#include "Engine/OSGLContext.h"
 #include "Engine/OneViewNode.h"
 #include "Engine/ProcessHandler.h" // ProcessInputChannel
 #include "Engine/Project.h"
@@ -159,7 +158,12 @@
 
 #include "sbkversion.h" // shiboken/pyside version
 
-#include "AppManagerPrivate.h" // include breakpad after Engine, because it includes /usr/include/AssertMacros.h on OS X which defines a check(x) macro, which conflicts with boost
+#include "AppManagerPrivate.h"
+
+#if defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
+// libX11's (not the Xlib header: its macros, e.g. Status and None, clash with Natron's names)
+extern "C" int XInitThreads(void);
+#endif
 
 NATRON_NAMESPACE_ENTER
 
@@ -343,26 +347,10 @@ AppManager::AppManager()
     assert(!_instance);
     _instance = this;
 
-    QObject::connect( this, SIGNAL(s_requestOFXDialogOnMainThread(OfxImageEffectInstance*,void*)), this, SLOT(onOFXDialogOnMainThreadReceived(OfxImageEffectInstance*,void*)) );
-
 #ifdef __NATRON_WIN32__
     FileSystemModel::initDriveLettersToNetworkShareNamesMapping();
 #endif
 }
-
-#ifdef USE_NATRON_GIL
-void
-AppManager::takeNatronGIL()
-{
-    _imp->natronPythonGIL.lock();
-}
-
-void
-AppManager::releaseNatronGIL()
-{
-    _imp->natronPythonGIL.unlock();
-}
-#endif
 
 void
 StrUtils::ensureLastPathSeparator(QString& path)
@@ -446,12 +434,16 @@ AppManager::loadFromArgs(const CLArgs& cl)
 #endif
     }
 
-    // This needs to be done BEFORE creating qApp because
-    // on Linux, X11 will create a context that would corrupt
-    // the XUniqueContext created by Qt
-    // scoped_ptr
+#if defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
+    // libX11 older than 1.8 (e.g. EL9's 1.7) doesn't make itself thread-safe: before any other Xlib call and any
+    // render thread. openfx HostSupport's GLX backend calls Xlib on the render threads, and leaves XInitThreads()
+    // to the host; NatronRenderer has no Qt xcb platform to call it (#1984).
+    XInitThreads();
+#endif
+    // The OpenGL renderers, once, before the OFX plug-in scan: the plug-ins are described with OpenGL rendering
+    // only if a context can be created (kOfxImageEffectPropOpenGLRenderSupported)
     _imp->renderingContextPool.reset( new GPUContextPool() );
-    initializeOpenGLFunctionsOnce(true);
+    _imp->probeOpenGLRendering();
 
     //  QCoreApplication will hold a reference to that appManagerArgc integer until it dies.
     //  Thus ensure that the QCoreApplication is destroyed when returning this function.
@@ -479,12 +471,7 @@ AppManager::loadFromArgs(const CLArgs& cl)
             std::string stdFcPath = fcPath.toStdString();
 
             qDebug() << "Setting FONTCONFIG_PATH to" << stdFcPath.c_str();
-#if 0 //def __NATRON_WIN32__ // commented out in https://github.com/NatronGitHub/Natron/commit/3445d671f15fbd97bca164b53ceb41cef47c61c3
-            // qputenv on mingw will just call putenv, but we want to keep the utf16 info, so we need to call _wputenv
-            _wputenv_s(L"FONTCONFIG_PATH", StrUtils::utf8_to_utf16(stdFcPath).c_str());
-#else
-             qputenv( "FONTCONFIG_PATH", stdFcPath.c_str() );
-#endif
+            qputenv( "FONTCONFIG_PATH", stdFcPath.c_str() );
         }
     }
 
@@ -552,11 +539,6 @@ AppManager::~AppManager()
 #ifdef __NATRON_UNIX__
     disarmShutDownSignalPipe();
 #endif
-#ifdef NATRON_USE_BREAKPAD
-    if (_imp->breakpadAliveThread) {
-        _imp->breakpadAliveThread->quitThread();
-    }
-#endif
 
     bool appsEmpty;
     {
@@ -596,15 +578,7 @@ AppManager::~AppManager()
     QThreadPool::globalInstance()->waitForDone();
 
     ///Kill caches now because decreaseNCacheFilesOpened can be called
-    if (_imp->_nodeCache) {
-        _imp->_nodeCache->waitForDeleterThread();
-    }
-    if (_imp->_diskCache) {
-        _imp->_diskCache->waitForDeleterThread();
-    }
-    if (_imp->_viewerCache) {
-        _imp->_viewerCache->waitForDeleterThread();
-    }
+    waitForCacheThreads();
     _imp->_nodeCache.reset();
     _imp->_viewerCache.reset();
     _imp->_diskCache.reset();
@@ -744,32 +718,6 @@ AppManager::queueAfterQuitProcessingCallback(const GenericWatcherCallerArgsPtr& 
 }
 
 void
-AppManager::quitApplication()
-{
-    bool appsEmpty;
-    {
-        QMutexLocker k(&_imp->_appInstancesMutex);
-        appsEmpty = _imp->_appInstances.empty();
-    }
-
-    while (!appsEmpty) {
-        AppInstancePtr app;
-        {
-            QMutexLocker k(&_imp->_appInstancesMutex);
-            app = _imp->_appInstances.front();
-        }
-        if (app) {
-            quitNow(app);
-        }
-
-        {
-            QMutexLocker k(&_imp->_appInstancesMutex);
-            appsEmpty = _imp->_appInstances.empty();
-        }
-    }
-}
-
-void
 AppManager::setUpShutDownSignalNotifier()
 {
 #ifdef __NATRON_UNIX__
@@ -803,8 +751,51 @@ AppManager::onShutDownSignalReceived()
     char c;
     while (::read(shutDownSignalPipe[0], &c, 1) > 0) {
     }
-    quitApplication();
+    quitOnShutDownSignal();
 #endif
+}
+
+bool
+AppManager::mustDeferQuit() const
+{
+    // The main event loop is the only one: not before or after qApp->exec() (e.g. a question shown while the
+    // project loads), not in a QDialog::exec() or QMenu::exec(). Natron's own nested loops (NestedEventLoopRAII)
+    // also count those that only process the events. Project::saveProject_imp() processes the events while it
+    // waits for the auto-save (#825).
+    if ( !isLoaded() || (QThread::currentThread()->loopLevel() != 1) || (getNestedEventLoopsCount() > 0) ) {
+        return true;
+    }
+    const AppInstanceVec instances = getAppInstances();
+    for (AppInstanceVec::const_iterator it = instances.begin(); it != instances.end(); ++it) {
+        ProjectPtr project = (*it)->getProject();
+        if ( project && project->isSaveInProgress() ) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void
+AppManager::quitOnShutDownSignal()
+{
+    // The signal may come in a nested event loop: a modal dialog's or a menu's exec(), or a GUI test's
+    // waitIdle(). Quitting there deleted the windows under the code that runs it, e.g. the dialog of
+    // Gui::onDoDialog(), which is on the stack (#1730). Close the modal windows first, and quit from the
+    // main event loop once they are closed. If this never happens, a second signal terminates.
+    const bool closedOne = closeModalWindows();
+    if ( closedOne || mustDeferQuit() ) {
+        QTimer::singleShot( 50, this, [this]() {
+            quitOnShutDownSignal();
+        } );
+
+        return;
+    }
+    // quit() does nothing for an instance that is already quitting (e.g. natron.quit() was called, #1567)
+    const AppInstanceVec instances = getAppInstances();
+    for (AppInstanceVec::const_iterator it = instances.begin(); it != instances.end(); ++it) {
+        quit(*it);
+    }
 }
 
 void
@@ -920,50 +911,29 @@ AppManager::loadInternal(const CLArgs& cl)
     _imp->dialogsDisabled = cl.areDialogsDisabled();
 
     Log::instance(); //< enable logging
-    bool mustSetSignalsHandlers = true;
-#ifdef NATRON_USE_BREAKPAD
-    //Enabled breakpad only if the process was spawned from the crash reporter
-    const QString& breakpadProcessExec = cl.getBreakpadProcessExecutableFilePath();
-    if ( !breakpadProcessExec.isEmpty() && QFile::exists(breakpadProcessExec) ) {
-        _imp->breakpadProcessExecutableFilePath = breakpadProcessExec;
-        _imp->breakpadProcessPID = (Q_PID)cl.getBreakpadProcessPID();
-        const QString& breakpadPipePath = cl.getBreakpadPipeFilePath();
-        const QString& breakpadComPipePath = cl.getBreakpadComPipeFilePath();
-        int breakpad_client_fd = cl.getBreakpadClientFD();
-        _imp->initBreakpad(breakpadPipePath, breakpadComPipePath, breakpad_client_fd);
-        mustSetSignalsHandlers = false;
-    }
-#endif
-
 
 # ifdef __NATRON_UNIX__
-    if (mustSetSignalsHandlers) {
-        setUpShutDownSignalNotifier();
-        setShutDownSignal(SIGINT);   // shut down on ctrl-c
-        setShutDownSignal(SIGTERM);   // shut down on killall
-#     if defined(__NATRON_LINUX__) && !defined(__FreeBSD__)
-        //Catch SIGSEGV only when google-breakpad is not active
-        setSigSegvSignal();
-#     endif
-    }
-# else
-    Q_UNUSED(mustSetSignalsHandlers);
+    setUpShutDownSignalNotifier();
+    setShutDownSignal(SIGINT);   // shut down on ctrl-c
+    setShutDownSignal(SIGTERM);   // shut down on killall
+#   if defined(__NATRON_LINUX__) && !defined(__FreeBSD__)
+    setSigSegvSignal();
+#   endif
 # endif
 
 
     _imp->_settings = std::make_shared<Settings>();
     _imp->_settings->initializeKnobsPublic();
 
-    bool hasGLForRendering = hasOpenGLForRequirements(eOpenGLRequirementsTypeRendering, 0);
-    if (_imp->hasInitializedOpenGLFunctions && hasGLForRendering) {
-        OSGLContext::getGPUInfos(_imp->openGLRenderers);
-        for (std::list<OpenGLRendererInfo>::iterator it = _imp->openGLRenderers.begin(); it != _imp->openGLRenderers.end(); ++it) {
-            qDebug() << "Found OpenGL Renderer:" << it->rendererName.c_str() << ", Vendor:" << it->vendorName.c_str()
-                     << ", OpenGL Version:" << it->glVersionString.c_str() << ", Max. Texture Size" << it->maxTextureSize <<
-                ",Max GPU Memory:" << printAsRAM(it->maxMemBytes);;
+    if ( hasOpenGLForRequirements(eOpenGLRequirementsTypeRendering, 0) ) {
+        for (const OpenGLRendererInfo& r : getOpenGLRenderers()) {
+            qDebug() << "Found OpenGL Renderer:" << r.rendererName.c_str() << ", Vendor:" << r.vendorName.c_str()
+                     << ", OpenGL Version:" << r.glVersionString.c_str() << ", Backend:" << r.backend.c_str()
+                     << ", Max. Texture Size" << r.maxTextureSize << ", Max GPU Memory:" << printAsRAM(r.maxMemBytes);
         }
     }
-    _imp->_settings->populateOpenGLRenderers(_imp->openGLRenderers);
+    _imp->_settings->populateOpenGLRenderers( hasOpenGLForRequirements(eOpenGLRequirementsTypeRendering, 0) ?
+                                              getOpenGLRenderers() : std::vector<OpenGLRendererInfo>() );
 
 
     // Settings: we must load these and set the custom settings (using python) ASAP, before creating the OFX Plugin Cache
@@ -1005,22 +975,18 @@ AppManager::loadInternal(const CLArgs& cl)
     return initGui(cl);
 } // loadInternal
 
-const std::list<OpenGLRendererInfo>&
+const std::vector<OpenGLRendererInfo>&
 AppManager::getOpenGLRenderers() const
 {
-    return _imp->openGLRenderers;
+    return _imp->renderingContextPool->renderers();
 }
 
-bool
-AppManager::isSpawnedFromCrashReporter() const
+void
+AppManager::setOpenGLFunctionLoader(OpenGLFunctionLoader loader)
 {
-#ifdef NATRON_USE_BREAKPAD
+    QMutexLocker k(&_imp->openGLFunctionsMutex);
 
-    return _imp->breakpadHandler.get() != 0;
-#else
-
-    return false;
-#endif
+    _imp->openGLFunctionLoader = loader;
 }
 
 void
@@ -1033,12 +999,6 @@ bool
 AppManager::isCopyInputImageForPluginRenderEnabled() const
 {
     return _imp->pluginsUseInputImageCopyToRender;
-}
-
-bool
-AppManager::isOnWayland() const
-{
-    return _imp->onWayland;
 }
 
 bool
@@ -1069,124 +1029,48 @@ AppManager::hasOpenGLForRequirements(OpenGLRequirementsTypeEnum type, QString* m
     return found->second.hasRequirements;
 }
 
-bool
-AppManager::initializeOpenGLFunctionsOnce(bool createOpenGLContext)
+void
+AppManager::setOpenGLContextSaver(const OpenGLContextSaver& saver)
 {
-#ifdef DEBUG
-    // The floating point exceptions that main() traps in debug builds must not be trapped in the OpenGL
-    // driver: Mesa's llvmpipe raises them while it creates a context (SIGFPE in driCreateContextAttribs()
-    // under Xvfb). This runs before the event loop, which does not trap them (see exec()).
-    boost_adaptbx::floating_point::no_exception_trapping noTrap;
-#endif
+    _imp->openGLContextSaver = saver;
+}
+
+std::function<void()>
+AppManager::saveOpenGLContext() const
+{
+    return _imp->openGLContextSaver ? _imp->openGLContextSaver() : std::function<void()>();
+}
+
+void
+AppManager::setViewerOpenGLUnavailable(const QString& error)
+{
     QMutexLocker k(&_imp->openGLFunctionsMutex);
+    AppManagerPrivate::OpenGLRequirementsData& viewerReq = _imp->glRequirements[eOpenGLRequirementsTypeViewer];
 
-    if (!_imp->hasInitializedOpenGLFunctions) {
-        OSGLContextPtr glContext;
-        bool checkRenderingReq = true;
-        if (createOpenGLContext) {
-            try {
-                try {
-                    _imp->initGLAPISpecific();
-                    glContext = _imp->renderingContextPool->attachGLContextToRender(false /*checkIfGLLoaded*/);
-                } catch (const std::exception& e) {
-                    // On Linux, retry once with X11/GLX if Wayland/EGL failed.
-                    if ( !_imp->fallBackToGLX( e.what() ) ) {
-                        throw;
-                    }
-                    const std::string eglError = e.what();
-                    try {
-                        glContext = _imp->renderingContextPool->attachGLContextToRender(false /*checkIfGLLoaded*/);
-                    } catch (const std::exception& e2) {
-                        // Report both failures, not only the last one.
-                        throw std::runtime_error("Wayland/EGL: " + eglError + "; X11/GLX: " + e2.what());
-                    }
-                }
-                if (glContext) {
-                    // Make the context current and check its version
-                    glContext->setContextCurrentNoRender();
-                } else {
-                    AppManagerPrivate::OpenGLRequirementsData& vdata = _imp->glRequirements[eOpenGLRequirementsTypeViewer];
-                    AppManagerPrivate::OpenGLRequirementsData& rdata = _imp->glRequirements[eOpenGLRequirementsTypeRendering];
-                    rdata.error = tr("Error creating OpenGL context.");
-                    vdata.error = rdata.error;
-                    rdata.hasRequirements = false;
-                    vdata.hasRequirements = false;
-                    AppManagerPrivate::addOpenGLRequirementsString(rdata.error, eOpenGLRequirementsTypeRendering);
-                    AppManagerPrivate::addOpenGLRequirementsString(vdata.error, eOpenGLRequirementsTypeViewer);
-                }
+    viewerReq.hasRequirements = false;
+    viewerReq.error = error;
+    AppManagerPrivate::addOpenGLRequirementsString(viewerReq.error, eOpenGLRequirementsTypeViewer);
+}
 
-
-            } catch (const std::exception& e) {
-                std::cerr << "Error while loading OpenGL: " << e.what() << std::endl;
-                std::cerr << "OpenGL rendering is disabled. " << std::endl;
-                AppManagerPrivate::OpenGLRequirementsData& vdata = _imp->glRequirements[eOpenGLRequirementsTypeViewer];
-                AppManagerPrivate::OpenGLRequirementsData& rdata = _imp->glRequirements[eOpenGLRequirementsTypeRendering];
-                rdata.hasRequirements = false;
-                vdata.hasRequirements = false;
-                vdata.error = tr("Error while creating OpenGL context: %1").arg(QString::fromUtf8(e.what()));
-                rdata.error = tr("Error while creating OpenGL context: %1").arg(QString::fromUtf8(e.what()));
-                AppManagerPrivate::addOpenGLRequirementsString(rdata.error, eOpenGLRequirementsTypeRendering);
-                AppManagerPrivate::addOpenGLRequirementsString(vdata.error, eOpenGLRequirementsTypeViewer);
-                checkRenderingReq = false;
-            }
-            if (!glContext) {
-                return false;
-            }
+bool
+AppManager::initializeOpenGLFunctionsOnce()
+{
+    {
+        QMutexLocker k(&_imp->openGLFunctionsMutex);
+        if (_imp->hasInitializedOpenGLFunctions) {
+            return false;
         }
-
-        // The following requires a valid OpenGL context to be created
-        _imp->initGl(checkRenderingReq);
-        if (createOpenGLContext) {
-            if (hasOpenGLForRequirements(eOpenGLRequirementsTypeRendering)) {
-                try {
-                    OSGLContext::checkOpenGLVersion();
-                } catch (const std::exception& e) {
-                    AppManagerPrivate::OpenGLRequirementsData& data = _imp->glRequirements[eOpenGLRequirementsTypeRendering];
-                    data.hasRequirements = false;
-                    if ( !data.error.isEmpty() ) {
-                        data.error = QString::fromUtf8( e.what() );
-                    }
-                }
-            }
-            
-            _imp->renderingContextPool->releaseGLContextFromRender(glContext);
-            glContext->unsetCurrentContextNoRender();
-
-            // Clear created contexts because this context was created with the "default" OpenGL renderer and it might be different from the one
-            // selected by the user in the settings (which are not created yet).
-            _imp->renderingContextPool->clear();
-        } else {
-            updateAboutWindowLibrariesVersion();
-        }
-
-        return true;
+        // with the context of the caller current (a context of Qt's, e.g. the viewer's)
+        _imp->initGl();
     }
+    // (without the lock: these read isOpenGLLoaded())
+    if (_imp->_settings) {
+        _imp->_settings->refreshTexturesModeVisibility();
+    }
+    updateAboutWindowLibrariesVersion();
 
-    return false;
+    return true;
 }
-
-#ifdef __NATRON_WIN32__
-const OSGLContext_wgl_data*
-AppManager::getWGLData() const
-{
-    return _imp->wglInfo.get();
-}
-
-#endif
-#ifdef __NATRON_LINUX__
-const OSGLContext_egl_data*
-AppManager::getEGLData() const
-{
-    return _imp->eglInfo.get();
-}
-
-const OSGLContext_glx_data*
-AppManager::getGLXData() const
-{
-    return _imp->glxInfo.get();
-}
-
-#endif
 
 
 bool
@@ -1876,52 +1760,9 @@ AppManager::findAndRunScriptFile(const QString& path,
             if ( file.open(QIODevice::ReadOnly) ) {
                 QTextStream ts(&file);
                 QString content = ts.readAll();
-                PythonGILLocker pgl;
-
-                PyRun_SimpleString( content.toStdString().c_str() );
-
-
-                PyObject* mainModule = NATRON_PYTHON_NAMESPACE::getMainModule();
+                // Its failure is given by its result, not by what it or other code wrote to sys.stderr (#1489)
                 std::string error, output;
-
-                ///Gui session, do stdout, stderr redirection
-                PyObject *errCatcher = 0;
-                PyObject *outCatcher = 0;
-
-                if ( PyObject_HasAttrString(mainModule, "catchErr") ) {
-                    errCatcher = PyObject_GetAttrString(mainModule, "catchErr"); //get our catchOutErr created above, new ref
-                }
-
-                if ( PyObject_HasAttrString(mainModule, "catchOut") ) {
-                    outCatcher = PyObject_GetAttrString(mainModule, "catchOut"); //get our catchOutErr created above, new ref
-                }
-
-                PyErr_Print(); //make python print any errors
-
-                PyObject *errorObj = 0;
-                if (errCatcher) {
-                    errorObj = PyObject_GetAttrString(errCatcher, "value"); //get the  stderr from our catchErr object, new ref
-                    assert(errorObj);
-
-                    error = NATRON_PYTHON_NAMESPACE::PyStringToStdString(errorObj);
-                    PyObject* unicode = PyUnicode_FromString("");
-                    PyObject_SetAttrString(errCatcher, "value", unicode);
-                    Py_DECREF(errorObj);
-                    Py_DECREF(errCatcher);
-                }
-                PyObject *outObj = 0;
-                if (outCatcher) {
-                    outObj = PyObject_GetAttrString(outCatcher, "value"); //get the stdout from our catchOut object, new ref
-                    assert(outObj);
-                    output = NATRON_PYTHON_NAMESPACE::PyStringToStdString(outObj);
-                    PyObject* unicode = PyUnicode_FromString("");
-                    PyObject_SetAttrString(outCatcher, "value", unicode);
-                    Py_DECREF(outObj);
-                    Py_DECREF(outCatcher);
-                }
-
-
-                if ( !error.empty() ) {
+                if ( !NATRON_PYTHON_NAMESPACE::runPythonScriptFile(content.toStdString(), &error, &output) ) {
                     QString message(tr("Failed to load %1: %2").arg(absolutePath).arg(QString::fromUtf8( error.c_str() )) );
                     appPTR->writeToErrorLog_mt_safe(tr("Python Script"), QDateTime::currentDateTime(), message, false);
                     std::cerr << message.toStdString() << std::endl;
@@ -2010,6 +1851,21 @@ AppManager::getAllNonOFXPluginsPaths() const
     if (!preferBundleOverSystemWide && useBundledPlugins) {
         ///look-in the bundled plug-ins
         templatesSearchPath.push_back(natronBundledPluginsPath);
+    }
+
+    // Last, the PyPlugs that ship in the loaded OFX plug-in bundles (<bundle>/Contents/Resources/PyPlugs), so that
+    // all the paths above override them (the first PyPlug found with an ID and version wins), unless one of the
+    // paths above already is such a directory
+    if (_imp->ofxHost) {
+        QStringList cleanedSearchPath;
+        Q_FOREACH(const QString &dir, templatesSearchPath) {
+            cleanedSearchPath.push_back( QDir::cleanPath(dir) );
+        }
+        Q_FOREACH(const QString &bundleDir, _imp->ofxHost->getBundlesPyPlugsPaths()) {
+            if ( !cleanedSearchPath.contains(bundleDir) ) {
+                templatesSearchPath.push_back(bundleDir);
+            }
+        }
     }
     qDebug() << "templatesSearchPath: " << templatesSearchPath;
     
@@ -2230,6 +2086,10 @@ AppManager::loadPythonGroups()
 
     appPTR->setLoadingStatus( tr("Loading PyPlugs...") );
 
+    // Python imports a module from the first directory of sys.path that has it, which is the first of the search
+    // path: a module of the same name in a later directory (e.g. the same PyPlug in two OFX bundles, or a copy in
+    // ~/.Natron of one that ships with Natron or a plug-in) would import the first one again, and register nothing.
+    QSet<QString> loadedModuleNames;
     Q_FOREACH(const QString &plugin, allPlugins) {
         QString moduleName = plugin;
         QString modulePath;
@@ -2243,7 +2103,15 @@ AppManager::loadPythonGroups()
             modulePath = moduleName.mid(0, lastSlash + 1);
             moduleName = moduleName.remove(0, lastSlash + 1);
         }
+        if ( loadedModuleNames.contains(moduleName) ) {
+            qDebug() << "Not loading" << plugin << ": the PyPlug module" << moduleName << "was loaded from an earlier search path";
+            continue;
+        }
 
+        // A project saved as a Python script, e.g. next to the PyPlugs it uses, is not a PyPlug
+        if ( Project::isPythonProjectFile(plugin) ) {
+            continue;
+        }
 
         {
             // Open the file and check for a line that imports NatronGui, if so do not attempt to load the script.
@@ -2289,8 +2157,8 @@ AppManager::loadPythonGroups()
         }
 
         std::string pluginLabel, pluginID, pluginGrouping, iconFilePath, pluginDescription;
-        unsigned int version;
-        bool isToolset;
+        unsigned int version = 1;
+        bool isToolset = false;
         bool gotInfos = NATRON_PYTHON_NAMESPACE::getGroupInfos(modulePath.toStdString(), moduleName.toStdString(), &pluginID, &pluginLabel, &iconFilePath, &pluginGrouping, &pluginDescription, &isToolset, &version);
 
 
@@ -2301,6 +2169,7 @@ AppManager::loadPythonGroups()
 
             p->setPythonModule(modulePath + moduleName);
             p->setToolsetScript(isToolset);
+            loadedModuleNames.insert(moduleName);
         }
     }
 } // AppManager::loadPythonGroups
@@ -2686,6 +2555,44 @@ AppManager::removeAllCacheEntriesForHolder(const CacheEntryHolder* holder,
     _imp->_nodeCache->removeAllEntriesForHolderPublic(holder, blocking);
     _imp->_diskCache->removeAllEntriesForHolderPublic(holder, blocking);
     _imp->_viewerCache->removeAllEntriesForHolderPublic(holder, blocking);
+}
+
+void
+AppManager::waitForCacheThreads()
+{
+    if (_imp->_nodeCache) {
+        _imp->_nodeCache->waitForDeleterThread();
+    }
+    if (_imp->_diskCache) {
+        _imp->_diskCache->waitForDeleterThread();
+    }
+    if (_imp->_viewerCache) {
+        _imp->_viewerCache->waitForDeleterThread();
+    }
+}
+
+bool
+AppManager::reserveCacheID(const std::string& cacheID)
+{
+    QMutexLocker k(&_imp->cacheIDsMutex);
+
+    if ( _imp->retiredCacheIDs.count(cacheID) ) {
+        return false;
+    }
+
+    return _imp->liveCacheIDs.insert(cacheID).second;
+}
+
+void
+AppManager::releaseCacheID(const std::string& cacheID,
+                           bool retire)
+{
+    QMutexLocker k(&_imp->cacheIDsMutex);
+
+    _imp->liveCacheIDs.erase(cacheID);
+    if (retire) {
+        _imp->retiredCacheIDs.insert(cacheID);
+    }
 }
 
 const QString &
@@ -3488,30 +3395,47 @@ AppManager::setThreadAsActionCaller(OfxImageEffectInstance* instance,
     _imp->ofxHost->setThreadAsActionCaller(instance, actionCaller);
 }
 
-void
-AppManager::requestOFXDIalogOnMainThread(OfxImageEffectInstance* instance,
-                                         void* instanceData)
-{
-    if ( QThread::currentThread() == qApp->thread() ) {
-        onOFXDialogOnMainThreadReceived(instance, instanceData);
-    } else {
-        Q_EMIT s_requestOFXDialogOnMainThread(instance, instanceData);
-    }
-}
-
-void
-AppManager::onOFXDialogOnMainThreadReceived(OfxImageEffectInstance* instance,
-                                            void* instanceData)
+#ifdef OFX_SUPPORTS_DIALOG
+// Runs kOfxActionDialog on the main thread. Nothing may throw out of here: on the queued path the caller
+// is the Qt event loop, on the direct path the plug-in's C code (OfxHost::requestDialog() also catches).
+static void
+runOFXDialog(const OfxEffectInstancePtr& effect,
+             void* instanceData)
 {
     assert( QThread::currentThread() == qApp->thread() );
-    // never NULL: for a request with no instance handle, OfxHost::requestDialog() finds the effect on the
-    // requesting thread, or fails (#1497)
-    assert(instance);
-#ifdef OFX_SUPPORTS_DIALOG
-    if (instance) {
+    OfxImageEffectInstance* instance = effect ? effect->effectInstance() : NULL;
+    if (!instance) {
+        // the effect was destroyed, or its OFX instance not created (or already deleted)
+        return;
+    }
+    try {
         instance->dialog(instanceData);
+    } catch (const std::exception& e) {
+        qDebug() << "kOfxActionDialog:" << e.what();
+    } catch (...) {
+        qDebug() << "kOfxActionDialog: unknown error.";
+    }
+}
+#endif
+
+void
+AppManager::requestOFXDIalogOnMainThread(const OfxEffectInstancePtr& effect,
+                                         void* instanceData)
+{
+#ifdef OFX_SUPPORTS_DIALOG
+    assert(effect);
+    if ( QThread::currentThread() == qApp->thread() ) {
+        runOFXDialog(effect, instanceData);
+    } else {
+        // Queue a weak reference, never a raw pointer: the node may be deleted, or the project closed,
+        // before the main thread processes the request (#1608).
+        const OfxEffectInstanceWPtr weakEffect = effect;
+        QMetaObject::invokeMethod(this, [weakEffect, instanceData]() {
+            runOFXDialog(weakEffect.lock(), instanceData);
+        }, Qt::QueuedConnection);
     }
 #else
+    Q_UNUSED(effect);
     Q_UNUSED(instanceData);
 #endif
 }
@@ -3579,6 +3503,17 @@ AppManager::initPython()
     if (!ok) {
         throw std::runtime_error( tr("Error while loading python module %1: %2").arg( QString::fromUtf8( modulename.c_str() ) ).arg( QString::fromUtf8( err.c_str() ) ).toStdString() );
     }
+
+    // Let a wrong argument type raise TypeError with shiboken2 and Python >= 3.14 (#1860, see
+    // fixShiboken2FormatAnnotation()). Shiboken's signature loader, which replaces
+    // inspect.formatannotation once per process, is normally loaded when NatronEngine imports PySide2
+    // (shiboken2/__init__.py); reading __signature__ on a Shiboken type makes sure it has run.
+    ok = NATRON_PYTHON_NAMESPACE::interpretPythonScript("getattr(" + modulename + ".PyCoreApplication, '__signature__', None)\n", &err, 0);
+    if (!ok) {
+        // not fatal: only the TypeError of a wrong argument type is affected
+        std::cerr << "Warning: could not load Shiboken's signature support: " << err << std::endl;
+    }
+    NATRON_PYTHON_NAMESPACE::fixShiboken2FormatAnnotation();
 
     ok = NATRON_PYTHON_NAMESPACE::interpretPythonScript(modulename + ".natron = " + modulename + ".PyCoreApplication()\n", &err, 0);
     assert(ok);
@@ -3709,19 +3644,6 @@ AppManager::hasRenderInProgress() const
 }
 
 void
-AppManager::setProjectCreatedDuringRC2Or3(bool b)
-{
-    _imp->lastProjectLoadedCreatedDuringRC2Or3 = b;
-}
-
-//To by-pass a bug introduced in RC3 with the serialization of bezier curves
-bool
-AppManager::wasProjectCreatedDuringRC2Or3() const
-{
-    return _imp->lastProjectLoadedCreatedDuringRC2Or3;
-}
-
-void
 AppManager::toggleAutoHideGraphInputs()
 {
     AppInstanceVec copy;
@@ -3808,15 +3730,7 @@ AppManager::cleanUpAtPythonExit()
     }
     // Wait for the images that the caches gave to their cleaner and deleter threads, as ~AppManager does. The caches
     // stay until ~AppManager (after the -t prompt) or exit().
-    if (_imp->_nodeCache) {
-        _imp->_nodeCache->waitForDeleterThread();
-    }
-    if (_imp->_diskCache) {
-        _imp->_diskCache->waitForDeleterThread();
-    }
-    if (_imp->_viewerCache) {
-        _imp->_viewerCache->waitForDeleterThread();
-    }
+    waitForCacheThreads();
     // Each loaded plug-in gets kOfxActionUnload, and its binary is unloaded, on the main thread, before exit().
     // The plug-ins are unloaded once: ~OfxHost won't unload them again.
     if (_imp->ofxHost) {
@@ -3920,20 +3834,6 @@ AppManager::isProjectAlreadyOpened(const std::string& projectFilePath) const
     }
 
     return -1;
-}
-
-void
-AppManager::onCrashReporterNoLongerResponding()
-{
-#ifdef NATRON_USE_BREAKPAD
-    //Crash reporter seems to no longer exist, quit
-    QString error = tr("%1 has detected that the crash reporter process is no longer responding. "
-                       "This most likely indicates that it was killed or that the "
-                       "communication between the 2 processes is failing.")
-                    .arg( QString::fromUtf8(NATRON_APPLICATION_NAME) );
-    std::cerr << error.toStdString() << std::endl;
-    writeToErrorLog_mt_safe(tr("Crash-Reporter"), QDateTime::currentDateTime(), error );
-#endif
 }
 
 void
@@ -4385,62 +4285,11 @@ Dialogs::printDismissedDialog(const std::string & title,
     std::cerr << "[dialog dismissed] " << title << ": " << message << std::endl;
 }
 
-#if 0 // dead code
-std::size_t
-NATRON_PYTHON_NAMESPACE::findNewLineStartAfterImports(std::string& script)
-{
-    ///Find position of the last import
-    size_t foundImport = script.find("import ");
-
-    if (foundImport != std::string::npos) {
-        for (;; ) {
-            size_t found = script.find("import ", foundImport + 1);
-            if (found == std::string::npos) {
-                break;
-            } else {
-                foundImport = found;
-            }
-        }
-    }
-
-    if (foundImport == std::string::npos) {
-        return 0;
-    }
-
-    ///find the next end line aftr the import
-    size_t endLine = script.find('\n', foundImport + 1);
-
-
-    if (endLine == std::string::npos) {
-        //no end-line, add one
-        script.append("\n");
-
-        return script.size();
-    } else {
-        return endLine + 1;
-    }
-}
-
-#endif
-
 PyObject*
 NATRON_PYTHON_NAMESPACE::getMainModule()
 {
     return appPTR->getMainModule();
 }
-
-#if 0 // dead code
-std::size_t
-NATRON_PYTHON_NAMESPACE::ensureScriptHasModuleImport(const std::string& moduleName,
-                                                     std::string& script)
-{
-    /// import module
-    script = "from " + moduleName + " import * \n" + script;
-
-    return NATRON_PYTHON_NAMESPACE::findNewLineStartAfterImports(script);
-}
-
-#endif
 
 namespace {
 // The number of interpretPythonScript() calls running, in all threads. It is only read and written with
@@ -4589,10 +4438,10 @@ forwardToScriptEditor(std::string text,
         std::cerr << text << std::endl;
     }
 }
+} // anon namespace
 
-// Returns the message and traceback of the pending Python exception, and clears it. The GIL must be held.
 std::string
-takePythonException()
+NATRON_PYTHON_NAMESPACE::takePythonException()
 {
     std::string ret;
     PyObject *pyExcType;
@@ -4653,7 +4502,6 @@ takePythonException()
 
     return ret;
 }
-} // anon namespace
 
 // Raises SystemExit at the interactive prompt of the -t option, once no
 // interpretPythonScript() is running in this thread, the main thread, where CPython runs the pending
@@ -4675,12 +4523,20 @@ raiseSystemExitAtPrompt(void*)
     return -1;
 }
 
+namespace {
+enum PythonScriptKindEnum
+{
+    ePythonScriptKindCode, // interpretPythonScript()
+    ePythonScriptKindFile, // runPythonScriptFile()
+};
+
 bool
-NATRON_PYTHON_NAMESPACE::interpretPythonScript(const std::string& script,
-                                               std::string* error,
-                                               std::string* output,
-                                               PyObject* globals,
-                                               PyObject* locals)
+interpretPythonScriptImpl(const std::string& script,
+                          std::string* error,
+                          std::string* output,
+                          PyObject* globals,
+                          PyObject* locals,
+                          PythonScriptKindEnum kind)
 {
 #ifdef NATRON_RUN_WITHOUT_PYTHON
 
@@ -4725,6 +4581,16 @@ NATRON_PYTHON_NAMESPACE::interpretPythonScript(const std::string& script,
     if (v) {
         Py_DECREF(v);
         status = 0;
+    } else if ( (kind == ePythonScriptKindFile) && PyErr_ExceptionMatches(PyExc_SystemExit) ) {
+        // sys.exit() in a script file exits the process with its status, as PyRun_SimpleString() did
+        // (e.g. a NatronRenderer script, #1489): PyErr_Print() does it. What the script wrote goes to the
+        // terminal, since the Script Editor is about to close (the earlier output was already forwarded, unless
+        // it belongs to a calling script).
+        if (captured) {
+            std::cerr << ( depth.isNested() ? previousOut + previousErr : std::string() )
+                      << takeCaughtStream(mainModule, "catchOut") << takeCaughtStream(mainModule, "catchErr") << std::flush;
+        }
+        PyErr_Print();
     }
 
     // The success of the script is given by the result of PyRun_String(), not by what it wrote to
@@ -4740,7 +4606,7 @@ NATRON_PYTHON_NAMESPACE::interpretPythonScript(const std::string& script,
     }
     if (ex) {
         assert(status < 0);
-        exceptionText = takePythonException();
+        exceptionText = NATRON_PYTHON_NAMESPACE::takePythonException();
     }
 
     // What this script wrote to sys.stdout and sys.stderr
@@ -4763,7 +4629,7 @@ NATRON_PYTHON_NAMESPACE::interpretPythonScript(const std::string& script,
         if (status != 0) {
             *error = exceptionText + scriptErr;
             scriptErr.clear();
-            if (captured) {
+            if ( captured && (kind == ePythonScriptKindCode) ) {
                 *error = "While executing script:\n" + script + "Python error:\n" + *error;
             }
         }
@@ -4787,26 +4653,26 @@ NATRON_PYTHON_NAMESPACE::interpretPythonScript(const std::string& script,
     }
 
     return status == 0;
-} // NATRON_PYTHON_NAMESPACE::interpretPythonScript
+} // interpretPythonScriptImpl
+} // anon namespace
 
-#if 0 // dead code
-void
-NATRON_PYTHON_NAMESPACE::compilePyScript(const std::string& script,
-                                         PyObject** code)
+bool
+NATRON_PYTHON_NAMESPACE::interpretPythonScript(const std::string& script,
+                                               std::string* error,
+                                               std::string* output,
+                                               PyObject* globals,
+                                               PyObject* locals)
 {
-    ///Must be locked
-    assert( PyThreadState_Get() );
-
-    *code = (PyObject*)Py_CompileString(script.c_str(), "<string>", Py_file_input);
-    if (PyErr_Occurred() || !*code) {
-#ifdef DEBUG
-        PyErr_Print();
-#endif
-        throw std::runtime_error("failed to compile the script");
-    }
+    return interpretPythonScriptImpl(script, error, output, globals, locals, ePythonScriptKindCode);
 }
 
-#endif
+bool
+NATRON_PYTHON_NAMESPACE::runPythonScriptFile(const std::string& script,
+                                             std::string* error,
+                                             std::string* output)
+{
+    return interpretPythonScriptImpl(script, error, output, NULL, NULL, ePythonScriptKindFile);
+}
 
 static std::string
 makeNameScriptFriendlyInternal(const std::string& str,
@@ -4875,9 +4741,6 @@ NATRON_PYTHON_NAMESPACE::isKeyword(const std::string& str)
 
 #ifdef DEBUG_PYTHON_GIL
 QMap<QString,int> PythonGILLocker::pythonCount;
-#ifdef USE_NATRON_GIL
-QMap<QString,int> PythonGILLocker::natronCount;
-#endif
 #endif
 
 // Follow https://web.archive.org/web/20150918224620/http://wiki.blender.org/index.php/Dev:2.4/Source/Python/API/Threads
@@ -4910,23 +4773,6 @@ PythonGILLocker::PythonGILLocker()
     qDebug() << QString::fromUtf8("Thread '%1' got the Python GIL (%2)").arg(threadname).arg(pythonCount[threadname]);
 #endif
 
-#ifdef USE_NATRON_GIL
-    // Take the Natron GIL https://github.com/NatronGitHub/Natron/commit/46d9d616dfebfbb931a79776734e2fa17202f7cb
-    // We do this after we got the Python GIL, to avoid deadlocks:
-    // If we do it the other way, this thread may be waiting for the Python GIL while keeping the Natron GIL
-    // locked, thus preventing other threads from getting the Python GIL.
-    if (appPTR) {
-#ifdef DEBUG_PYTHON_GIL
-        qDebug() << QString::fromUtf8("Thread '%1' is asking the Natron GIL").arg(threadname);
-#endif
-        appPTR->takeNatronGIL();
-#ifdef DEBUG_PYTHON_GIL
-        ++natronCount[threadname];
-        qDebug() << QString::fromUtf8("Thread '%1' got the Natron GIL (%2)").arg(threadname).arg(natronCount[threadname]);
-#endif
-    }
-#endif
-
     assert(PyThreadState_Get());
 #if PY_VERSION_HEX >= 0x030400F0
     assert(PyGILState_Check()); // Not available prior to Python 3.4
@@ -4938,19 +4784,9 @@ PythonGILLocker::~PythonGILLocker()
     if (!locked) {
         return;
     }
-    // Release the Natron GIL https://github.com/NatronGitHub/Natron/commit/46d9d616dfebfbb931a79776734e2fa17202f7cb
 #ifdef DEBUG_PYTHON_GIL
     QThread* curThread = QThread::currentThread();
     QString threadname = (qApp && qApp->thread() == curThread) ? QString::fromUtf8("Main") : curThread->objectName();
-#endif
-#ifdef USE_NATRON_GIL
-    if (appPTR) {
-#ifdef DEBUG_PYTHON_GIL
-        qDebug() << QString::fromUtf8("Thread '%1' is releasing the Natron GIL (%2)").arg(threadname).arg(natronCount[threadname]);
-        --natronCount[threadname];
-#endif
-        appPTR->releaseNatronGIL();
-    }
 #endif
 
     // We took the Python GIL too, so release it here.
@@ -4978,12 +4814,6 @@ PythonGILUnlocker::PythonGILUnlocker()
     QString threadname = (qApp && qApp->thread() == curThread) ? QString::fromUtf8("Main") : curThread->objectName();
     qDebug() << QString::fromUtf8("Thread '%1' is releasing the Python GIL").arg(threadname);
 #endif
-#ifdef USE_NATRON_GIL
-    // Release the Natron GIL https://github.com/NatronGitHub/Natron/commit/46d9d616dfebfbb931a79776734e2fa17202f7cb
-    if (appPTR) {
-        appPTR->releaseNatronGIL();
-    }
-#endif
     _state = PyEval_SaveThread();
 }
 
@@ -4992,13 +4822,7 @@ PythonGILUnlocker::~PythonGILUnlocker()
     if (!_state) {
         return;
     }
-    // Take the Python GIL before the Natron GIL, as PythonGILLocker does, to avoid deadlocks.
     PyEval_RestoreThread(_state);
-#ifdef USE_NATRON_GIL
-    if (appPTR) {
-        appPTR->takeNatronGIL();
-    }
-#endif
 #ifdef DEBUG_PYTHON_GIL
     QThread* curThread = QThread::currentThread();
     QString threadname = (qApp && qApp->thread() == curThread) ? QString::fromUtf8("Main") : curThread->objectName();
@@ -5131,13 +4955,30 @@ getGroupInfosInternal(const std::string& modulePath,
     }
 
     if (versionObj) {
-        *version = (unsigned int)PyLong_AsLong(versionObj);
+        long versionValue = PyLong_AsLong(versionObj);
+        const bool notAnInt = (versionValue == -1) && PyErr_Occurred();
+        if (notAnInt) {
+            // getVersion() returned something else than an int: PyLong_AsLong() set a Python error
+            PyErr_Clear();
+        }
+        if ( notAnInt || (versionValue < 0) || ( static_cast<unsigned long>(versionValue) > std::numeric_limits<unsigned int>::max() ) ) {
+            const QString logStr = QCoreApplication::translate("AppManager", "getVersion() does not return a valid version number: version 1 is used.");
+            appPTR->writeToErrorLog_mt_safe(QString::fromUtf8( pythonModule.c_str() ), QDateTime::currentDateTime(), logStr);
+            versionValue = 1;
+        }
+        *version = static_cast<unsigned int>(versionValue);
         deleteScript.append("del version\n");
         Py_XDECREF(versionObj);
     }
 
-    if ( isToolsetObj && PyBool_Check(isToolsetObj) ) {
-        *isToolset = (isToolsetObj == Py_True) ? true : false;
+    *isToolset = false;
+    if (isToolsetObj) {
+        // getIsToolset() may return any object, not only a bool (e.g. 1 or None): its truth value (#1528)
+        const int isTrue = PyObject_IsTrue(isToolsetObj);
+        if (isTrue < 0) {
+            PyErr_Clear();
+        }
+        *isToolset = (isTrue > 0);
         deleteScript.append("del isToolset\n");
         Py_XDECREF(isToolsetObj);
     }

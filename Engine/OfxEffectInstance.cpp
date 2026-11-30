@@ -67,6 +67,7 @@ CLANG_DIAG_ON(unknown-pragmas)
 #include "Engine/KnobFile.h"
 #include "Engine/KnobTypes.h"
 #include "Engine/CreateNodeArgs.h"
+#include "Engine/GPUContextPool.h"
 #include "Engine/Node.h"
 #include "Engine/NodeSerialization.h"
 #include "Engine/NodeMetadata.h"
@@ -210,6 +211,14 @@ struct OfxEffectInstancePrivate
     KnobIntWPtr selectionRectangleStateKnob;
     KnobStringWPtr undoRedoTextKnob;
     KnobBoolWPtr undoRedoStateKnob;
+    // preferencesLock guards the clip preferences (components, depth, PAR of the clips) and the effect
+    // preferences (frame rate, fielding, premult, continuous, frame varying) set by onMetadataRefreshed().
+    // Actions read them with the lock held for reading, on any thread; onMetadataRefreshed() writes them on the
+    // main thread. Lock order: preferencesLock before the Python GIL. A render action holds it for reading and
+    // may need the GIL (a Python expression); the main thread may hold the GIL when it refreshes the metadata (a
+    // param.set() in a script): onMetadataRefreshed() releases the GIL before it locks for writing (#1862),
+    // see CP.21 (https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#rconc-lock) and CP.22
+    // (https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#rconc-unknown).
     mutable QReadWriteLock preferencesLock;
     mutable QReadWriteLock renderSafetyLock;
     mutable RenderSafetyEnum renderSafety;
@@ -242,6 +251,9 @@ struct OfxEffectInstancePrivate
     int nbSourceClips;
     mutable QMutex supportsConcurrentGLRendersMutex;
     bool supportsConcurrentGLRenders;
+    // the OpenGL contexts the instance is attached to (created on its first OpenGL render), protected by
+    // supportsConcurrentGLRendersMutex; destroyed before the instance (which it sends Detached to)
+    std::unique_ptr<OFX::Host::OpenGL::Attachment> glAttachment;
     bool isOutput; //if the OfxNode can output a file somehow
     bool penDown; // true when the overlay trapped a penDow action
     // atomic: a single-instance plug-in's instance is suspended and resumed on the main thread while
@@ -311,6 +323,7 @@ struct OfxEffectInstancePrivate
         , nbSourceClips(0)
         , supportsConcurrentGLRendersMutex()
         , supportsConcurrentGLRenders(false)
+        , glAttachment()
         , isOutput(false)
         , penDown(false)
         , created(false)
@@ -369,6 +382,7 @@ struct OfxEffectInstancePrivate
         , nbSourceClips(other.nbSourceClips)
         , supportsConcurrentGLRendersMutex()
         , supportsConcurrentGLRenders(other.supportsConcurrentGLRenders)
+        , glAttachment()
         , isOutput(other.isOutput)
         , penDown(other.penDown)
         , created( other.created.load() )
@@ -529,7 +543,7 @@ warnExtraSingleInstance(const OFX::Host::ImageEffect::ImageEffectPlugin* plugin,
                         const NodePtr& node,
                         const NodePtr& otherNode)
 {
-    const QString label = QString::fromUtf8( plugin->getDescriptor().getLabel().c_str() );
+    const QString label = QString::fromUtf8( AbstractOfxEffectInstance::makePluginLabel( plugin->getIdentifier(), plugin->getDescriptor() ).c_str() );
     const QString other = QString::fromUtf8( otherNode->getFullyQualifiedName().c_str() );
 
     appPTR->writeToErrorLog_mt_safe( QString::fromUtf8( node->getScriptName_mt_safe().c_str() ), QDateTime::currentDateTime(),
@@ -592,7 +606,7 @@ OfxEffectInstance::createOfxImageEffectInstance(OFX::Host::ImageEffect::ImageEff
                 warnExtraSingleInstance(plugin, getNode(), activeNode);
             } else {
                 // Refuse it: the node is not created, and the error is reported.
-                const QString label = QString::fromUtf8( plugin->getDescriptor().getLabel().c_str() );
+                const QString label = QString::fromUtf8( AbstractOfxEffectInstance::makePluginLabel( plugin->getIdentifier(), plugin->getDescriptor() ).c_str() );
                 const QString other = QString::fromUtf8( activeNode->getFullyQualifiedName().c_str() );
                 if ( !activeNode->isActivated() ) {
                     // its suspension is pending (see suspendSingleInstance())
@@ -841,6 +855,16 @@ OfxEffectInstance::createOfxImageEffectInstance(OFX::Host::ImageEffect::ImageEff
 
 OfxEffectInstance::~OfxEffectInstance()
 {
+    // The render clones (createRenderClone()) share the parameter and clip instances of this instance,
+    // which _imp->effect owns: destroy them first. Otherwise ~EffectInstance() destroys them, after
+    // this object and its parameters are gone, and their destroyInteracts() reads freed parameters (#1801).
+    // (detached now, also the ones whose detach was deferred: without the GIL, which a render thread detaching them may
+    // need while it holds GPUContextPool's lock)
+    {
+        PythonGILUnlocker gilUnlocker;
+        clearRenderInstances(false);
+    }
+
     // "kOfxActionEndInstanceEdit ... \post no user interface is open on the instance": the last editor
     // is closed before the instance is destroyed (e.g. when the project is closed with the panel open).
     // Normally the node was deactivated before (Node::deactivate() sends End), so this is a safety net.
@@ -853,6 +877,12 @@ OfxEffectInstance::~OfxEffectInstance()
     }
 
     destroyInteracts();
+    // kOfxActionOpenGLContextDetached on its contexts, before the instance is destroyed
+    {
+        PythonGILUnlocker gilUnlocker;
+        MainThreadOpenGLGuard mainThreadContext;
+        _imp->glAttachment.reset();
+    }
     if (_imp->effect) {
         // (nothing is sent if the instance is suspended, see suspendSingleInstance())
         _imp->effect->destroyInstanceAction();
@@ -946,6 +976,17 @@ OfxEffectInstance::suspendSingleInstance()
     }
 
     destroyInteracts();
+    // kOfxActionOpenGLContextDetached before the plug-in instance is destroyed (a new one is attached again)
+    {
+        std::unique_ptr<OFX::Host::OpenGL::Attachment> attachment;
+        {
+            QMutexLocker k(&_imp->supportsConcurrentGLRendersMutex);
+            attachment.swap(_imp->glAttachment);
+        }
+        PythonGILUnlocker gilUnlocker;
+        MainThreadOpenGLGuard mainThreadContext;
+        attachment.reset();
+    }
     // the host instance stays, but the plug-in gets no action until resumeSingleInstance()
     ignore_result( _imp->effect->destroyInstanceAction() );
     _imp->effect->setSuspendState(OfxImageEffectInstance::eSuspendStateSuspended);
@@ -1212,7 +1253,6 @@ OfxEffectInstance::isOutput() const
 bool
 OfxEffectInstance::isGenerator() const
 {
-#if 1
     /*
      * This is to deal with effects that can be both filters and generators (e.g: like constant or S_Zap)
      * Some plug-ins unfortunately do not behave exactly the same in these 2 contexts and we want them to behave
@@ -1229,11 +1269,6 @@ OfxEffectInstance::isGenerator() const
     }
 
     return false;
-#else
-    assert(_context != eContextNone);
-
-    return _context == eContextGenerator || _context == eContextReader;
-#endif
 }
 
 bool
@@ -1454,20 +1489,21 @@ AbstractOfxEffectInstance::makePluginGrouping(const std::string & pluginIdentifi
 }
 
 std::string
-AbstractOfxEffectInstance::makePluginLabel(const std::string & shortLabel,
-                                           const std::string & label,
-                                           const std::string & longLabel)
+AbstractOfxEffectInstance::makePluginLabel(const std::string & pluginIdentifier,
+                                           const OFX::Host::ImageEffect::Base & effect)
 {
-    std::string labelToUse = label;
-
-    if ( labelToUse.empty() ) {
-        labelToUse = shortLabel;
+    // HostSupport gives the three labels of an effect descriptor the plug-in identifier as their default (ofxCore.h,
+    // kOfxPropLabel: "Default - the kOfxPropName the object was created with"; openfx#384). A label equal to the
+    // identifier is one the plug-in didn't set: a plug-in that sets only its short (or long) label shows it.
+    // (getShortLabel() and getLongLabel() give the label if they are empty.)
+    const std::string* const labels[] = { &effect.getLabel(), &effect.getShortLabel(), &effect.getLongLabel() };
+    for (const std::string* l : labels) {
+        if ( !l->empty() && (*l != pluginIdentifier) ) {
+            return *l;
+        }
     }
-    if ( labelToUse.empty() ) {
-        labelToUse = longLabel;
-    }
 
-    return labelToUse;
+    return pluginIdentifier;
 }
 
 std::string
@@ -1484,9 +1520,7 @@ OfxEffectInstance::getPluginLabel() const
     assert(_imp->context != eContextNone);
     assert(_imp->effect);
 
-    return makePluginLabel( _imp->effect->getDescriptor().getShortLabel(),
-                            _imp->effect->getDescriptor().getLabel(),
-                            _imp->effect->getDescriptor().getLongLabel() );
+    return makePluginLabel( _imp->effect->getPlugin()->getIdentifier(), _imp->effect->getDescriptor() );
 }
 
 void
@@ -1571,7 +1605,10 @@ OfxClipInstance*
 OfxEffectInstance::getClipCorrespondingToInput(int inputNo) const
 {
     assert(_imp->context != eContextNone);
-    assert( inputNo < (int)_imp->clipsInfos.size() );
+    // e.g. the input of a Read node, which it hands to its decoder, and a reader has no Source clip (#1826)
+    if ( (inputNo < 0) || ( inputNo >= (int)_imp->clipsInfos.size() ) ) {
+        return NULL;
+    }
 
     return _imp->clipsInfos[inputNo].clip;
 }
@@ -1630,7 +1667,9 @@ OfxEffectInstance::onInputChanged(int inputNo)
 {
     assert(_imp->context != eContextNone);
     OfxClipInstance* clip = getClipCorrespondingToInput(inputNo);
-    assert(clip);
+    if (!clip) {
+        return; // no such input clip (#1826)
+    }
     double time = getApp()->getTimeLine()->currentFrame();
     const OfxPointD scale = {1., 1.};
 
@@ -1796,6 +1835,10 @@ OfxEffectInstance::onMetadataRefreshed(const NodeMetadata& metadata)
     //////////////// Actually push to the clips the preferences and set the flags on the effect, protected by a write lock.
 
     {
+        // The write lock waits for the actions that hold preferencesLock for reading, which may need the GIL (a
+        // render evaluating a Python expression): don't hold the GIL while waiting (#1862). Nothing below runs
+        // Python. Declared before the lock, so that the GIL is taken again after the lock is released.
+        PythonGILUnlocker gilUnlocker; // if this thread holds the GIL
         QWriteLocker l(&_imp->preferencesLock);
         if (!_imp->effect) {
             return;
@@ -1910,75 +1953,74 @@ OfxEffectInstance::getRegionOfDefinition(U64 /*hash*/,
                                             mipmapLevel);
 
         assert(_imp->effect);
-        if (getRecursionLevel() > 1) {
-            stat = _imp->effect->getRegionOfDefinitionAction(time, scale.toOfxPointD(), view, ofxRod);
-        } else {
-            ///Take the preferences lock so that it cannot be modified throughout the action.
-            QReadLocker preferencesLocker(&_imp->preferencesLock);
-            stat = _imp->effect->getRegionOfDefinitionAction(time, scale.toOfxPointD(), view, ofxRod);
+        // the RoD action at actionScale. HostSupport sets the RoD only on kOfxStatOK or kOfxStatReplyDefault.
+        struct RoDResult
+        {
+            OfxStatus status;
+            OfxRectD rod;
+        };
+        auto callRoDAction = [&](const OfxPointD& actionScale) {
+            RoDResult result = { kOfxStatFailed, { 0., 0., 0., 0. } };
+            if (getRecursionLevel() > 1) {
+                result.status = _imp->effect->getRegionOfDefinitionAction(time, actionScale, view, result.rod);
+            } else {
+                ///Take the preferences lock so that it cannot be modified throughout the action.
+                QReadLocker preferencesLocker(&_imp->preferencesLock);
+                result.status = _imp->effect->getRegionOfDefinitionAction(time, actionScale, view, result.rod);
+            }
+
+            return result;
+        };
+        auto succeeded = [](OfxStatus s) {
+            return (s == kOfxStatOK) || (s == kOfxStatReplyDefault);
+        };
+        {
+            const RoDResult result = callRoDAction( scale.toOfxPointD() );
+            stat = result.status;
+            ofxRod = result.rod;
         }
         if (supportsRS == eSupportsMaybe) {
-            OfxRectD tmpRod;
-            if ( (stat == kOfxStatOK) || (stat == kOfxStatReplyDefault) ) {
+            // Natron's render-scale probe (the OFX specification doesn't define it, but the host may call
+            // the RoD action again). A probe sets the render-scale support only: the result of this call
+            // stays stat and ofxRod (#2063).
+            if ( succeeded(stat) ) {
                 if (!scaleIsOne) {
                     // we got at least one success with RS != 1
                     setSupportsRenderScaleMaybe(eSupportsYes);
                 } else {
-                    //try with scale != 1
-                    // maybe the effect does not support renderscale
-                    // try again with scale one
+                    // maybe the effect does not support renderscale: try with scale != 1
                     OfxPointD halfScale;
                     halfScale.x = halfScale.y = .5;
-
+                    OfxStatus probeStat;
                     {
                         SET_CAN_SET_VALUE(false);
-                        assert(_imp->effect);
-
-                        if (getRecursionLevel() > 1) {
-                            stat = _imp->effect->getRegionOfDefinitionAction(time, halfScale, view, tmpRod);
-                        } else {
-                            ///Take the preferences lock so that it cannot be modified throughout the action.
-                            QReadLocker preferencesLocker(&_imp->preferencesLock);
-                            stat = _imp->effect->getRegionOfDefinitionAction(time, halfScale, view, tmpRod);
-                        }
+                        probeStat = callRoDAction(halfScale).status;
                     }
-                    if ( (stat == kOfxStatOK) || (stat == kOfxStatReplyDefault) ) {
-                        setSupportsRenderScaleMaybe(eSupportsYes);
-                    } else {
-                        setSupportsRenderScaleMaybe(eSupportsNo);
-                    }
+                    setSupportsRenderScaleMaybe( succeeded(probeStat) ? eSupportsYes : eSupportsNo );
                 }
             } else if (stat == kOfxStatFailed) {
                 if (scaleIsOne) {
                     //scale one failed, we can't say anything
                     return eStatusFailed;
-                } else {
-                    // maybe the effect does not support renderscale
-                    // try again with scale one
-                    OfxPointD scaleOne;
-                    scaleOne.x = scaleOne.y = 1.;
-
-                    {
-                        SET_CAN_SET_VALUE(false);
-                        assert(_imp->effect);
-
-                        if (getRecursionLevel() > 1) {
-                            stat = _imp->effect->getRegionOfDefinitionAction(time, scaleOne, view, tmpRod);
-                        } else {
-                            ///Take the preferences lock so that it cannot be modified throughout the action.
-                            QReadLocker preferencesLocker(&_imp->preferencesLock);
-                            stat = _imp->effect->getRegionOfDefinitionAction(time, scaleOne, view, tmpRod);
-                        }
-                    }
-
-                    if ( (stat == kOfxStatOK) || (stat == kOfxStatReplyDefault) ) {
-                        // we got success with scale = 1, which means it doesn't support renderscale after all
-                        setSupportsRenderScaleMaybe(eSupportsNo);
-                    } else {
-                        // if both actions failed, we can't say anything
-                        return eStatusFailed;
-                    }
                 }
+                // maybe the effect does not support renderscale: try again with scale one
+                OfxPointD scaleOne;
+                scaleOne.x = scaleOne.y = 1.;
+                RoDResult probe = { kOfxStatFailed, { 0., 0., 0., 0. } };
+                {
+                    SET_CAN_SET_VALUE(false);
+                    probe = callRoDAction(scaleOne);
+                }
+                stat = probe.status;
+                if ( !succeeded(stat) ) {
+                    // if both actions failed, we can't say anything
+                    return eStatusFailed;
+                }
+                // we got success with scale = 1, which means it doesn't support renderscale after all. The
+                // RoD is "in Canonical Coordinates" (kOfxImageEffectPropRegionOfDefinition, ofxImageEffect.h):
+                // the one at scale 1 is the RoD at any scale. ofxRod, from the failed call, is unset.
+                setSupportsRenderScaleMaybe(eSupportsNo);
+                ofxRod = probe.rod;
             }
         }
         if (stat == kOfxStatReplyDefault) {
@@ -1989,17 +2031,9 @@ OfxEffectInstance::getRegionOfDefinition(U64 /*hash*/,
                 return eStatusFailed;
             }
         }
-        if ( ( (stat != kOfxStatOK) && (stat != kOfxStatReplyDefault) ) || inputRoDFailure.failed() ) {
+        if ( !succeeded(stat) || inputRoDFailure.failed() ) {
             return eStatusFailed;
         }
-
-        /// This code is not needed since getRegionOfDefinitionAction in HostSupport does it for us
-        /// plus it is horribly slow (don't know why)
-//        if (stat == kOfxStatReplyDefault) {
-//            calcDefaultRegionOfDefinition(hash, time, scale, view, rod);
-//
-//            return eStatusReplyDefault;
-//        }
     }
 
 
@@ -2101,12 +2135,15 @@ OfxEffectInstance::getRegionsOfInterest(double time,
     assert(isSupportedRenderScale(supportsRenderScaleMaybe(), scale));
 
     OfxStatus stat;
+    bool inputRoDFailed = false;
 
     ///before calling getRoIaction set the relevant info on the clips
     unsigned int mipmapLevel = scale.toMipmapLevel();
     {
         SET_CAN_SET_VALUE(false);
 
+        // an input whose RoD failed is visited by the request pass (#1656), see below
+        OfxClipInstance::InputRoDFailureScope inputRoDFailure;
         ClipsThreadStorageSetter clipSetter(effectInstance(),
                                             view,
                                             mipmapLevel);
@@ -2118,6 +2155,7 @@ OfxEffectInstance::getRegionsOfInterest(double time,
         assert(_imp->effect);
         stat = _imp->effect->getRegionOfInterestAction( (OfxTime)time, scale.toOfxPointD(), view,
                                                         roi, inputRois );
+        inputRoDFailed = inputRoDFailure.failed();
     }
 
 
@@ -2139,7 +2177,14 @@ OfxEffectInstance::getRegionsOfInterest(double time,
             inputRoi.y2 = it->second.y2;
 
             if ( inputRoi.isNull() ) {
-                continue;
+                if ( !inputRoDFailed || !inputNode ) {
+                    continue;
+                }
+                // The plug-in, or the default RoI of a clip without tiles support, got an empty RoD for an input
+                // whose RoD failed, and may have asked for nothing from it because of it: ask for the render
+                // window, so that the request pass visits the failing input and the render fails (#1602), instead
+                // of rendering with a black input (#1656)
+                inputRoi = renderWindow;
             }
 
             ///The RoI might be infinite if the getRoI action of the plug-in doesn't do anything and the input effect has an
@@ -2336,11 +2381,13 @@ OfxEffectInstance::isIdentity(double time,
 
     unsigned int mipmapLevel = scale.toMipmapLevel();
     OfxStatus stat;
+    bool inputRoDFailed = false;
 
     {
         SET_CAN_SET_VALUE(false);
 
-
+        // an input whose RoD failed makes this effect not an identity (#1656)
+        OfxClipInstance::InputRoDFailureScope inputRoDFailure;
         ClipsThreadStorageSetter clipSetter(effectInstance(),
                                             view,
                                             mipmapLevel);
@@ -2366,9 +2413,18 @@ OfxEffectInstance::isIdentity(double time,
             // Natron 2 cannot handle isIdentity across planes
             stat = kOfxStatOK;
         }
+        inputRoDFailed = inputRoDFailure.failed();
     }
 
     assert(_imp->effect);
+    if ( (stat == kOfxStatOK) && inputRoDFailed ) {
+        // The plug-in got an empty RoD for an input whose RoD failed (e.g. a Read node whose file is missing, on the mask
+        // of a Merge), and may be the identity of another input because of it. Not being an identity makes the request
+        // pass visit the inputs in their regions of interest (see getRegionsOfInterest()), where the failing input fails
+        // the render (#1602) instead of being taken as black. Not an exception: the callers of isIdentity_public() in the
+        // GUI don't expect one.
+        return false;
+    }
     if (stat == kOfxStatOK) {
         OFX::Host::ImageEffect::ClipInstance* clip = _imp->effect->getClip(inputclip);
         if (!clip) {
@@ -2402,34 +2458,6 @@ OfxEffectInstance::isIdentity(double time,
     //throw std::runtime_error("isIdentity failed");
 } // isIdentity
 
-class OfxGLContextEffectData
-    : public EffectInstance::OpenGLContextEffectData
-{
-    void* _dataHandle;
-
-public:
-
-    OfxGLContextEffectData()
-        : EffectInstance::OpenGLContextEffectData()
-        , _dataHandle(0)
-    {
-    }
-
-    void setDataHandle(void *dataHandle)
-    {
-        _dataHandle = dataHandle;
-    }
-
-    void* getDataHandle() const
-    {
-        return _dataHandle;
-    }
-
-    virtual ~OfxGLContextEffectData() {}
-};
-
-typedef std::shared_ptr<OfxGLContextEffectData> OfxGLContextEffectDataPtr;
-
 StatusEnum
 OfxEffectInstance::beginSequenceRender(double first,
                                        double last,
@@ -2441,7 +2469,7 @@ OfxEffectInstance::beginSequenceRender(double first,
                                        bool draftMode,
                                        ViewIdx view,
                                        bool isOpenGLRender,
-                                       const EffectInstance::OpenGLContextEffectDataPtr& glContextData)
+                                       void* glContextData)
 {
     assert(isSupportedRenderScale(supportsRenderScaleMaybe(), scale));
 
@@ -2454,8 +2482,7 @@ OfxEffectInstance::beginSequenceRender(double first,
 
         SET_CAN_SET_VALUE(false);
 
-        OfxGLContextEffectData* isOfxGLData = dynamic_cast<OfxGLContextEffectData*>( glContextData.get() );
-        void* oglData = isOfxGLData ? isOfxGLData->getDataHandle() : 0;
+        void* oglData = glContextData;
 
         ///Take the preferences lock so that it cannot be modified throughout the action.
         QReadLocker preferencesLocker(&_imp->preferencesLock);
@@ -2483,7 +2510,7 @@ OfxEffectInstance::endSequenceRender(double first,
                                      bool draftMode,
                                      ViewIdx view,
                                      bool isOpenGLRender,
-                                     const EffectInstance::OpenGLContextEffectDataPtr& glContextData)
+                                     void* glContextData)
 {
     assert(isSupportedRenderScale(supportsRenderScaleMaybe(), scale));
 
@@ -2495,8 +2522,7 @@ OfxEffectInstance::endSequenceRender(double first,
                                             mipmapLevel);
         SET_CAN_SET_VALUE(false);
 
-        OfxGLContextEffectData* isOfxGLData = dynamic_cast<OfxGLContextEffectData*>( glContextData.get() );
-        void* oglData = isOfxGLData ? isOfxGLData->getDataHandle() : 0;
+        void* oglData = glContextData;
 
         ///Take the preferences lock so that it cannot be modified throughout the action.
         QReadLocker preferencesLocker(&_imp->preferencesLock);
@@ -2580,8 +2606,41 @@ OfxEffectInstance::render(const RenderActionArgs& args)
                                              args.originalScale.toMipmapLevel(),
                                              firstPlane.first,
                                              args.inputImages);
-        OfxGLContextEffectData* isOfxGLData = dynamic_cast<OfxGLContextEffectData*>( args.glContextData.get() );
-        void* oglData = isOfxGLData ? isOfxGLData->getDataHandle() : 0;
+        void* oglData = args.glContextData;
+
+        // An OpenGL render: the output image of this action is HostSupport's render target, read back after the
+        // action (RenderSession), and the inputs are uploaded by clipLoadTexture (OfxClipInstance::loadTexture())
+        OpenGLRenderScope* glScope = args.useOpenGL ? OpenGLRenderScope::current() : nullptr;
+        // the output image of an OpenGL render, released when the action ends, also on an exception
+        struct ImageReference
+        {
+            OFX::Host::ImageEffect::Image* image = nullptr;
+            ImageReference() = default;
+            ImageReference(const ImageReference&) = delete;
+            ImageReference& operator=(const ImageReference&) = delete;
+            ~ImageReference()
+            {
+                if (image) {
+                    image->releaseReference();
+                }
+            }
+        } glOutput;
+        if (args.useOpenGL) {
+            assert( glScope && glScope->ok() );
+            glOutput.image = ( glScope && glScope->ok() ) ? _imp->outputClip->getImage( (OfxTime)args.time, nullptr ) : nullptr;
+            if (!glOutput.image) {
+                return eStatusFailed;
+            }
+            try {
+                glScope->setOutput( *glOutput.image, ofxRoI, getNode()->isGLFinishRequiredBeforeRender() );
+            } catch (const std::exception& e) {
+                // the output texture can't be created (out of OpenGL memory, or no texture format for the output
+                // image, e.g. two components): render again without OpenGL (#1945)
+                qDebug() << getScriptName_mt_safe().c_str() << "OpenGL render:" << e.what() << "- rendering on the CPU";
+
+                return eStatusOutOfMemory;
+            }
+        }
 
         ///Take the preferences lock so that it cannot be modified throughout the action.
         QReadLocker preferencesLocker(&_imp->preferencesLock);
@@ -2597,39 +2656,66 @@ OfxEffectInstance::render(const RenderActionArgs& args)
                                            args.view,
                                            viewsCount,
                                            ofxPlanes );
+        if (glOutput.image) {
+            if ( glScope->session().inputFailed() || glScope->contextLost() ) {
+                // An input couldn't be given as a texture (#1945), or the context was lost after a fetch: render again
+                // without OpenGL, whatever the action returned (the plug-in rendered with a black input)
+                setThreadLocalOpenGLInputTextureFailed();
+            } else if (stat == kOfxStatOK) {
+                // NATRON_OPENGL_RENDER_LOG=1: a line per OpenGL render action, to check that a render used OpenGL
+                // (e.g. NatronRenderer on Natron-Tests' GPU projects)
+                static const bool logGLRenders = qgetenv("NATRON_OPENGL_RENDER_LOG") == "1";
+                if (logGLRenders) {
+                    std::cerr << "OpenGL render: " << getScriptName_mt_safe() << " frame " << args.time << " ("
+                              << glScope->session().context().info().renderer << ")" << std::endl;
+                }
+                try {
+                    glScope->session().readOutput();
+                } catch (const std::exception& e) {
+                    qDebug() << getScriptName_mt_safe().c_str() << "OpenGL render:" << e.what() << "- rendering on the CPU";
+                    stat = kOfxStatErrMemory;
+                }
+            }
+        }
     }
 
-    if ( args.useOpenGL && ( (stat == kOfxStatGPURenderFailed) || (stat == kOfxStatGPUOutOfMemory) ) ) {
+    if ( args.useOpenGL && ( (stat == kOfxStatGPURenderFailed) || (stat == kOfxStatGPUOutOfMemory) || (stat == kOfxStatErrMemory) ) ) {
         // ofxGPURender.h: "If a plug-in returns kOfxStatGLRenderFailed, the host should retry the render with
         // OpenGL rendering disabled. If a plug-in returns kOfxStatGLOutOfMemory, the host may choose to free
         // resources on the GPU and retry the OpenGL render, rather than immediately falling back to CPU
-        // rendering." eStatusOutOfMemory makes renderRoI() render again on the CPU, if the plug-in can.
+        // rendering." kOfxStatErrMemory is what a plug-in returns when clipLoadTexture runs out of OpenGL
+        // memory: "The plug-in should abort the GL render and return kOfxStatErrMemory, after which the host
+        // can decide to retry the operation with CPU based processing" (#1945). eStatusOutOfMemory makes
+        // renderRoI() render again on the CPU, if the plug-in can.
         return eStatusOutOfMemory;
     }
-    if (stat != kOfxStatOK) {
-        if ( !getNode()->hasPersistentMessage() ) {
-            QString err;
-            if (stat == kOfxStatErrImageFormat) {
-                err = tr("Bad image format was supplied by %1.").arg( QString::fromUtf8(NATRON_APPLICATION_NAME) );
-                setPersistentMessage( eMessageTypeError, err.toStdString() );
-            } else if (stat == kOfxStatErrMemory) {
-                err = tr("Out of memory!");
-                setPersistentMessage( eMessageTypeError, err.toStdString() );
-            } else {
-                QString existingMessage;
-                int type;
-                getNode()->getPersistentMessage(&existingMessage, &type);
-                if (existingMessage.isEmpty()) {
-                    err = tr("Unknown failure reason.");
-                }
-            }
-
-        }
-
-        return eStatusFailed;
-    } else {
+    if (stat == kOfxStatOK) {
         return eStatusOK;
     }
+    // A failed render gets an error message, unless the plug-in posted one ("kOfxStatFailed, something
+    // wrong, but no error code appropriate, plugin to post message", ofxImageEffect.h) (#2062). In
+    // background mode (NatronRenderer), nodes store no persistent message (Node::setPersistentMessage()
+    // only prints it), and the plug-in may also have used the non-persistent message(): the generic line
+    // may then follow the plug-in's own message. A fetch refused upstream of a GPU render action (#1998), or an input
+    // that needs OpenGL and got no context for this render (#1984), is not this plug-in's failure: no message then.
+    if ( !getNode()->hasPersistentMessage() && !isUpstreamOfRefusedGPUWait() &&
+         !OpenGLFrameLease::neededRenderGotNoContext() ) {
+        QString err;
+        if (stat == kOfxStatErrImageFormat) {
+            err = tr("Bad image format was supplied by %1.").arg( QString::fromUtf8(NATRON_APPLICATION_NAME) );
+        } else if (stat == kOfxStatErrMemory) {
+            err = tr("Out of memory!");
+        } else if ( !aborted() ) {
+            // A plug-in may stop a render that the host aborted (abort() returns "1 if the effect should
+            // abort whatever processing it is doing", ofxImageEffect.h) with kOfxStatFailed: not an error.
+            err = tr("Unknown failure reason.");
+        }
+        if ( !err.isEmpty() ) {
+            setPersistentMessage( eMessageTypeError, err.toStdString() );
+        }
+    }
+
+    return eStatusFailed;
 } // render
 
 bool
@@ -3465,7 +3551,9 @@ OfxEffectInstance::addAcceptedComponents(int inputNb,
 {
     if (inputNb >= 0) {
         OfxClipInstance* clip = getClipCorrespondingToInput(inputNb);
-        assert(clip);
+        if (!clip) {
+            return; // no such input clip (#1826)
+        }
         const std::vector<std::string> & supportedComps = clip->getSupportedComponents();
         for (U32 i = 0; i < supportedComps.size(); ++i) {
             try {
@@ -3509,7 +3597,7 @@ OfxEffectInstance::addSupportedBitDepth(std::list<ImageBitDepthEnum>* depths) co
     }
 }
 
-void
+EffectInstance::ComponentsNeededStatusEnum
 OfxEffectInstance::getComponentsNeededAndProduced(double time,
                                                   ViewIdx view,
                                                   EffectInstance::ComponentsNeededMap* comps,
@@ -3517,7 +3605,6 @@ OfxEffectInstance::getComponentsNeededAndProduced(double time,
                                                   int* passThroughView,
                                                   int* passThroughInputNb)
 {
-    OfxStatus stat;
     {
         SET_CAN_SET_VALUE(false);
 
@@ -3527,39 +3614,55 @@ OfxEffectInstance::getComponentsNeededAndProduced(double time,
                                             0);
         OFX::Host::ImageEffect::ComponentsMap compMap;
         OFX::Host::ImageEffect::ClipInstance* ptClip = 0;
-        OfxTime ptTime;
-        stat = effectInstance()->getClipComponentsAction( (OfxTime)time, view, compMap, ptClip, ptTime, *passThroughView );
-        if (stat != kOfxStatFailed) {
-            *passThroughInputNb = -1;
-            if (ptClip) {
-                OfxClipInstance* clip = dynamic_cast<OfxClipInstance*>(ptClip);
-                if (clip) {
-                    *passThroughInputNb = clip->getInputNb();
-                }
+        // HostSupport sets the planes and the pass-through clip, time and view only on kOfxStatOK. Otherwise
+        // they are the defaults: no planes, no pass-through input, and the time and view of the action.
+        OfxTime ptTime = time;
+        int ptView = view;
+        const OfxStatus stat = effectInstance()->getClipComponentsAction( (OfxTime)time, view, compMap, ptClip, ptTime, ptView );
+        // kFnOfxImageEffectActionGetClipComponents (nuke/fnOfxExtensions.h) lists no statuses: "The OfxStatus
+        // value returned is dependent upon the action being called; however the value kOfxStatReplyDefault is
+        // returned if the plug-in does not trap the action" (OFX 1.5.1, ofxCoreAPI.rst) (#2063).
+        // kOfxStatFailed gives the defaults, as kOfxStatReplyDefault does, but they aren't cached: the
+        // Support library sends kOfxStatReplyDefault when the plug-in fails before it sets anything, and the
+        // MultiPlane plug-ins of openfx-misc fail when a channel they may not render is missing from their
+        // input; their render posts the error if they need it. The other error statuses fail.
+        if (stat == kOfxStatErrMemory) {
+            return eComponentsNeededStatusOutOfMemory;
+        } else if ( (stat != kOfxStatOK) && (stat != kOfxStatReplyDefault) && (stat != kOfxStatFailed) ) {
+            return eComponentsNeededStatusFailed;
+        }
+        *passThroughView = ptView;
+        *passThroughInputNb = -1;
+        if (ptClip) {
+            OfxClipInstance* clip = dynamic_cast<OfxClipInstance*>(ptClip);
+            if (clip) {
+                *passThroughInputNb = clip->getInputNb();
             }
-            *passThroughTime = (SequenceTime)ptTime;
+        }
+        *passThroughTime = (SequenceTime)ptTime;
 
-            for (OFX::Host::ImageEffect::ComponentsMap::iterator it = compMap.begin(); it != compMap.end(); ++it) {
-                OfxClipInstance* clip = dynamic_cast<OfxClipInstance*>(it->first);
-                assert(clip);
-                if (clip) {
-                    int index = clip->getInputNb();
-                    std::list<ImagePlaneDesc>& compNeeded = (*comps)[index];
-                    for (std::list<std::string>::iterator it2 = it->second.begin(); it2 != it->second.end(); ++it2) {
+        for (OFX::Host::ImageEffect::ComponentsMap::iterator it = compMap.begin(); it != compMap.end(); ++it) {
+            OfxClipInstance* clip = dynamic_cast<OfxClipInstance*>(it->first);
+            assert(clip);
+            if (clip) {
+                int index = clip->getInputNb();
+                std::list<ImagePlaneDesc>& compNeeded = (*comps)[index];
+                for (std::list<std::string>::iterator it2 = it->second.begin(); it2 != it->second.end(); ++it2) {
 
-                        ImagePlaneDesc plane;
-                        if ((*it2) == kFnOfxImagePlaneColour) {
-                            plane = ImagePlaneDesc::mapNCompsToColorPlane(getMetadataNComps(index));
-                        } else {
-                            plane = ImagePlaneDesc::mapOFXPlaneStringToPlane(*it2);
-                        }
-                        if (plane.getNumComponents() > 0) {
-                            compNeeded.push_back(plane);
-                        }
+                    ImagePlaneDesc plane;
+                    if ((*it2) == kFnOfxImagePlaneColour) {
+                        plane = ImagePlaneDesc::mapNCompsToColorPlane(getMetadataNComps(index));
+                    } else {
+                        plane = ImagePlaneDesc::mapOFXPlaneStringToPlane(*it2);
+                    }
+                    if (plane.getNumComponents() > 0) {
+                        compNeeded.push_back(plane);
                     }
                 }
             }
         }
+
+        return (stat == kOfxStatFailed) ? eComponentsNeededStatusDefault : eComponentsNeededStatusOK;
     } // ClipsThreadStorageSetter
 }
 
@@ -3665,7 +3768,8 @@ OfxEffectInstance::getTransform(double time,
 {
     const std::string field = kOfxImageFieldNone; // TODO: support interlaced data
     std::string clipName;
-    double tmpTransform[9];
+    // HostSupport sets the clip name and the matrix only on kOfxStatOK
+    double tmpTransform[9] = { 1., 0., 0., 0., 1., 0., 0., 0., 1. };
     OfxStatus stat;
     {
         SET_CAN_SET_VALUE(false);
@@ -3680,32 +3784,30 @@ OfxEffectInstance::getTransform(double time,
         } catch (...) {
             return eStatusFailed;
         }
-
-        if (stat == kOfxStatReplyDefault) {
-            return eStatusReplyDefault;
-        } else if (stat == kOfxStatFailed) {
-            return eStatusFailed;
-        }
+    }
+    // kFnOfxImageEffectActionGetTransform (nuke/fnOfxExtensions.h) returns "kOfxStatDefault - don't attempt
+    // to use the transform matrix, but render the image as per normal" or "kOfxStatOK - the transfrom and
+    // clip name were set". Any other status is a failure: the Support library also returns kOfxStatErrMemory,
+    // kOfxStatErrMissingHostFeature or the status of a suite exception (#2063).
+    if (stat == kOfxStatReplyDefault) {
+        return eStatusReplyDefault;
+    } else if (stat != kOfxStatOK) {
+        return eStatusFailed;
     }
 
-
-    assert(stat == kOfxStatOK);
-
-    transform->a = tmpTransform[0]; transform->b = tmpTransform[1]; transform->c = tmpTransform[2];
-    transform->d = tmpTransform[3]; transform->e = tmpTransform[4]; transform->f = tmpTransform[5];
-    transform->g = tmpTransform[6]; transform->h = tmpTransform[7]; transform->i = tmpTransform[8];
-
-
-    OFX::Host::ImageEffect::ClipInstance* clip = effectInstance()->getClip(clipName);
-    assert(clip);
-    OfxClipInstance* natronClip = dynamic_cast<OfxClipInstance*>(clip);
+    // the clip that the plug-in named, which may not exist
+    OfxClipInstance* natronClip = dynamic_cast<OfxClipInstance*>( effectInstance()->getClip(clipName) );
     if (!natronClip) {
         return eStatusFailed;
     }
-    *inputToTransform = natronClip->getAssociatedNode();
-    if (!*inputToTransform) {
+    EffectInstancePtr input = natronClip->getAssociatedNode();
+    if (!input) {
         return eStatusFailed;
     }
+    *inputToTransform = input;
+    transform->a = tmpTransform[0]; transform->b = tmpTransform[1]; transform->c = tmpTransform[2];
+    transform->d = tmpTransform[3]; transform->e = tmpTransform[4]; transform->f = tmpTransform[5];
+    transform->g = tmpTransform[6]; transform->h = tmpTransform[7]; transform->i = tmpTransform[8];
 
     return eStatusOK;
 }
@@ -3808,54 +3910,48 @@ OfxEffectInstance::supportsConcurrentOpenGLRenders() const
     return _imp->supportsConcurrentGLRenders;
 }
 
-StatusEnum
-OfxEffectInstance::attachOpenGLContext(EffectInstance::OpenGLContextEffectDataPtr* data)
+void
+OfxEffectInstance::setSupportsConcurrentOpenGLRenders()
 {
-    OfxGLContextEffectDataPtr ofxData( new OfxGLContextEffectData() );
+    QMutexLocker k(&_imp->supportsConcurrentGLRendersMutex);
 
-    *data = ofxData;
-    void* ofxGLData = 0;
-    OfxStatus stat = effectInstance()->contextAttachedAction(ofxGLData);
-
-    // If the plug-in use the Natron property kNatronOfxImageEffectPropOpenGLContextData, that means it can handle
-    // concurrent OpenGL renders.
-    if (ofxGLData) {
-        ofxData->setDataHandle(ofxGLData);
-        QMutexLocker k(&_imp->supportsConcurrentGLRendersMutex);
-        if (!_imp->supportsConcurrentGLRenders) {
-            _imp->supportsConcurrentGLRenders = true;
-        }
-    }
-    if (stat == kOfxStatFailed) {
-        return eStatusFailed;
-    } else if (stat == kOfxStatErrMemory) {
-        return eStatusOutOfMemory;
-    } else if (stat == kOfxStatReplyDefault) {
-        return eStatusReplyDefault;
-    } else {
-        return eStatusOK;
-    }
+    _imp->supportsConcurrentGLRenders = true;
 }
 
-StatusEnum
-OfxEffectInstance::dettachOpenGLContext(const EffectInstance::OpenGLContextEffectDataPtr& data)
+OFX::Host::OpenGL::Attachment*
+OfxEffectInstance::getOpenGLAttachment()
 {
-    OfxGLContextEffectData* isOfxData = dynamic_cast<OfxGLContextEffectData*>( data.get() );
-    void* ofxGLData = isOfxData ? isOfxData->getDataHandle() : 0;
-    OfxStatus stat = effectInstance()->contextDetachedAction(ofxGLData);
+    QMutexLocker k(&_imp->supportsConcurrentGLRendersMutex);
 
-    if (isOfxData) {
-        // the context data can not be used anymore, reset it.
-        isOfxData->setDataHandle(NULL);
+    if ( !_imp->glAttachment && _imp->effect ) {
+        _imp->glAttachment = std::make_unique<OFX::Host::OpenGL::Attachment>(*_imp->effect);
     }
-    if (stat == kOfxStatFailed) {
-        return eStatusFailed;
-    } else if (stat == kOfxStatErrMemory) {
-        return eStatusOutOfMemory;
-    } else if (stat == kOfxStatReplyDefault) {
-        return eStatusReplyDefault;
-    } else {
-        return eStatusOK;
+
+    return _imp->glAttachment.get();
+}
+
+const OFX::Host::OpenGL::Context*
+OfxEffectInstance::getAttachedOpenGLContext() const
+{
+    QMutexLocker k(&_imp->supportsConcurrentGLRendersMutex);
+
+    return _imp->glAttachment ? _imp->glAttachment->context() : nullptr;
+}
+
+void
+OfxEffectInstance::dettachAllOpenGLContexts()
+{
+    OFX::Host::OpenGL::Attachment* attachment;
+    {
+        QMutexLocker k(&_imp->supportsConcurrentGLRendersMutex);
+        attachment = _imp->glAttachment.get();
+    }
+    if (attachment) {
+        // kOfxActionOpenGLContextDetached on each context, made current on this thread (which holds none). It waits
+        // while a render holds the context: without the GIL, which that render may need (a Python expression).
+        PythonGILUnlocker gilUnlocker;
+        MainThreadOpenGLGuard mainThreadContext;
+        attachment->detach();
     }
 }
 

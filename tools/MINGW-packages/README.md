@@ -71,17 +71,17 @@ You should now be able to build and run release and debug versions of Natron dir
 
 The per-PR Windows CI (`.github/workflows/ci.yml`) builds Natron with CMake in UCRT64 from stock MSYS2 packages, and runs the unit tests with openfx-io's UCRT64 test build. To reproduce it locally, follow [Build](../../INSTALL_WINDOWS.md#build) in INSTALL_WINDOWS.md. It doesn't need Natron's package repository.
 
-The release installer (`.github/workflows/build_installer.yml`, which runs `tools/jenkins/launchBuildMain.sh`) is built in UCRT64 too, with CMake (step 5 of #1133). The scripts in `tools/jenkins` take their paths, package names and architecture from the MSYS2 environment (`MINGW_PREFIX`, `MINGW_PACKAGE_PREFIX`, `MSYSTEM_CARCH`), never from `uname -m`, so that the same scripts can build for CLANGARM64 (#1494). Don't follow older instructions that set `MSYSTEM=MINGW64`.
+The release installer (`.github/workflows/build_installer.yml`, which runs `tools/jenkins/launchBuildMain.sh`; weekly on Sunday on the default branch, on demand and for `v*` tags, see "The weekly installer build" below) is built in UCRT64 too, with CMake (step 5 of #1133). The scripts in `tools/jenkins` take their paths, package names and architecture from the MSYS2 environment (`MINGW_PREFIX`, `MINGW_PACKAGE_PREFIX`, `MSYSTEM_CARCH`), never from `uname -m`, so that the same scripts can build for CLANGARM64 (#1494). Don't follow older instructions that set `MSYSTEM=MINGW64`.
 
 The bundled DLLs are not listed by hand: `tools/jenkins/genDllVersions.sh` reads the import tables of the shipped binaries, Qt plug-ins and Python modules with `ntldd`, and bundles their dependency closure (the toolchain runtime included: libstdc++, libgcc_s and libgomp on UCRT64; libc++, libunwind and libomp on clang). Its report, `<installer>-dlls.txt` in the build archive, lists each DLL and where it comes from. A COMMERCIAL build fails if a GPL library would be bundled. `build_installer.yml` compares the file list and the DLLs of the new portable zip with the 2.6.0-alpha1 installer (the `compare-<installer>` artifact and the job summary).
 
-A local installer build runs the same command as `build_installer.yml`, from `tools/jenkins` in a UCRT64 shell with `${MINGW_PACKAGE_PREFIX}-natron-build-deps-qt5` installed (see `install_natron_pacman_repo.sh` and "The package repository" below):
+A local installer build runs the same command as `build_installer.yml`, from `tools/jenkins` in a UCRT64 shell with `${MINGW_PACKAGE_PREFIX}-natron-build-deps-qt5` installed (see `install_natron_pacman_repo.sh` and "The package repository" below), and Inno Setup 6 or later in `Program Files` (`choco install innosetup`, or the installer from [jrsoftware.org](https://jrsoftware.org/isinfo.php)): its `ISCC.exe` compiles `tools/jenkins/include/natron-setup/Natron.iss` into `<name>-Setup.exe`:
 
 ```
 mkdir -p $HOME/natron-build
 WORKSPACE=$HOME/natron-build BUILD_NAME=natron BUILD_NUMBER=1 BITS=64 NATRON_LICENSE=GPL \
   GIT_URL=https://github.com/NatronGitHub/Natron.git GIT_URL_IS_NATRON=1 SNAPSHOT_BRANCH=RB-2.6 \
-  QT_VERSION_MAJOR=5 DISABLE_BREAKPAD=1 NOUPDATE=1 MKJOBS=$(nproc) UNIT_TESTS=true \
+  QT_VERSION_MAJOR=5 NOUPDATE=1 MKJOBS=$(nproc) UNIT_TESTS=true \
   ./launchBuildMain.sh
 ```
 
@@ -99,7 +99,7 @@ The zip is looked up in this order:
 
 A manual run of `build_installer.yml` can instead use the `natron_package_repo-<version>` artifact of a "Build pacman repo" run (input `pacman_repo_run_id`): the script then uses the repository that is already there. The repository of another MSYS2 environment than UCRT64 would be `natron_package_repo-<msystem>-<version>.zip` (e.g. `clangarm64`).
 
-A download that fails, or that isn't a valid zip, is removed before trying the next location. If no zip is found, the script builds the whole repository locally with `build_natron_package_repo.sh`, which takes hours, and needs Inno Setup 6 (`ISCC.exe`, used by `mingw-w64-natron-setup`). `build_pacman_repo.yml` installs it; `build_installer.yml` doesn't, so on the installer workflow the fallback only works if Inno Setup 6 is already on the runner. The version is not pinned yet: `build_pacman_repo.yml` runs `choco install innosetup` without `--version`, so it gets whatever Chocolatey's latest is, and an Inno Setup 7 would break the build because the PKGBUILD hard-codes `Inno Setup 6/ISCC.exe`. It should be pinned to an exact 6.x release (Chocolatey needs a full version number, e.g. `choco install innosetup --version 6.4.3`; check which ones Chocolatey has).
+A download that fails, or that isn't a valid zip, is removed before trying the next location. If no zip is found, `build_installer.yml` fails at once (it sets `NATRON_REPO_NO_LOCAL_BUILD=1`), with an error that names the missing zip. Elsewhere (a local run of the script), the script builds the whole repository locally with `build_natron_package_repo.sh`, which takes hours.
 
 `build_natron_package_repo.sh` downloads and verifies each package's sources (`makepkg --verifysource`) before building it, and retries that step once: the ffmpeg.org download times out from time to time. A build failure is not retried.
 
@@ -116,11 +116,10 @@ The repository is built in MSYS2 UCRT64, and in CLANGARM64 for Windows on ARM64 
 | `natron_libheif-lgpl` 1.23.7 | MSYS2's libheif links its encoders directly (`ENABLE_PLUGIN_LOADING=OFF`), including the GPL x264 and x265 (#1177). This is the same libheif without them, in `${MINGW_PREFIX}/libheif-lgpl`: HEIC is still decoded (libde265) and encoded (kvazaar), AVIF too; H.264 HEIF is only decoded. COMMERCIAL installers bundle its `libheif.dll` instead of MSYS2's (same name and ABI, so `natron_openimageio` loads it). Keep its version equal to MSYS2's libheif. |
 | `natron_libtiff-lgpl` 4.7.2 | MSYS2's libtiff links JBIG-KIT (`libjbig`, GPL-2.0-or-later). This is the same libtiff without JBIG (LERC, libdeflate, lzma, zstd, WebP and JPEG are kept: their licences allow it), in `${MINGW_PREFIX}/libtiff-lgpl`. COMMERCIAL installers bundle its `libtiff-6.dll` instead of MSYS2's, and not `libjbig`; JBIG-compressed TIFF files can't be read there. Keep its version equal to MSYS2's libtiff. |
 | `natron_libraw-gpl2`, `natron_libraw-lgpl` 0.22.3 | LibRaw with the GPL demosaic packs (GPL builds), and without them (COMMERCIAL builds). |
-| `natron_openimageio` 3.1.17.0 | OIIO, the same version as Natron's macOS build, built against `natron_libraw-gpl2` and MSYS2's OpenColorIO, OpenEXR and Imath, without FFmpeg, for openfx-io. |
+| `natron_openimageio` 3.1.17.0 | OIIO, the same version as Natron's macOS build, built against `natron_libraw-gpl2` and MSYS2's OpenColorIO, OpenEXR, Imath and libjxl (JPEG XL, #980), without FFmpeg, for openfx-io. |
 | `natron_seexpr-git` 2.11 | SeExpr 2.11 (the SeExpr 1 API), with Natron's build patches, for openfx-io. |
 | `natron_imagemagick` 7.1.2-36 | ImageMagick 7, static, Q32 HDRI, no modules, with Magick++ and OpenMP (libgomp on UCRT64, libomp on CLANGARM64), with only the coders and delegates openfx-arena uses. MSYS2's imagemagick is a shared Q16 build with modules. |
-| `osmesa` (Mesa 25.0.7) | Off-screen Mesa (llvmpipe) and GLU, built by [osmesa-install](https://github.com/devernay/osmesa-install) into `${MINGW_PREFIX}/osmesa`. MSYS2's Mesa no longer has OSMesa. It links MSYS2's static LLVM libraries and depends on the exact LLVM version it was built with: **rebuild it on every MSYS2 LLVM update** (until the repository also snapshots MSYS2's own packages, #1133). Only static libraries are shipped. |
-| `natron-setup` | The Inno Setup installer, `${MINGW_PREFIX}/share/natron-setup/Setup.exe` (`/Setup.exe` before pkgrel 6): for x64 on UCRT64, for arm64 on CLANGARM64 (`NatronArch` in `Natron.iss`: `ArchitecturesAllowed=arm64`, and no Mesa component yet). |
+| `osmesa` (Mesa 25.0.7) | Off-screen Mesa (llvmpipe) and GLU, from [osmesa-install](https://github.com/devernay/osmesa-install), in `${MINGW_PREFIX}/osmesa`. MSYS2's Mesa no longer has OSMesa. Only static libraries are shipped (on UCRT64, also LLVM's headers and `llvm-config.exe`). On UCRT64 it is osmesa-install's prebuilt archive (release `osmesa-mesa-25.0.7-llvm-19.1.7`, tag and sha256 pinned in the PKGBUILD) with its own static LLVM 19.1.7 in `${MINGW_PREFIX}/llvm`, so it doesn't depend on MSYS2's llvm (#2042); `tools/jenkins/common.sh` uses that LLVM. On CLANGARM64, which has no archive yet (#2141), it is still built from source against MSYS2's static LLVM and pins that exact LLVM version: **rebuild it there on every MSYS2 LLVM update**. |
 | `natron-build-deps-common`, `-qt5`, `-qt6` | Meta-packages that install everything needed to build Natron, the plug-ins and the installer. |
 
 OpenColorIO, OpenEXR, Imath, poppler (with the private headers that ReadPDF uses) and SoX now come from MSYS2. The Breakpad tools (`dump_syms`, `breakdown`) are gone: releases ship no crash reporter until #1183.
@@ -154,7 +153,15 @@ For CLANGARM64, run the workflow with `msystem` set to `CLANGARM64` (or `both`):
 4. Upload it to the `windows-mingw-package-repo` release (maintainers only), e.g. `gh release upload windows-mingw-package-repo natron_package_repo-<version>.zip -R NatronGitHub/Natron`. A fork can upload it to a release with the same tag on the fork. Don't delete the zips of older versions: older branches and tags still use them.
 5. Run "Build Installer" on the branch and check that it finds the zip and that the plug-ins load. Then merge the branch.
 
-Until the new zip is published, every installer run on that branch falls back to building the whole repository locally.
+Until the new zip is published, every installer run on that branch fails, unless it is given the artifact of step 2 with `pacman_repo_run_id`. Publish the zip before merging: the weekly run (below) can't take an artifact.
+
+### The weekly installer build
+
+`build_installer.yml` also runs every Sunday at 06:17 UTC (`schedule:`; GitHub runs it on the default branch, RB-2.6), in UCRT64 and CLANGARM64 (x86_64 and ARM64 packages), GPL only, like the tag runs. It is never skipped, even if the branch didn't change, because `setup-msys2` updates MSYS2 (`update: true`) on every run: the weekly run is what finds an MSYS2 change that breaks the installer (e.g. a soname bump under the pinned packages, see "When to rebuild the package repository") before a release does.
+
+It uses the published zips of the pinned version (`natron_package_repo-<version>.zip` and `natron_package_repo-clangarm64-<version>.zip`), like the tag runs, and fails with an error naming the zip if it isn't on the `windows-mingw-package-repo` release. It doesn't build the package repository itself: that would add 1 to 3 hours of Windows runner time to the installer's (up to 5 hours), every week, and would test packages that are not the ones a release ships. Publishing the zip (step 4 above) fixes such a failure. The installer (`<name>-Setup.exe`), the portable zip (its files at its root, no Setup.exe in it), the test results, the unit-test failures and the comparison with the previous installer are workflow artifacts, kept 14 days for the weekly runs (90 days for the manual and tag runs); on pre-release tags, the installer, the portable zip and the test results are also attached to the GitHub pre-release. A manual run cancels the previous manual run of the same branch, but never a weekly or tag run.
+
+Nothing builds the package repository itself on a schedule (`build_pacman_repo.yml` runs by hand and for `v*` tags), so a PKGBUILD that breaks against a newer MSYS2 is only seen at its next rebuild.
 
 ## Windows on ARM64 (CLANGARM64)
 
@@ -164,7 +171,7 @@ What is built differently there:
 - `qt5-base`: Natron's, with the QMutex fix (see the table above).
 - `natron_libraw-*`: `-lomp` is added to the link with clang, as MSYS2's libraw does.
 - `natron_libtiff-lgpl`: `prepare()` runs `autoreconf -fiv` with clang, as MSYS2's libtiff does (libtool's clang support).
-- `natron-setup`: Setup.exe is compiled with `/DNatronArch=arm64`.
+- `build-Windows-installer.sh`: Setup.exe is compiled with `/DNatronArch=arm64`.
 
 Not verified on ARM64 hardware yet (#1494): OSMesa (llvmpipe) for Shadertoy, the OpenMP link of the static ImageMagick in openfx-arena, and a software OpenGL (Mesa `opengl32.dll`) component for the installer (MSYS2's mesa has an ARM64 `opengl32.dll`, but its `libgallium_wgl.dll` needs LLVM's DLL).
 

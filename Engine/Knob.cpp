@@ -31,6 +31,8 @@
 #include <stdexcept>
 #include <sstream> // stringstream
 #include <cctype> // isspace
+#include <cstring> // memcpy
+#include <iostream>
 
 #include <QDataStream>
 #include <QDateTime>
@@ -54,6 +56,7 @@
 #include "Engine/LibraryBinary.h"
 #include "Engine/EffectInstance.h"
 #include "Engine/Node.h"
+#include "Engine/ParallelRenderArgs.h"
 #include "Engine/Project.h"
 #include "Engine/StringAnimationManager.h"
 #include "Engine/TLSHolder.h"
@@ -322,49 +325,48 @@ KnobI::restoreLinks(const NodesList & allNodes,
     KnobIPtr thisKnob = shared_from_this();
     // All the links are restored, even if one of them fails, then the failures are reported at once (#1612).
     std::vector<std::string> errors;
+    const std::string prefix("KnobI::restoreLinks(): Could not restore ");
+    EffectInstance* effect = dynamic_cast<EffectInstance*>( getHolder() );
+    // the knob, with its node: the log may have the same knob of several nodes (paste)
+    const std::string knobName = ( ( effect && effect->getNode() ) ? effect->getNode()->getScriptName_mt_safe() + '/' : std::string() ) + getName();
     for (std::vector<Link>::const_iterator l = _links.begin(); l != _links.end(); ++l) {
+        const std::string linkName = "node/knob/track " + l->nodeName + '/' + l->knobName + '/' + l->trackName;
         KnobIPtr linkedKnob = findMaster(thisKnob, allNodes, l->nodeNameFull, l->nodeName, l->trackName, l->knobName, oldNewScriptNamesMapping);
         if (!linkedKnob) {
-            errors.push_back(std::string("KnobI::restoreLinks(): Could not restore link to node/knob/track ") + l->nodeName + '/' + l->knobName + '/' + l->trackName);
-            continue;
-        }
-        if (linkedKnob == thisKnob) {
-            qDebug() << "Link for" << getName().c_str()
-            << "failed to restore the following linkage:"
-            << "node=" << l->nodeName.c_str()
-            << "knob=" << l->knobName.c_str()
-            << "track=" << l->trackName.c_str()
-            << "because it returned the same Knob. Probably a pre-2.3.16 project with Group clones";
-            errors.push_back(std::string("KnobI::restoreLinks(): Could not restore link to node/knob/track ") + l->nodeName + '/' + l->knobName + '/' + l->trackName + " because it returned the same Knob. Probably a pre-2.3.16 project with Group clones.");
+            errors.push_back(prefix + "the link of " + knobName + " to " + linkName);
+        } else if (linkedKnob == thisKnob) {
+            errors.push_back(prefix + "the link of " + knobName + " to " + linkName + " because it returned the same Knob. Probably a pre-2.3.16 project with Group clones.");
         } else if (l->dimension == -1) {
             setKnobAsAliasOfThis(linkedKnob, true);
         } else if ( (l->slaveDimension < 0) || (l->slaveDimension >= getDimension()) ||
                     (l->dimension < 0) || ( l->dimension >= linkedKnob->getDimension() ) ) {
             // The dimensions come from the file: it may be damaged, or a plug-in may have reduced
             // the number of dimensions of one of the two parameters since it was saved (#1612).
-            EffectInstance* effect = dynamic_cast<EffectInstance*>( getHolder() );
-            const std::string nodeName = ( effect && effect->getNode() ) ? effect->getNode()->getScriptName_mt_safe() + '/' : std::string();
-            const std::string err = "KnobI::restoreLinks(): Could not restore the link of dimension " + std::to_string(l->slaveDimension) +
-                                    " of " + nodeName + getName() + " (" + std::to_string( getDimension() ) + " dimension(s)) to dimension " +
-                                    std::to_string(l->dimension) + " of node/knob/track " + l->nodeName + '/' + l->knobName + '/' + l->trackName +
-                                    " (" + std::to_string( linkedKnob->getDimension() ) + " dimension(s))";
-            if (!throwOnFailure) {
-                // the callers that don't throw (paste, presets) would not report it otherwise
-                appPTR->writeToErrorLog_mt_safe( QString::fromUtf8( getName().c_str() ), QDateTime::currentDateTime(), QString::fromUtf8( err.c_str() ) );
-            }
-            errors.push_back(err);
+            errors.push_back(prefix + "the link of dimension " + std::to_string(l->slaveDimension) +
+                             " of " + knobName + " (" + std::to_string( getDimension() ) + " dimension(s)) to dimension " +
+                             std::to_string(l->dimension) + " of " + linkName +
+                             " (" + std::to_string( linkedKnob->getDimension() ) + " dimension(s))");
         } else {
             slaveTo(l->slaveDimension, linkedKnob, l->dimension);
         }
     }
     _links.clear();
-    if ( throwOnFailure && !errors.empty() ) {
-        std::string what = errors.front();
-        for (std::size_t i = 1; i < errors.size(); ++i) {
-            what += '\n' + errors[i];
-        }
-        throw std::runtime_error(what);
+    if ( errors.empty() ) {
+        return;
     }
+    if (!throwOnFailure) {
+        // the callers that don't throw (paste, presets) would not report them otherwise
+        for (const std::string& err : errors) {
+            appPTR->writeToErrorLog_mt_safe( QString::fromUtf8( getName().c_str() ), QDateTime::currentDateTime(), QString::fromUtf8( err.c_str() ) );
+        }
+
+        return;
+    }
+    std::string what = errors.front();
+    for (std::size_t i = 1; i < errors.size(); ++i) {
+        what += '\n' + errors[i];
+    }
+    throw std::runtime_error(what);
 }
 
 void
@@ -699,7 +701,8 @@ KnobHelper::getExpressionRecursionLevel() const
 void
 KnobHelper::deleteKnob()
 {
-    KnobI::ListenerDimsMap listenersCpy = _imp->listeners;
+    KnobI::ListenerDimsMap listenersCpy;
+    getListeners(listenersCpy); // under mastersMutex, which guards the listeners
 
     for (ListenerDimsMap::iterator it = listenersCpy.begin(); it != listenersCpy.end(); ++it) {
         KnobIPtr knob = it->first.lock();
@@ -939,9 +942,7 @@ KnobHelper::deleteValuesAtTime(CurveChangeReason curveChangeReason,
                                ViewSpec view,
                                int dimension, bool copyCurveValueAtTimeToInternalValue)
 {
-    if ( ( dimension > (int)_imp->curves.size() ) || (dimension < 0) ) {
-        throw std::invalid_argument("KnobHelper::deleteValueAtTime(): Dimension out of range");
-    }
+    checkDimension(dimension, "KnobHelper::deleteValuesAtTime");
 
     if ( times.empty() ) {
         return;
@@ -1018,9 +1019,7 @@ KnobHelper::deleteValueAtTime(CurveChangeReason curveChangeReason,
                               ViewSpec view,
                               int dimension, bool copyCurveValueAtTimeToInternalValue)
 {
-    if ( ( dimension > (int)_imp->curves.size() ) || (dimension < 0) ) {
-        throw std::invalid_argument("KnobHelper::deleteValueAtTime(): Dimension out of range");
-    }
+    checkDimension(dimension, "KnobHelper::deleteValueAtTime");
 
     if ( !canAnimate() || !isAnimated(dimension, view) ) {
         return;
@@ -1458,9 +1457,7 @@ KnobHelper::moveDerivativesAtTime(CurveChangeReason reason,
                                   double right)
 {
     assert( QThread::currentThread() == qApp->thread() );
-    if ( ( dimension > (int)_imp->curves.size() ) || (dimension < 0) ) {
-        throw std::invalid_argument("KnobHelper::setInterpolationAtTime(): Dimension out of range");
-    }
+    checkDimension(dimension, "KnobHelper::moveDerivativesAtTime");
 
     if ( !canAnimate() || !isAnimated(dimension, view) ) {
         return false;
@@ -1518,9 +1515,7 @@ KnobHelper::moveDerivativeAtTime(CurveChangeReason reason,
                                  bool isLeft)
 {
     assert( QThread::currentThread() == qApp->thread() );
-    if ( ( dimension > (int)_imp->curves.size() ) || (dimension < 0) ) {
-        throw std::invalid_argument("KnobHelper::setInterpolationAtTime(): Dimension out of range");
-    }
+    checkDimension(dimension, "KnobHelper::moveDerivativeAtTime");
 
     if ( !canAnimate() || !isAnimated(dimension, view) ) {
         return false;
@@ -1581,11 +1576,7 @@ KnobHelper::removeAnimationWithReason(ViewSpec view,
                                       int dimension,
                                       ValueChangedReasonEnum reason)
 {
-    assert(0 <= dimension);
-    if ( (dimension < 0) || ( (int)_imp->curves.size() <= dimension ) ) {
-        throw std::invalid_argument("KnobHelper::removeAnimationWithReason(): Dimension out of range");
-    }
-
+    checkDimension(dimension, "KnobHelper::removeAnimationWithReason");
 
     if ( !canAnimate() || !isAnimated(dimension, view) ) {
         return;
@@ -1807,6 +1798,15 @@ int
 KnobHelper::getDimension() const
 {
     return _imp->dimension;
+}
+
+void
+KnobHelper::checkDimension(int dimension,
+                           const char* function) const
+{
+    if ( (dimension < 0) || (dimension >= _imp->dimension) ) {
+        throw std::invalid_argument( std::string(function) + "(): Dimension out of range" );
+    }
 }
 
 void
@@ -2652,22 +2652,6 @@ KnobHelper::validateExpression(const std::string& expression,
     }
 
     std::string error;
-#if 0
-    // the following is OK to detect that there's no "return" in the expression,
-    // but fails if the expression contains e.g. "thisGroup"
-    // see https://github.com/NatronGitHub/Natron/issues/294
-
-    ///Try to compile the expression and evaluate it, if it doesn't have a good syntax, throw an exception
-    ///with the error.
-    {
-        // first check that the expression does not contain return
-        EXPR_RECURSION_LEVEL();
-
-        if ( !NATRON_PYTHON_NAMESPACE::interpretPythonScript(expression, &error, 0) ) {
-            throw std::runtime_error(error);
-        }
-    }
-#endif
 
     std::string exprCpy = expression;
 
@@ -2944,9 +2928,6 @@ KnobHelper::setExpressionInternal(int dimension,
         _imp->expressions[dimension].expression = exprCpy;
         _imp->expressions[dimension].originalExpression = expression;
         _imp->expressions[dimension].exprInvalid = exprInvalid;
-
-        ///This may throw an exception upon failure
-        //NATRON_PYTHON_NAMESPACE::compilePyScript(exprCpy, &_imp->expressions[dimension].code);
     }
 
     if ( getHolder() ) {
@@ -3054,43 +3035,11 @@ KnobHelper::clearExpression(int dimension,
             if (!other) {
                 continue;
             }
-            ListenerDimsMap otherListeners;
-            {
-                QReadLocker otherMastersLocker(&other->_imp->mastersMutex);
-                otherListeners = other->_imp->listeners;
-            }
-
-            for (ListenerDimsMap::iterator it = otherListeners.begin(); it != otherListeners.end(); ++it) {
-                KnobIPtr knob = it->first.lock();
-                if (knob.get() == this) {
-                    //erase from the dimensions vector
-                    assert( dimension < (int)it->second.size() );
-                    it->second[dimension].isListening = false;
-
-                    //if it has no longer has a reference to this knob, erase it
-                    bool hasReference = false;
-                    for (std::size_t d = 0; d < it->second.size(); ++d) {
-                        if (it->second[d].isListening) {
-                            hasReference = true;
-                            break;
-                        }
-                    }
-                    if (!hasReference) {
-                        otherListeners.erase(it);
-                    }
-
-                    break;
-                }
-            }
+            // in place, under the other knob's mastersMutex (#1572)
+            other->removeListener(this, dimension);
 
             if ( getHolder() ) {
                 getHolder()->onKnobSlaved(thisShared, otherKnob, dimension, false );
-            }
-
-
-            {
-                QWriteLocker otherMastersLocker(&other->_imp->mastersMutex);
-                other->_imp->listeners = otherListeners;
             }
         }
     }
@@ -3124,9 +3073,23 @@ catchErrors(PyObject* mainModule,
     PythonGILLocker pgl;
 
     if ( PyErr_Occurred() ) {
-        PyErr_Print();
-        ///Gui session, do stdout, stderr redirection
-        if ( PyObject_HasAttrString(mainModule, "catchErr") ) {
+        if ( PyErr_ExceptionMatches(PyExc_SystemExit) ) {
+            // sys.exit() in an expression, or the SystemExit of natron.quit() at the -t prompt (see
+            // raiseSystemExitAtPrompt()): PyErr_Print() exits, as before
+            PyErr_Print();
+        }
+        // PyObject_HasAttrString() clears the pending exception when there is no such attribute: keep it
+        PyObject *excType, *excValue, *excTraceback;
+        PyErr_Fetch(&excType, &excValue, &excTraceback);
+        const bool captured = PyObject_HasAttrString(mainModule, "catchErr");
+        PyErr_Restore(excType, excValue, excTraceback);
+        if (!captured) {
+            // background session: sys.stderr is not captured, so PyErr_Print() would not give the error (#1789)
+            *error = NATRON_PYTHON_NAMESPACE::takePythonException();
+            std::cerr << *error << std::flush;
+        } else {
+            PyErr_Print();
+            ///Gui session, do stdout, stderr redirection
             PyObject* errCatcher = PyObject_GetAttrString(mainModule, "catchErr"); //get our catchOutErr created above, new ref
             PyObject *errorObj = 0;
             if (errCatcher) {
@@ -3138,6 +3101,10 @@ catchErrors(PyObject* mainModule,
                 Py_DECREF(errorObj);
                 Py_DECREF(errCatcher);
             }
+        }
+        if ( error->empty() ) {
+            // an empty error means a valid expression (see KnobHelper::isExpressionValid())
+            *error = "Python error";
         }
 
         return false;
@@ -3212,9 +3179,6 @@ KnobHelper::executeExpression(const std::string& expr,
     if (!*ret) {
         *error = "Missing 'ret' attribute";
 
-        return false;
-    }
-    if ( !catchErrors(mainModule, error) ) {
         return false;
     }
 
@@ -3924,6 +3888,8 @@ KnobHelper::checkAnimationLevel(ViewSpec view,
 AnimationLevelEnum
 KnobHelper::getAnimationLevel(int dimension) const
 {
+    checkDimension(dimension, "KnobHelper::getAnimationLevel");
+
     ///if the knob is slaved to another knob, returns the other knob value
     std::pair<int, KnobIPtr> master = getMaster(dimension);
 
@@ -3935,9 +3901,6 @@ KnobHelper::getAnimationLevel(int dimension) const
     }
 
     QMutexLocker l(&_imp->animationLevelMutex);
-    if ( dimension > (int)_imp->animationLevel.size() ) {
-        throw std::invalid_argument("Knob::getAnimationLevel(): Dimension out of range");
-    }
 
     return _imp->animationLevel[dimension];
 }
@@ -4434,6 +4397,7 @@ KnobHelper::removeListener(KnobI* listener,
     QWriteLocker l(&_imp->mastersMutex);
     for (ListenerDimsMap::iterator it = _imp->listeners.begin(); it != _imp->listeners.end(); ++it) {
         if (it->first.lock().get() == listener) {
+            assert( listenerDimension >= 0 && listenerDimension < (int)it->second.size() );
             it->second[listenerDimension].isListening = false;
 
             bool hasDimensionListening = false;
@@ -4473,6 +4437,40 @@ KnobHelper::getCurrentView() const
     KnobHolder* holder = getHolder();
 
     return ( holder && holder->getApp() ) ? holder->getCurrentView() : ViewIdx(0);
+}
+
+std::optional<KnobHelper::ExpressionResultKey>
+KnobHelper::getExpressionResultKey(double time,
+                                   ViewIdx view) const
+{
+    const EffectInstance* effect = dynamic_cast<const EffectInstance*>( getHolder() );
+    AppInstancePtr app = effect ? effect->getApp() : AppInstancePtr();
+
+    if (!app) {
+        return std::nullopt;
+    }
+
+    ExpressionResultKey key;
+    key.time = time;
+    key.view = view;
+    key.holderTime = effect->getCurrentTime();
+    key.holderView = effect->getCurrentView();
+    // The other nodes of the render have the same render args (ParallelRenderArgsSetter), and get() reads them at
+    // that time and view (EffectInstance::getCurrentTime()); outside a render, at the timeline's frame and view 0
+    // (see ExpressionResultKey for the exceptions).
+    ParallelRenderArgsPtr renderArgs = effect->getParallelRenderArgsTLS();
+    if (renderArgs) {
+        key.renderTime = renderArgs->time;
+        key.renderView = renderArgs->view;
+    } else {
+        key.renderTime = app->getTimeLine()->currentFrame();
+        key.renderView = ViewIdx(0);
+        if (time != key.renderTime) {
+            return std::nullopt;
+        }
+    }
+
+    return key;
 }
 
 double
@@ -4515,20 +4513,6 @@ KnobHelper::randomInt(int min,
     return (int)random( (double)min, (double)max );
 }
 
-struct alias_cast_float
-{
-    alias_cast_float()
-        : raw(0)
-    {
-    };                          // initialize to 0 in case sizeof(T) < 8
-
-    union
-    {
-        U32 raw;
-        float data;
-    };
-};
-
 void
 KnobHelper::randomSeed(double time,
                        unsigned int seed) const
@@ -4545,9 +4529,12 @@ KnobHelper::randomSeed(double time,
     U32 hash32 = (U32)hash;
     hash32 += seed;
 
-    alias_cast_float ac;
-    ac.data = (float)time;
-    hash32 += ac.raw;
+    // the bits of the time as a float: with memcpy, not a union, which would be undefined behaviour in C++ (#1721)
+    const float timeF = (float)time;
+    U32 timeBits;
+    static_assert(sizeof(timeBits) == sizeof(timeF), "float is not 32 bits");
+    std::memcpy( &timeBits, &timeF, sizeof(timeBits) );
+    hash32 += timeBits;
 
     QMutexLocker k(&_imp->lastRandomHashMutex);
     _imp->lastRandomHash = hash32;
@@ -4588,9 +4575,7 @@ KnobHelper::hasModificationsForSerialization() const
 bool
 KnobHelper::hasModifications(int dimension) const
 {
-    if ( (dimension < 0) || (dimension >= _imp->dimension) ) {
-        throw std::invalid_argument("KnobHelper::hasModifications: Dimension out of range");
-    }
+    checkDimension(dimension, "KnobHelper::hasModifications");
     QMutexLocker k(&_imp->hasModificationsMutex);
 
     return _imp->hasModifications[dimension];
@@ -4682,12 +4667,17 @@ KnobHelper::createDuplicateOnHolder(KnobHolder* otherHolder,
         }
     }
 
+    // create*Knob() returns NULL if otherHolder has a parameter with that name of another type or with fewer
+    // dimensions, and reports why in the Script Editor and the error log (#1787)
     KnobIPtr output;
     if (isBool) {
         KnobBoolPtr newKnob = otherHolder->createBoolKnob(newScriptName, newLabel, isUserKnob);
         output = newKnob;
     } else if (isInt) {
         KnobIntPtr newKnob = otherHolder->createIntKnob(newScriptName, newLabel, getDimension(), isUserKnob);
+        if (!newKnob) {
+            return KnobIPtr();
+        }
         newKnob->setMinimumsAndMaximums( isInt->getMinimums(), isInt->getMaximums() );
         newKnob->setDisplayMinimumsAndMaximums( isInt->getDisplayMinimums(), isInt->getDisplayMaximums() );
         if ( isInt->isSliderDisabled() ) {
@@ -4696,6 +4686,9 @@ KnobHelper::createDuplicateOnHolder(KnobHolder* otherHolder,
         output = newKnob;
     } else if (isDbl) {
         KnobDoublePtr newKnob = otherHolder->createDoubleKnob(newScriptName, newLabel, getDimension(), isUserKnob);
+        if (!newKnob) {
+            return KnobIPtr();
+        }
         newKnob->setSpatial( isDbl->getIsSpatial() );
         if ( isDbl->isRectangle() ) {
             newKnob->setAsRectangle();
@@ -4711,17 +4704,29 @@ KnobHelper::createDuplicateOnHolder(KnobHolder* otherHolder,
         output = newKnob;
     } else if (isChoice) {
         KnobChoicePtr newKnob = otherHolder->createChoiceKnob(newScriptName, newLabel, isUserKnob);
-        if (!makeAlias) {
-            newKnob->populateChoices( isChoice->getEntries_mt_safe() );
+        if (!newKnob) {
+            return KnobIPtr();
         }
+        if (!makeAlias) {
+            newKnob->populateChoices( isChoice->getEntries_mt_safe(), isChoice->getExplicitDisplayOrder_mt_safe() );
+        }
+        // e.g. a StrChoice param exported to a group: found again by exact ID (the mode is not saved with user
+        // knobs, so a reloaded group uses the default matching)
+        newKnob->setOptionRestoration( isChoice->getOptionRestoration() );
         output = newKnob;
     } else if (isColor) {
         KnobColorPtr newKnob = otherHolder->createColorKnob(newScriptName, newLabel, getDimension(), isUserKnob);
+        if (!newKnob) {
+            return KnobIPtr();
+        }
         newKnob->setMinimumsAndMaximums( isColor->getMinimums(), isColor->getMaximums() );
         newKnob->setDisplayMinimumsAndMaximums( isColor->getDisplayMinimums(), isColor->getDisplayMaximums() );
         output = newKnob;
     } else if (isString) {
         KnobStringPtr newKnob = otherHolder->createStringKnob(newScriptName, newLabel, isUserKnob);
+        if (!newKnob) {
+            return KnobIPtr();
+        }
         if ( isString->isLabel() ) {
             newKnob->setAsLabel();
         }
@@ -4737,24 +4742,36 @@ KnobHelper::createDuplicateOnHolder(KnobHolder* otherHolder,
         output = newKnob;
     } else if (isFile) {
         KnobFilePtr newKnob = otherHolder->createFileKnob(newScriptName, newLabel, isUserKnob);
+        if (!newKnob) {
+            return KnobIPtr();
+        }
         if ( isFile->isInputImageFile() ) {
             newKnob->setAsInputImage();
         }
         output = newKnob;
     } else if (isOutputFile) {
         KnobOutputFilePtr newKnob = otherHolder->createOuptutFileKnob(newScriptName, newLabel, isUserKnob);
+        if (!newKnob) {
+            return KnobIPtr();
+        }
         if ( isOutputFile->isOutputImageFile() ) {
             newKnob->setAsOutputImageFile();
         }
         output = newKnob;
     } else if (isPath) {
         KnobPathPtr newKnob = otherHolder->createPathKnob(newScriptName, newLabel, isUserKnob);
+        if (!newKnob) {
+            return KnobIPtr();
+        }
         if ( isPath->isMultiPath() ) {
             newKnob->setMultiPath(true);
         }
         output = newKnob;
     } else if (isGrp) {
         KnobGroupPtr newKnob = otherHolder->createGroupKnob(newScriptName, newLabel, isUserKnob);
+        if (!newKnob) {
+            return KnobIPtr();
+        }
         if ( isGrp->isTab() ) {
             newKnob->setAsTab();
         }
@@ -4767,6 +4784,9 @@ KnobHelper::createDuplicateOnHolder(KnobHolder* otherHolder,
         output = newKnob;
     } else if (isParametric) {
         KnobParametricPtr newKnob = otherHolder->createParametricKnob(newScriptName, newLabel, isParametric->getDimension(), isUserKnob);
+        if (!newKnob) {
+            return KnobIPtr();
+        }
         output = newKnob;
         newKnob->setMinimumsAndMaximums( isParametric->getMinimums(), isParametric->getMaximums() );
         newKnob->setDisplayMinimumsAndMaximums( isParametric->getDisplayMinimums(), isParametric->getDisplayMaximums() );
@@ -5485,28 +5505,64 @@ KnobHolder::getOrCreateUserPageKnob()
     return ret;
 }
 
+namespace {
+// The create*Knob() functions below: the knob of the holder with that name if there is one, else a new knob.
+// A knob with that name but of another type, or with fewer dimensions (e.g. a script calls createIntParam() with
+// the name of a DoubleParam, or createInt2DParam() with the name of an IntParam), is not returned: NULL is
+// returned, and the reason goes to the Script Editor (or the standard output) and to the error log (#1621).
+template <class K>
+std::shared_ptr<K>
+createUserKnob(KnobHolder* holder,
+               const std::string& name,
+               const std::string& label,
+               int dimension,
+               bool userKnob)
+{
+    KnobIPtr existingKnob = holder->getKnobByName(name);
+
+    if (existingKnob) {
+        std::shared_ptr<K> ret = std::dynamic_pointer_cast<K>(existingKnob);
+        // more dimensions is harmless: the extra ones keep their values (e.g. the alpha of an RGBA color)
+        if ( !ret || (ret->getDimension() < dimension) ) {
+            const NamedKnobHolder* named = dynamic_cast<const NamedKnobHolder*>(holder);
+            const QString holderName = QString::fromUtf8( ( named ? named->getFullyQualifiedName() : name ).c_str() );
+            const QString message = KnobHolder::tr("Cannot create the %1 parameter \"%2\" with %3 dimension(s): "
+                                                   "a %4 parameter with %5 dimension(s) already has that name.")
+                                    .arg( QString::fromUtf8( K::typeNameStatic().c_str() ),
+                                          QString::fromUtf8( name.c_str() ) )
+                                    .arg(dimension)
+                                    .arg( QString::fromUtf8( existingKnob->typeName().c_str() ) )
+                                    .arg( existingKnob->getDimension() );
+            appPTR->writeToErrorLog_mt_safe( holderName, QDateTime::currentDateTime(), message );
+            AppInstancePtr app = holder->getApp();
+            if (app) {
+                app->appendPlainTextToScriptEditor( ( holderName + QString::fromUtf8(": ") + message ).toStdString() );
+            }
+
+            return std::shared_ptr<K>();
+        }
+
+        return ret;
+    }
+    std::shared_ptr<K> ret = AppManager::createKnob<K>(holder, label, dimension, false);
+    ret->setName(name);
+    ret->setAsUserKnob(userKnob);
+    EffectInstance* isEffect = dynamic_cast<EffectInstance*>(holder);
+    if (isEffect && userKnob) {
+        isEffect->getNode()->declarePythonFields();
+    }
+
+    return ret;
+}
+} // anonymous namespace
+
 KnobIntPtr
 KnobHolder::createIntKnob(const std::string& name,
                           const std::string& label,
                           int dimension,
                           bool userKnob)
 {
-    KnobIPtr existingKnob = getKnobByName(name);
-
-    if (existingKnob) {
-        return std::dynamic_pointer_cast<KnobInt>(existingKnob);
-    }
-    KnobIntPtr ret = AppManager::createKnob<KnobInt>(this, label, dimension, false);
-    ret->setName(name);
-    ret->setAsUserKnob(userKnob);
-    /*KnobPagePtr pageknob = getOrCreateUserPageKnob();
-       Q_UNUSED(pageknob);*/
-    EffectInstance* isEffect = dynamic_cast<EffectInstance*>(this);
-    if (isEffect && userKnob) {
-        isEffect->getNode()->declarePythonFields();
-    }
-
-    return ret;
+    return createUserKnob<KnobInt>(this, name, label, dimension, userKnob);
 }
 
 KnobDoublePtr
@@ -5515,22 +5571,7 @@ KnobHolder::createDoubleKnob(const std::string& name,
                              int dimension,
                              bool userKnob)
 {
-    KnobIPtr existingKnob = getKnobByName(name);
-
-    if (existingKnob) {
-        return std::dynamic_pointer_cast<KnobDouble>(existingKnob);
-    }
-    KnobDoublePtr ret = AppManager::createKnob<KnobDouble>(this, label, dimension, false);
-    ret->setName(name);
-    ret->setAsUserKnob(userKnob);
-    /*KnobPagePtr pageknob = getOrCreateUserPageKnob();
-       Q_UNUSED(pageknob);*/
-    EffectInstance* isEffect = dynamic_cast<EffectInstance*>(this);
-    if (isEffect && userKnob) {
-        isEffect->getNode()->declarePythonFields();
-    }
-
-    return ret;
+    return createUserKnob<KnobDouble>(this, name, label, dimension, userKnob);
 }
 
 KnobColorPtr
@@ -5539,22 +5580,7 @@ KnobHolder::createColorKnob(const std::string& name,
                             int dimension,
                             bool userKnob)
 {
-    KnobIPtr existingKnob = getKnobByName(name);
-
-    if (existingKnob) {
-        return std::dynamic_pointer_cast<KnobColor>(existingKnob);
-    }
-    KnobColorPtr ret = AppManager::createKnob<KnobColor>(this, label, dimension, false);
-    ret->setName(name);
-    ret->setAsUserKnob(userKnob);
-    /*KnobPagePtr pageknob = getOrCreateUserPageKnob();
-       Q_UNUSED(pageknob);*/
-    EffectInstance* isEffect = dynamic_cast<EffectInstance*>(this);
-    if (isEffect && userKnob) {
-        isEffect->getNode()->declarePythonFields();
-    }
-
-    return ret;
+    return createUserKnob<KnobColor>(this, name, label, dimension, userKnob);
 }
 
 KnobBoolPtr
@@ -5562,22 +5588,7 @@ KnobHolder::createBoolKnob(const std::string& name,
                            const std::string& label,
                            bool userKnob)
 {
-    KnobIPtr existingKnob = getKnobByName(name);
-
-    if (existingKnob) {
-        return std::dynamic_pointer_cast<KnobBool>(existingKnob);
-    }
-    KnobBoolPtr ret = AppManager::createKnob<KnobBool>(this, label, 1, false);
-    ret->setName(name);
-    ret->setAsUserKnob(userKnob);
-    /*KnobPagePtr pageknob = getOrCreateUserPageKnob();
-       Q_UNUSED(pageknob);*/
-    EffectInstance* isEffect = dynamic_cast<EffectInstance*>(this);
-    if (isEffect && userKnob) {
-        isEffect->getNode()->declarePythonFields();
-    }
-
-    return ret;
+    return createUserKnob<KnobBool>(this, name, label, 1, userKnob);
 }
 
 KnobChoicePtr
@@ -5585,22 +5596,7 @@ KnobHolder::createChoiceKnob(const std::string& name,
                              const std::string& label,
                              bool userKnob)
 {
-    KnobIPtr existingKnob = getKnobByName(name);
-
-    if (existingKnob) {
-        return std::dynamic_pointer_cast<KnobChoice>(existingKnob);
-    }
-    KnobChoicePtr ret = AppManager::createKnob<KnobChoice>(this, label, 1, false);
-    ret->setName(name);
-    ret->setAsUserKnob(userKnob);
-    /*KnobPagePtr pageknob = getOrCreateUserPageKnob();
-       Q_UNUSED(pageknob);*/
-    EffectInstance* isEffect = dynamic_cast<EffectInstance*>(this);
-    if (isEffect && userKnob) {
-        isEffect->getNode()->declarePythonFields();
-    }
-
-    return ret;
+    return createUserKnob<KnobChoice>(this, name, label, 1, userKnob);
 }
 
 KnobButtonPtr
@@ -5608,22 +5604,7 @@ KnobHolder::createButtonKnob(const std::string& name,
                              const std::string& label,
                              bool userKnob)
 {
-    KnobIPtr existingKnob = getKnobByName(name);
-
-    if (existingKnob) {
-        return std::dynamic_pointer_cast<KnobButton>(existingKnob);
-    }
-    KnobButtonPtr ret = AppManager::createKnob<KnobButton>(this, label, 1, false);
-    ret->setName(name);
-    ret->setAsUserKnob(userKnob);
-    /*KnobPagePtr pageknob = getOrCreateUserPageKnob();
-       Q_UNUSED(pageknob);*/
-    EffectInstance* isEffect = dynamic_cast<EffectInstance*>(this);
-    if (isEffect && userKnob) {
-        isEffect->getNode()->declarePythonFields();
-    }
-
-    return ret;
+    return createUserKnob<KnobButton>(this, name, label, 1, userKnob);
 }
 
 KnobSeparatorPtr
@@ -5631,46 +5612,15 @@ KnobHolder::createSeparatorKnob(const std::string& name,
                                 const std::string& label,
                                 bool userKnob)
 {
-    KnobIPtr existingKnob = getKnobByName(name);
-
-    if (existingKnob) {
-        return std::dynamic_pointer_cast<KnobSeparator>(existingKnob);
-    }
-    KnobSeparatorPtr ret = AppManager::createKnob<KnobSeparator>(this, label, 1, false);
-    ret->setName(name);
-    ret->setAsUserKnob(userKnob);
-    /*KnobPagePtr pageknob = getOrCreateUserPageKnob();
-       Q_UNUSED(pageknob);*/
-    EffectInstance* isEffect = dynamic_cast<EffectInstance*>(this);
-    if (isEffect && userKnob) {
-        isEffect->getNode()->declarePythonFields();
-    }
-
-    return ret;
+    return createUserKnob<KnobSeparator>(this, name, label, 1, userKnob);
 }
 
-//Type corresponds to the Type enum defined in StringParamBase in Parameter.h
 KnobStringPtr
 KnobHolder::createStringKnob(const std::string& name,
                              const std::string& label,
                              bool userKnob)
 {
-    KnobIPtr existingKnob = getKnobByName(name);
-
-    if (existingKnob) {
-        return std::dynamic_pointer_cast<KnobString>(existingKnob);
-    }
-    KnobStringPtr ret = AppManager::createKnob<KnobString>(this, label, 1, false);
-    ret->setName(name);
-    ret->setAsUserKnob(userKnob);
-    /*KnobPagePtr pageknob = getOrCreateUserPageKnob();
-       Q_UNUSED(pageknob);*/
-    EffectInstance* isEffect = dynamic_cast<EffectInstance*>(this);
-    if (isEffect && userKnob) {
-        isEffect->getNode()->declarePythonFields();
-    }
-
-    return ret;
+    return createUserKnob<KnobString>(this, name, label, 1, userKnob);
 }
 
 KnobFilePtr
@@ -5678,22 +5628,7 @@ KnobHolder::createFileKnob(const std::string& name,
                            const std::string& label,
                            bool userKnob)
 {
-    KnobIPtr existingKnob = getKnobByName(name);
-
-    if (existingKnob) {
-        return std::dynamic_pointer_cast<KnobFile>(existingKnob);
-    }
-    KnobFilePtr ret = AppManager::createKnob<KnobFile>(this, label, 1, false);
-    ret->setName(name);
-    ret->setAsUserKnob(userKnob);
-    /*KnobPagePtr pageknob = getOrCreateUserPageKnob();
-       Q_UNUSED(pageknob);*/
-    EffectInstance* isEffect = dynamic_cast<EffectInstance*>(this);
-    if (isEffect && userKnob) {
-        isEffect->getNode()->declarePythonFields();
-    }
-
-    return ret;
+    return createUserKnob<KnobFile>(this, name, label, 1, userKnob);
 }
 
 KnobOutputFilePtr
@@ -5701,22 +5636,7 @@ KnobHolder::createOuptutFileKnob(const std::string& name,
                                  const std::string& label,
                                  bool userKnob)
 {
-    KnobIPtr existingKnob = getKnobByName(name);
-
-    if (existingKnob) {
-        return std::dynamic_pointer_cast<KnobOutputFile>(existingKnob);
-    }
-    KnobOutputFilePtr ret = AppManager::createKnob<KnobOutputFile>(this, label, 1, false);
-    ret->setName(name);
-    ret->setAsUserKnob(userKnob);
-    /*KnobPagePtr pageknob = getOrCreateUserPageKnob();
-       Q_UNUSED(pageknob);*/
-    EffectInstance* isEffect = dynamic_cast<EffectInstance*>(this);
-    if (isEffect && userKnob) {
-        isEffect->getNode()->declarePythonFields();
-    }
-
-    return ret;
+    return createUserKnob<KnobOutputFile>(this, name, label, 1, userKnob);
 }
 
 KnobPathPtr
@@ -5724,22 +5644,7 @@ KnobHolder::createPathKnob(const std::string& name,
                            const std::string& label,
                            bool userKnob)
 {
-    KnobIPtr existingKnob = getKnobByName(name);
-
-    if (existingKnob) {
-        return std::dynamic_pointer_cast<KnobPath>(existingKnob);
-    }
-    KnobPathPtr ret = AppManager::createKnob<KnobPath>(this, label, 1, false);
-    ret->setName(name);
-    ret->setAsUserKnob(userKnob);
-    /*KnobPagePtr pageknob = getOrCreateUserPageKnob();
-       Q_UNUSED(pageknob);*/
-    EffectInstance* isEffect = dynamic_cast<EffectInstance*>(this);
-    if (isEffect && userKnob) {
-        isEffect->getNode()->declarePythonFields();
-    }
-
-    return ret;
+    return createUserKnob<KnobPath>(this, name, label, 1, userKnob);
 }
 
 KnobGroupPtr
@@ -5747,22 +5652,7 @@ KnobHolder::createGroupKnob(const std::string& name,
                             const std::string& label,
                             bool userKnob)
 {
-    KnobIPtr existingKnob = getKnobByName(name);
-
-    if (existingKnob) {
-        return std::dynamic_pointer_cast<KnobGroup>(existingKnob);
-    }
-    KnobGroupPtr ret = AppManager::createKnob<KnobGroup>(this, label, 1, false);
-    ret->setName(name);
-    ret->setAsUserKnob(userKnob);
-    /*KnobPagePtr pageknob = getOrCreateUserPageKnob();
-       Q_UNUSED(pageknob);*/
-    EffectInstance* isEffect = dynamic_cast<EffectInstance*>(this);
-    if (isEffect && userKnob) {
-        isEffect->getNode()->declarePythonFields();
-    }
-
-    return ret;
+    return createUserKnob<KnobGroup>(this, name, label, 1, userKnob);
 }
 
 KnobPagePtr
@@ -5770,22 +5660,7 @@ KnobHolder::createPageKnob(const std::string& name,
                            const std::string& label,
                            bool userKnob)
 {
-    KnobIPtr existingKnob = getKnobByName(name);
-
-    if (existingKnob) {
-        return std::dynamic_pointer_cast<KnobPage>(existingKnob);
-    }
-    KnobPagePtr ret = AppManager::createKnob<KnobPage>(this, label, 1, false);
-    ret->setName(name);
-    ret->setAsUserKnob(userKnob);
-    /*KnobPagePtr pageknob = getOrCreateUserPageKnob();
-       Q_UNUSED(pageknob);*/
-    EffectInstance* isEffect = dynamic_cast<EffectInstance*>(this);
-    if (isEffect && userKnob) {
-        isEffect->getNode()->declarePythonFields();
-    }
-
-    return ret;
+    return createUserKnob<KnobPage>(this, name, label, 1, userKnob);
 }
 
 KnobParametricPtr
@@ -5794,22 +5669,7 @@ KnobHolder::createParametricKnob(const std::string& name,
                                  int nbCurves,
                                  bool userKnob)
 {
-    KnobIPtr existingKnob = getKnobByName(name);
-
-    if (existingKnob) {
-        return std::dynamic_pointer_cast<KnobParametric>(existingKnob);
-    }
-    KnobParametricPtr ret = AppManager::createKnob<KnobParametric>(this, label, nbCurves, false);
-    ret->setName(name);
-    ret->setAsUserKnob(userKnob);
-    /*KnobPagePtr pageknob = getOrCreateUserPageKnob();
-       Q_UNUSED(pageknob);*/
-    EffectInstance* isEffect = dynamic_cast<EffectInstance*>(this);
-    if (isEffect && userKnob) {
-        isEffect->getNode()->declarePythonFields();
-    }
-
-    return ret;
+    return createUserKnob<KnobParametric>(this, name, label, nbCurves, userKnob);
 }
 
 void

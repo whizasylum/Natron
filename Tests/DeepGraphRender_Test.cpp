@@ -34,8 +34,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <functional>
 #include <future>
 #include <iostream>
+#include <limits>
+#include <list>
+#include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -46,25 +52,64 @@
 #include <QThread>
 #include <QThreadPool>
 
+#include "Engine/AppInstance.h"
 #include "Engine/GraphDepthGuard.h"
+#include "Engine/Hash64.h"
+#include "Engine/KnobTypes.h"
 #include "Engine/Node.h"
+#include "Engine/OutputEffectInstance.h"
 #include "Engine/Project.h"
 #include "Engine/ThreadPool.h"
 
 #include "OfxTestPlugin.h"
+#include "TestUtils.h"
 
 NATRON_NAMESPACE_USING
 
 namespace {
+// The chains of the tests that must render (600 MultiPAR filters, 1000 Dots) are a third as long in
+// unoptimized (-O0) builds, whose stack frames are several times larger: there GraphDepthGuard, which stops
+// a traversal before the stack overflows, reports a chain of about 600 MultiPAR nodes as too deep on macOS
+// arm64 (#1865). The shorter chains use about as much stack as the long ones do in optimized builds. Any
+// optimization level defines __OPTIMIZE__, so the builds at -O1 (the fast CI builds, the sanitizer builds)
+// keep the long chains.
+#ifdef __OPTIMIZE__
+const int kStackFrameScale = 1;
+#else
+const int kStackFrameScale = 3;
+#endif
+
 // Number of filters in the chain: with 512 KB stacks, the render of this chain overflowed the stack
 // of the render thread at a depth of about 440 nodes (in the getRegionOfDefinition recursion).
-const int kChainLength = 600;
+const int kChainLength = 600 / kStackFrameScale;
 
 // Number of filters of a chain that is too deep for the stacks of Natron's threads (#1440): with
 // 8 MB stacks, a render of about 3500 MultiPAR nodes overflowed it, and with GraphDepthGuard the
 // limit is between 3000 and 3200 (macOS arm64). Such a chain must either render, or fail with the
-// error "Node graph too deep", but never crash.
-const int kVeryDeepChainLength = 5000;
+// error "Node graph too deep", but never crash. The default length is above that limit on macOS
+// arm64; on Linux, even 5000 filters render. NATRON_TEST_VERY_DEEP_CHAIN_LENGTH sets another
+// length, e.g. 5000: creating and loading the nodes take most of the time, and grow faster than
+// linearly (each new node looks for its name among the others), from 6 s for 3500 filters to 9 s
+// for 5000 on macOS arm64.
+int
+getVeryDeepChainLength()
+{
+    const int kDefaultLength = 3500;
+    const char* value = std::getenv("NATRON_TEST_VERY_DEEP_CHAIN_LENGTH");
+    if (!value) {
+        return kDefaultLength;
+    }
+    char* end = nullptr;
+    const long length = std::strtol(value, &end, 10);
+    if ( (end == value) || (*end != '\0') || (length < 1) || (length > 1000000) ) {
+        std::cerr << "DeepGraphRender: NATRON_TEST_VERY_DEEP_CHAIN_LENGTH=" << value << " is not a length, using "
+                  << kDefaultLength << std::endl;
+
+        return kDefaultLength;
+    }
+
+    return (int)length;
+}
 
 // Create a node with a unique script name: finding a free default name ("MultiPAR1", "MultiPAR2"...)
 // tries every number in turn, and each try scans every node, so that building a chain of thousands of
@@ -85,6 +130,13 @@ createChainNode(const char* pluginID)
 }
 
 // net.natron.test.Generator -> length x filter (net.natron.test.MultiPAR, or another plug-in) -> DiskCache
+//
+// The generator and the filters are created and connected as one node tree, as when nodes are pasted
+// or a PyPlug is created: connecting them one at a time runs the "input changed" action of each new
+// filter with render args on the whole chain upstream of it, which is quadratic in the length of the
+// chain (5000 filters took 161 s on Linux CI). Their hashes are computed once for the whole chain when the
+// tree is complete (#1847), then their input-related data. The output is connected as usual, with the chain
+// upstream of it.
 struct DeepChain
 {
     std::vector<NodePtr> nodes; // from the generator to the output
@@ -95,19 +147,24 @@ struct DeepChain
         : nodes()
         , length(length)
     {
-        NodePtr generator = createChainNode(kNatronTestPluginGenerator);
-        if (!generator) {
-            return;
-        }
-        nodes.push_back(generator);
-        ProjectPtr project = generator->getApp()->getProject();
-        for (int i = 0; i < length; ++i) {
-            NodePtr filter = createChainNode(filterID);
-            if ( !filter || !project->connectNodes(0, nodes.back(), filter) ) {
+        AppInstancePtr app = appPTR->getTopLevelInstance();
+        ProjectPtr project = app->getProject();
+        {
+            CreatingNodeTreeFlag_RAII creatingNodeTree(app);
+            NodePtr generator = createChainNode(kNatronTestPluginGenerator);
+            if (!generator) {
                 return;
             }
-            nodes.push_back(filter);
+            nodes.push_back(generator);
+            for (int i = 0; i < length; ++i) {
+                NodePtr filter = createChainNode(filterID);
+                if ( !filter || !project->connectNodes(0, nodes.back(), filter) ) {
+                    return;
+                }
+                nodes.push_back(filter);
+            }
         }
+        project->forceComputeInputDependentDataOnAllTrees();
         NodePtr output = createChainNode(PLUGINID_NATRON_DISKCACHE);
         if ( !output || !project->connectNodes(0, nodes.back(), output) ) {
             return;
@@ -195,18 +252,7 @@ renderFrameOnGlobalThreadPool(const NodePtr& node)
 bool
 canRunTest()
 {
-    if ( !NatronTestPlugin::isAvailable(kNatronTestPluginGenerator) ) {
-        NatronTestPlugin::reportSkipped(kNatronTestPluginGenerator);
-
-        return false;
-    }
-    if ( !NatronTestPlugin::isAvailable(kNatronTestPluginMultiPAR) ) {
-        NatronTestPlugin::reportSkipped(kNatronTestPluginMultiPAR);
-
-        return false;
-    }
-
-    return true;
+    return NatronTestPlugin::requireTestPlugins({ kNatronTestPluginGenerator, kNatronTestPluginMultiPAR });
 }
 } // anon namespace
 
@@ -254,6 +300,7 @@ TEST(DeepGraphRender, RenderThread)
     if ( !canRunTest() ) {
         return;
     }
+    const NatronTest::SmallProjectScope smallProject("DeepGraphRender");
     appPTR->clearAllCaches();
     DeepChain chain;
     ASSERT_TRUE( chain.isValid() );
@@ -269,6 +316,7 @@ TEST(DeepGraphRender, GlobalThreadPool)
     if ( !canRunTest() ) {
         return;
     }
+    const NatronTest::SmallProjectScope smallProject("DeepGraphRender");
     appPTR->clearAllCaches();
     DeepChain chain;
     ASSERT_TRUE( chain.isValid() );
@@ -346,6 +394,7 @@ TEST(DeepGraphRender, TooDeepIsReported)
     if ( !canRunTest() ) {
         return;
     }
+    const NatronTest::SmallProjectScope smallProject("DeepGraphRender");
     appPTR->clearAllCaches();
     DeepChain chain;
     ASSERT_TRUE( chain.isValid() );
@@ -371,6 +420,20 @@ TEST(DeepGraphRender, TooDeepIsReported)
         EXPECT_EQ(eStatusFailed, stat);
         EXPECT_TRUE( isGraphTooDeepError(output) ) << output;
 
+        // the frame range (#1846), with new hashes, so that nothing is cached: it stops at the limit, before the
+        // generator, with the frame range of an effect without inputs
+        chain.nodes.front()->incrementKnobsAge();
+        const EffectInstancePtr outputEffect = chain.output()->getEffectInstance();
+        const int timeDomainsBefore = NatronTestPlugin::counter("Generator.getTimeDomain");
+        double first = 0., last = 0.;
+        testing::internal::CaptureStdout();
+        outputEffect->getFrameRange_public(outputEffect->getHash(), &first, &last);
+        output = testing::internal::GetCapturedStdout();
+        EXPECT_EQ( 0, NatronTestPlugin::counter("Generator.getTimeDomain") - timeDomainsBefore );
+        EXPECT_TRUE( isGraphTooDeepError(output) ) << output;
+        EXPECT_EQ( (double)std::numeric_limits<int>::min(), first );
+        EXPECT_EQ( (double)std::numeric_limits<int>::max(), last );
+
         // on a thread of the global thread pool
         testing::internal::CaptureStdout();
         std::pair<bool, bool> result = renderFrameOnGlobalThreadPool( chain.lastFilter() );
@@ -385,6 +448,15 @@ TEST(DeepGraphRender, TooDeepIsReported)
         output = testing::internal::GetCapturedStdout();
         EXPECT_EQ( 0, NatronTestPlugin::counter("MultiPAR.render") - rendersBefore );
         EXPECT_TRUE( isGraphTooDeepError(output) ) << output;
+    }
+
+    // without the limit, the frame range is computed down to the generator: nothing was cached by the failure
+    {
+        const EffectInstancePtr outputEffect = chain.output()->getEffectInstance();
+        const int timeDomainsBefore = NatronTestPlugin::counter("Generator.getTimeDomain");
+        double first = 0., last = 0.;
+        outputEffect->getFrameRange_public(outputEffect->getHash(), &first, &last);
+        EXPECT_EQ( 1, NatronTestPlugin::counter("Generator.getTimeDomain") - timeDomainsBefore );
     }
 
     // without the limit, the chain renders on every kind of thread
@@ -405,11 +477,19 @@ TEST(DeepGraphRender, TooDeepIsReported)
 }
 
 namespace {
+// The renders of checkVeryDeepChain()
+enum class DeepChainRenders
+{
+    eAllThreads, // on the main thread, on a thread of the global thread pool and on a render thread
+    eRenderThread, // on a render thread only, as NatronRenderer does
+};
+
 // Each operation on a very deep chain either works or fails with the "Node graph too deep" error.
 void
 checkVeryDeepChain(const NodePtr& output,
                    const NodePtr& lastFilter,
-                   int length)
+                   int length,
+                   DeepChainRenders threads)
 {
     // the region of definition, on the main thread
     {
@@ -425,7 +505,7 @@ checkVeryDeepChain(const NodePtr& output,
     // renders all the filters if it works.
 
     // render on the main thread
-    {
+    if (threads == DeepChainRenders::eAllThreads) {
         appPTR->clearAllCaches();
         const int rendersBefore = NatronTestPlugin::counter("MultiPAR.render");
         testing::internal::CaptureStdout();
@@ -437,7 +517,7 @@ checkVeryDeepChain(const NodePtr& output,
     }
 
     // render on a thread of the global thread pool
-    {
+    if (threads == DeepChainRenders::eAllThreads) {
         appPTR->clearAllCaches();
         const int rendersBefore = NatronTestPlugin::counter("MultiPAR.render");
         testing::internal::CaptureStdout();
@@ -460,11 +540,30 @@ checkVeryDeepChain(const NodePtr& output,
         EXPECT_TRUE( (renders == length) || isGraphTooDeepError(out) ) << out;
         printStep(isGraphTooDeepError(out) ? "render on a render thread: too deep" : "render on a render thread: OK");
     }
+
+    // the frame range, on the main thread, with new hashes so that nothing is cached (#1846)
+    {
+        NodePtr top = lastFilter;
+        while ( top->getInput(0) ) {
+            top = top->getInput(0);
+        }
+        top->incrementKnobsAge();
+        const EffectInstancePtr outputEffect = output->getEffectInstance();
+        const int timeDomainsBefore = NatronTestPlugin::counter("Generator.getTimeDomain");
+        double first = 0., last = 0.;
+        testing::internal::CaptureStdout();
+        outputEffect->getFrameRange_public(outputEffect->getHash(), &first, &last);
+        std::string out = testing::internal::GetCapturedStdout();
+        const bool computed = NatronTestPlugin::counter("Generator.getTimeDomain") > timeDomainsBefore;
+        EXPECT_TRUE( computed || isGraphTooDeepError(out) ) << out;
+        printStep(computed ? "frame range: OK" : "frame range: too deep");
+    }
 }
 } // anon namespace
 
-// A chain of kVeryDeepChainLength nodes, deeper than the stack allows: building it (each connection
-// refreshes the hash and the metadata downstream), a change at its top, its region of definition, its
+// A chain of getVeryDeepChainLength() filters, deeper than the stack allows: building it (the refresh
+// of its input-related data, and the connection of its output), a change at its top, its
+// reconnection (which refreshes the hash and the metadata downstream), its region of definition, its
 // renders, and saving and loading it work or report the "Node graph too deep" error, but never crash
 // (#1440).
 TEST(DeepGraphRender, VeryDeepChain)
@@ -477,36 +576,22 @@ TEST(DeepGraphRender, VeryDeepChain)
     ASSERT_TRUE( dir.isValid() );
     const QString path = dir.path() + QLatin1Char('/');
     const QString name = QString::fromUtf8("deep.ntp");
-    ProjectPtr project = appPTR->getTopLevelInstance()->getProject();
-    // resets the project even if an ASSERT fails: declared after dir, so the project is reset
-    // before the directory it was saved to is removed
-    struct Restore
-    {
-        ProjectPtr project;
-        ~Restore()
-        {
-            project->reset(false, true);
-        }
-    } restore = { project };
-    // start from an empty project: other tests may have left nodes in it
-    project->reset(false, true);
+    // declared after dir, so that the project is reset before the directory it was saved to is removed
+    const NatronTest::SmallProjectScope smallProject("DeepGraphRender");
+    const ProjectPtr& project = smallProject.project;
     ASSERT_EQ( 0, (int)project->getNodes().size() );
-    // Where the stack allows it (Linux CI), the chain renders: with the default HD format, each render
-    // of 5000 filters took minutes. The generator's RoD is the project format.
-    // (setOrAddProjectFormat() only changes the format if it may be auto-set, a user setting)
-    project->setAutoSetProjectFormatEnabled(true);
-    project->setOrAddProjectFormat( Format(0, 0, 16, 16, "DeepGraphRender", 1.) );
     {
         Format format;
         project->getProjectDefaultFormat(&format);
         EXPECT_EQ( 16, format.width() );
         EXPECT_EQ( 16, format.height() );
     }
+    const int length = getVeryDeepChainLength();
     std::string outputName, lastFilterName;
 
     printStep("start");
     {
-        DeepChain chain(kVeryDeepChainLength);
+        DeepChain chain(length);
         ASSERT_TRUE( chain.isValid() );
         printStep("chain built");
 
@@ -523,7 +608,7 @@ TEST(DeepGraphRender, VeryDeepChain)
         EXPECT_EQ( chain.nodes[0], chain.nodes[1]->getInput(0) );
         printStep("generator reconnected");
 
-        checkVeryDeepChain(chain.output(), chain.lastFilter(), kVeryDeepChainLength);
+        checkVeryDeepChain(chain.output(), chain.lastFilter(), length, DeepChainRenders::eAllThreads);
 
         outputName = chain.output()->getScriptName();
         lastFilterName = chain.lastFilter()->getScriptName();
@@ -537,20 +622,104 @@ TEST(DeepGraphRender, VeryDeepChain)
     NodePtr lastFilter = project->getNodeByName(lastFilterName);
     ASSERT_TRUE( bool(output) );
     ASSERT_TRUE( bool(lastFilter) );
-    EXPECT_EQ( kVeryDeepChainLength + 2, (int)project->getNodes().size() );
+    EXPECT_EQ( length + 2, (int)project->getNodes().size() );
 
-    checkVeryDeepChain(output, lastFilter, kVeryDeepChainLength);
+    // the loaded chain: its region of definition and one render (the other renders run the same
+    // code as before the save)
+    checkVeryDeepChain(output, lastFilter, length, DeepChainRenders::eRenderThread);
+}
+
+// The time to render a chain is linear in its length. renderRoI() walked the whole graph upstream of
+// each node it rendered (in isFrameVaryingOrAnimated_Recursive(), and to copy the render args of every
+// node of the project), so that the render of a chain was quadratic in its length: 5000 filters took
+// 30 s on Linux CI.
+TEST(DeepGraphRender, RenderTimeIsLinear)
+{
+    if ( !canRunTest() ) {
+        return;
+    }
+    // Well below the limit of GraphDepthGuard, which is lower in debug builds (larger stack frames):
+    // the other tests render kChainLength filters, and a chain of 2000 filters rendered on macOS arm64.
+    const int shortLength = 50;
+    const int longLength = 24 * shortLength;
+    const NatronTest::SmallProjectScope smallProject("DeepGraphRender");
+
+    // the shortest of a few renders of a chain, each from empty caches. One chain at a time: the
+    // render used to walk every node of the project for each rendered node.
+    const auto renderTime = [](int length) {
+        DeepChain chain(length);
+        EXPECT_TRUE( chain.isValid() );
+        double best = std::numeric_limits<double>::infinity();
+        for (int i = 0; chain.isValid() && i < 5; ++i) {
+            appPTR->clearAllCaches();
+            const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+            EXPECT_TRUE( bool( NatronTestPlugin::renderFrame(chain.lastFilter(), 1.) ) );
+            best = std::min( best, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() );
+        }
+
+        return best;
+    };
+    const double shortTime = renderTime(shortLength);
+    const double longTime = renderTime(longLength);
+    // 24 times longer if linear, 576 times if quadratic. Measured on macOS arm64: 30 to 38 times, and
+    // 140 times with only the walk of isFrameVaryingOrAnimated_Recursive() quadratic.
+    EXPECT_LT(longTime, 80 * shortTime) << "rendering " << shortLength << " filters took " << shortTime
+                                        << " s, and " << longLength << " filters " << longTime << " s";
+    std::cerr << "DeepGraphRender: rendering " << shortLength << " filters took " << shortTime << " s, and "
+              << longLength << " filters " << longTime << " s" << std::endl;
+}
+
+// The region of definition and the frame range of a Dot (and of the other effects that use the default
+// implementations of EffectInstance) are those of its input, from the cache of the input: the RoD of
+// the input was cached under the hash of the Dot, which the lookups of the input never find, and its
+// frame range was not cached, so that the RoD and the frame range of a chain of Dots were computed
+// again over the whole chain upstream of each Dot, quadratic in the length of the chain.
+TEST(DeepGraphRender, DotsUseTheCacheOfTheirInput)
+{
+    if ( !canRunTest() ) {
+        return;
+    }
+    const NatronTest::SmallProjectScope smallProject("DeepGraphRender");
+    const int length = 3;
+    DeepChain chain(length, PLUGINID_NATRON_DOT);
+    ASSERT_TRUE( chain.isValid() );
+    // new hashes: nothing is cached yet
+    chain.nodes.front()->incrementKnobsAge();
+
+    const EffectInstancePtr lastDot = chain.lastFilter()->getEffectInstance();
+    RectD rod;
+    ASSERT_EQ( eStatusOK, lastDot->getRegionOfDefinition_public(lastDot->getHash(), 1., RenderScale::identity, ViewIdx(0), &rod, nullptr) );
+    // the generator and the Dots upstream of the last one
+    for (int i = 0; i < length; ++i) {
+        const EffectInstancePtr effect = chain.nodes[i]->getEffectInstance();
+        RectD cached;
+        EXPECT_EQ( eStatusOK, effect->getRegionOfDefinitionFromCache(effect->getHash(), 1., RenderScale::identity, ViewIdx(0), &cached, nullptr) )
+            << "the RoD of " << chain.nodes[i]->getScriptName() << " is not in its cache";
+        EXPECT_EQ(rod, cached);
+    }
+
+    // the frame range of each Dot, from the last one: the time domain of the generator is computed once
+    const int before = NatronTestPlugin::counter("Generator.getTimeDomain");
+    for (int i = length; i > 0; --i) {
+        const EffectInstancePtr effect = chain.nodes[i]->getEffectInstance();
+        double first = 0., last = 0.;
+        effect->getFrameRange_public(effect->getHash(), &first, &last);
+    }
+    EXPECT_EQ( 1, NatronTestPlugin::counter("Generator.getTimeDomain") - before );
 }
 
 // A chain of Dot nodes, which are identities: renderRoI goes straight to the input. Rendering very
-// deep Dot chains is slow (a 4000-node chain takes about 40 s), so this uses a shorter chain and a
-// lower maximum depth.
+// deep Dot chains is still quadratic (tryConcatenateTransforms() walks up through every Dot, an
+// identity transform, for each node), so this uses a shorter chain (the test takes 0.6 s with 1000
+// Dots on macOS arm64, 1.1 s with 1500), still deeper than the 440 nodes that overflowed 512 KB
+// stacks (#1434), and a lower maximum depth.
 TEST(DeepGraphRender, DotChain)
 {
     if ( !canRunTest() ) {
         return;
     }
-    const int length = 1500;
+    const NatronTest::SmallProjectScope smallProject("DeepGraphRender");
+    const int length = 1000 / kStackFrameScale;
     appPTR->clearAllCaches();
     DeepChain chain(length, PLUGINID_NATRON_DOT);
     ASSERT_TRUE( chain.isValid() );
@@ -583,4 +752,774 @@ TEST(DeepGraphRender, DotChain)
     std::string output = testing::internal::GetCapturedStdout();
     EXPECT_FALSE( isGraphTooDeepError(output) ) << output;
     EXPECT_LT( 0, NatronTestPlugin::counter("Generator.render") - rendersBefore );
+}
+
+namespace {
+// The hash propagation of Node::computeHash() was a recursion until #1611. This is that recursion, written with the
+// public API, so that the test checks that the iterative version gives the same hashes.
+
+typedef std::map<const Node*, U64> HashMap;
+
+// Node::computeHashInternal() for the nodes of these tests (no Viewer, no RotoPaint), where the hash
+// of each input is read from hashes
+U64
+referenceNodeHash(const NodePtr& node,
+                  const HashMap& hashes)
+{
+    Hash64 hash;
+
+    hash.append( node->getKnobsAge() );
+    for (int i = 0; i < node->getNInputs(); ++i) {
+        NodePtr input = node->getInput(i);
+        if (input) {
+            hash.append( hashes.at( input.get() ) + (U32)i );
+        }
+    }
+    Hash64_appendQString( &hash, QString::fromUtf8( node->getScriptName().c_str() ) );
+    hash.append( node->getApp()->getProject()->getProjectCreationTime() );
+    hash.computeHash();
+
+    return hash.value();
+}
+
+// The former Node::computeHashRecursive(): hashes holds the hash of every node before the change,
+// and gets the new ones.
+void
+referenceComputeHashRecursive(const NodePtr& node,
+                              std::list<const Node*>& marked,
+                              HashMap& hashes)
+{
+    if ( std::find( marked.begin(), marked.end(), node.get() ) != marked.end() ) {
+        return;
+    }
+    const U64 oldHash = hashes.at( node.get() );
+    const U64 newHash = referenceNodeHash(node, hashes);
+    hashes[node.get()] = newHash;
+    marked.push_back( node.get() );
+    if (oldHash == newHash) {
+        return;
+    }
+    NodesList outputs;
+    node->getOutputsWithGroupRedirection(outputs);
+    for (NodesList::iterator it = outputs.begin(); it != outputs.end(); ++it) {
+        referenceComputeHashRecursive(*it, marked, hashes);
+    }
+}
+
+ParallelRenderArgsSetter*
+makeRenderArgs(const NodePtr& root,
+               const AbortableRenderInfoPtr& abortInfo)
+{
+    return new ParallelRenderArgsSetter( 1., ViewIdx(0),
+                                         true, // isRenderUserInteraction
+                                         false, // isSequential
+                                         abortInfo,
+                                         root, // tree root
+                                         0, // texture index
+                                         root->getApp()->getTimeLine().get(),
+                                         NodePtr(), // rotoPaint node
+                                         false, // isAnalysis
+                                         false, // isDraft
+                                         RenderStatsPtr() );
+}
+
+// Sets up the render args of the tree of root on the calling thread, and checks the visits count of
+// the first and last node of the chain: they are only reached through the inputs, once.
+bool
+setRenderArgsOfChain(const NodePtr& root,
+                     const NodePtr& first)
+{
+    AbortableRenderInfoPtr abortInfo = AbortableRenderInfo::create(false, 0);
+    std::unique_ptr<ParallelRenderArgsSetter> setter( makeRenderArgs(root, abortInfo) );
+    ParallelRenderArgsPtr rootArgs = root->getEffectInstance()->getParallelRenderArgsTLS();
+    ParallelRenderArgsPtr firstArgs = first->getEffectInstance()->getParallelRenderArgsTLS();
+
+    return rootArgs && firstArgs && (rootArgs->visitsCount == 1) && (firstArgs->visitsCount == 1);
+}
+
+// Sets up the render args of the tree of root on the calling thread, as a render does, and asks first whether to cache
+// its output, as renderRoI() does: Node::shouldCacheOutput() walks downstream of first through every identity node (the
+// Dot nodes of the chain) to the first node that is not one (addIdentityNodesDownstream(), a recursion before #1611).
+// Returns true once it is done (whether to cache doesn't matter here).
+bool
+askCachingOfChain(const NodePtr& root,
+                  const NodePtr& first)
+{
+    AbortableRenderInfoPtr abortInfo = AbortableRenderInfo::create(false, 0);
+    std::unique_ptr<ParallelRenderArgsSetter> setter( makeRenderArgs(root, abortInfo) );
+
+    first->shouldCacheOutput(false /*isFrameVaryingOrAnimated*/, 1., ViewIdx(0), 1 /*visitsCount*/);
+
+    return true;
+}
+} // anon namespace
+
+// The iterative traversals (#1611) give the same render args and the same hashes as the former
+// recursions, on a graph where the order of the visits matters: the hash of a node reached through
+// two paths is computed when the first path reaches it, with the hash that the other path has not
+// updated yet.
+//
+//  Generator --> A (MultiPAR) --> M (MultiPAR, inputs A and B) --> P (Params) --> Dot --> DiskCache
+//            \-> B (MultiPAR) -/
+//
+// An expression of P reads X (Params, not connected).
+TEST(DeepGraphRender, IterativeTraversalsKeepResults)
+{
+    if ( !canRunTest() ) {
+        return;
+    }
+    if ( !NatronTestPlugin::isAvailable(kNatronTestPluginParams) ) {
+        NatronTestPlugin::reportMissing(kNatronTestPluginParams);
+
+        return;
+    }
+    const NatronTest::SmallProjectScope smallProject("DeepGraphRender");
+    std::vector<NodePtr> nodes;
+    struct Destroy
+    {
+        std::vector<NodePtr>& nodes;
+        // a destructor must not throw (C.36): a failure is reported as a test failure
+        ~Destroy()
+        {
+            try {
+                for (std::vector<NodePtr>::iterator it = nodes.begin(); it != nodes.end(); ++it) {
+                    const KnobsVec& knobs = (*it)->getKnobs();
+                    for (KnobsVec::const_iterator k = knobs.begin(); k != knobs.end(); ++k) {
+                        for (int i = 0; i < (*k)->getDimension(); ++i) {
+                            if ( !(*k)->getExpression(i).empty() ) {
+                                (*k)->clearExpression(i, true);
+                            }
+                        }
+                    }
+                }
+                for (std::vector<NodePtr>::reverse_iterator it = nodes.rbegin(); it != nodes.rend(); ++it) {
+                    (*it)->destroyNode(true, false);
+                }
+            } catch (const std::exception& e) {
+                ADD_FAILURE() << "destroying the nodes: " << e.what();
+            }
+        }
+    } destroy = { nodes };
+    const char* ids[] = { kNatronTestPluginGenerator, kNatronTestPluginMultiPAR, kNatronTestPluginMultiPAR, kNatronTestPluginMultiPAR,
+                          kNatronTestPluginParams, PLUGINID_NATRON_DOT, PLUGINID_NATRON_DISKCACHE, kNatronTestPluginParams };
+    for (std::size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+        NodePtr node = createChainNode(ids[i]);
+        ASSERT_TRUE( bool(node) ) << ids[i];
+        nodes.push_back(node);
+    }
+    const NodePtr generator = nodes[0], a = nodes[1], b = nodes[2], m = nodes[3], p = nodes[4], dot = nodes[5], output = nodes[6], x = nodes[7];
+    ASSERT_LE( 2, m->getNInputs() );
+    ASSERT_LE( 1, p->getNInputs() );
+    ProjectPtr project = generator->getApp()->getProject();
+    ASSERT_TRUE( project->connectNodes(0, generator, a) );
+    ASSERT_TRUE( project->connectNodes(0, generator, b) );
+    ASSERT_TRUE( project->connectNodes(0, a, m) );
+    ASSERT_TRUE( project->connectNodes(1, b, m) );
+    ASSERT_TRUE( project->connectNodes(0, m, p) );
+    ASSERT_TRUE( project->connectNodes(0, p, dot) );
+    ASSERT_TRUE( project->connectNodes(0, dot, output) );
+    KnobDoublePtr pTo = std::dynamic_pointer_cast<KnobDouble>( p->getKnobByName("doubleTo") );
+    ASSERT_TRUE( bool(pTo) );
+    pTo->setExpression(0, x->getScriptName_mt_safe() + ".doubleFrom.get()",
+                       false /*hasRetVariable*/, false /*failIfInvalid*/);
+    ASSERT_FALSE( pTo->getExpression(0).empty() );
+
+    // the render args, as with the former recursion: the visits count of a node upstream is its number of connections
+    // downstream (the generator has two), and X, read by an expression, has render args but no visit
+    {
+        AbortableRenderInfoPtr abortInfo = AbortableRenderInfo::create(false, 0);
+        std::unique_ptr<ParallelRenderArgsSetter> setter( makeRenderArgs(output, abortInfo) );
+        const int expectedVisits[] = { 2, 1, 1, 1, 1, 1, 1, 0 }; // in the order of nodes
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            ParallelRenderArgsPtr args = nodes[i]->getEffectInstance()->getParallelRenderArgsTLS();
+            ASSERT_TRUE( bool(args) ) << nodes[i]->getScriptName();
+            EXPECT_EQ(expectedVisits[i], args->visitsCount) << nodes[i]->getScriptName();
+        }
+    }
+
+    // the hashes: change the generator, and compare with the former recursion
+    HashMap hashes;
+    for (std::vector<NodePtr>::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
+        hashes[it->get()] = (*it)->getHashValue();
+    }
+    // check referenceNodeHash(): the graph is up to date
+    for (std::vector<NodePtr>::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
+        ASSERT_EQ( hashes[it->get()], referenceNodeHash(*it, hashes) ) << (*it)->getScriptName();
+    }
+    generator->incrementKnobsAge();
+    {
+        std::list<const Node*> marked;
+        referenceComputeHashRecursive(generator, marked, hashes);
+    }
+    HashMap actual;
+    for (std::vector<NodePtr>::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
+        actual[it->get()] = (*it)->getHashValue();
+    }
+    for (std::vector<NodePtr>::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
+        EXPECT_EQ( hashes[it->get()], actual[it->get()] ) << (*it)->getScriptName();
+    }
+    EXPECT_EQ( x->getHashValue(), hashes[x.get()] );
+    // The test depends on the order: M was computed through A, before B changed.
+    EXPECT_NE( actual[m.get()], referenceNodeHash(m, actual) ) << "the order of the visits does not matter in this graph";
+}
+
+namespace {
+// The length of the Dot chain of VeryDeepDotChainRenderArgsAndHash: 1.6 times the depth at which the former recursions
+// overflowed the stack with little stack left (1871 nodes for the hash propagation and 1570 for the upstream traversal
+// of ParallelRenderArgsSetter, macOS arm64; see #1627).
+const int kVeryDeepDotChainLength = 3000;
+
+// The stack size of the thread that sets up the render args in VeryDeepDotChainRenderArgsAndHash
+const unsigned int kSmallStackSize = 256 * 1024;
+
+// A thread with a stack of kSmallStackSize bytes, which runs a function
+class SmallStackThread
+    : public QThread
+{
+public:
+    explicit SmallStackThread(const std::function<void()>& f)
+        : QThread()
+        , _f(f)
+    {
+        setStackSize(kSmallStackSize);
+    }
+
+private:
+    void run() OVERRIDE
+    {
+        _f();
+    }
+
+    std::function<void()> _f;
+};
+
+// see callWithLittleStackLeft()
+char* volatile gStackChunk = nullptr;
+
+// The chunks of GraphDepthGuard's safety margin that callWithLittleStackLeft() uses to leave 128 KB of stack (56 of the
+// 64 chunks of 16 KB of the 1 MB margin)
+const int kLittleStackMarginChunks = 56;
+
+// Calls f with about 256 KB of stack left on the main thread, whose stack size can't be changed, to overflow its stack
+// with a short chain: first uses the stack down to GraphDepthGuard's safety margin, then 768 KB of that margin, which is
+// 1 MB on stacks of 8 MB or more (the main thread's on every platform, see StackBounds).
+NEVER_INLINE void
+callWithLittleStackLeft(const std::function<void()>& f,
+                        int marginChunksToUse = 48)
+{
+    const std::size_t kChunkSize = 16 * 1024;
+    const bool aboveMargin = GraphDepthGuard::getStackLeft() >= 2 * kChunkSize;
+
+    if ( !aboveMargin && (marginChunksToUse <= 0) ) {
+        f();
+
+        return;
+    }
+    char chunk[kChunkSize];
+    // The address of the chunk escapes, so that the compiler keeps it on the stack, and the store after the call keeps
+    // it from being a tail call that would reuse this frame.
+    gStackChunk = chunk;
+    callWithLittleStackLeft(f, aboveMargin ? marginChunksToUse : marginChunksToUse - 1);
+    gStackChunk = nullptr;
+}
+} // anon namespace
+
+// The render args of a very deep chain are set up on every kind of thread, a change at its top changes the hash of
+// every node downstream, and shouldCacheOutput() walks down the chain, without overflowing the stack (#1611). To keep
+// the chain short, the traversals run on a thread with a small stack, or with little stack left on the main thread.
+TEST(DeepGraphRender, VeryDeepDotChainRenderArgsAndHash)
+{
+    if ( !canRunTest() ) {
+        return;
+    }
+    const int length = kVeryDeepDotChainLength;
+    const NatronTest::SmallProjectScope smallProject("DeepGraphRender");
+    printStep("start");
+    DeepChain chain(length, PLUGINID_NATRON_DOT);
+    ASSERT_TRUE( chain.isValid() );
+    printStep("Dot chain built");
+    const NodePtr root = chain.output();
+    const NodePtr first = chain.nodes.front();
+
+    // the hash propagation, downstream, on the main thread (where the hash is always computed)
+    {
+        const U64 hashBefore = root->getHashValue();
+        callWithLittleStackLeft( [&first]() {
+            first->incrementKnobsAge();
+        } );
+        EXPECT_NE( hashBefore, root->getHashValue() );
+        printStep("hash changed");
+    }
+
+    // the upstream traversal of ParallelRenderArgsSetter, on the main thread
+    {
+        bool set = false;
+        callWithLittleStackLeft( [&root, &first, &set]() {
+            set = setRenderArgsOfChain(root, first);
+        } );
+        EXPECT_TRUE(set);
+        printStep("render args on the main thread");
+    }
+
+    // on a thread with a small stack
+    {
+        bool set = false;
+        SmallStackThread thread( [&root, &first, &set]() {
+            set = setRenderArgsOfChain(root, first);
+        } );
+        thread.start();
+        thread.wait();
+        EXPECT_TRUE(set);
+        printStep("render args on a thread with a small stack");
+    }
+
+    // the downstream walk of Node::shouldCacheOutput(), from the top of the chain, on the main thread and on a thread
+    // with a small stack
+    {
+        bool asked = false;
+        callWithLittleStackLeft( [&root, &first, &asked]() {
+            asked = askCachingOfChain(root, first);
+        } );
+        EXPECT_TRUE(asked);
+        printStep("shouldCacheOutput on the main thread");
+    }
+    {
+        bool asked = false;
+        SmallStackThread thread( [&root, &first, &asked]() {
+            asked = askCachingOfChain(root, first);
+        } );
+        thread.start();
+        thread.wait();
+        EXPECT_TRUE(asked);
+        printStep("shouldCacheOutput on a thread with a small stack");
+    }
+
+    // on a thread of the global thread pool
+    {
+        std::promise<bool> promise;
+        std::future<bool> set = promise.get_future();
+        QThreadPool::globalInstance()->start( [root, first, &promise]() {
+            promise.set_value( setRenderArgsOfChain(root, first) );
+        } );
+        EXPECT_TRUE( set.get() );
+        printStep("render args on the global thread pool");
+    }
+
+    // on a render thread: a render on disk sets up the render args before anything else (#1564), so
+    // it reaches the depth limit afterwards, in the region of definition
+    {
+        MaxGraphDepthSetter limit(100);
+        testing::internal::CaptureStdout();
+        NatronTestPlugin::renderSequence(root, 1, 1);
+        const std::string output = testing::internal::GetCapturedStdout();
+        EXPECT_TRUE( isGraphTooDeepError(output) ) << output;
+        printStep("render on a render thread");
+    }
+
+    // the frame range, which recurses upstream once per node, with 128 KB of stack left on the main thread and new
+    // hashes (nothing cached): it fails with the "Node graph too deep" error instead of overflowing the stack (#1846)
+    {
+        first->incrementKnobsAge();
+        const EffectInstancePtr rootEffect = root->getEffectInstance();
+        double firstFrame = 0., lastFrame = 0.;
+        testing::internal::CaptureStdout();
+        callWithLittleStackLeft( [&rootEffect, &firstFrame, &lastFrame]() {
+            rootEffect->getFrameRange_public(rootEffect->getHash(), &firstFrame, &lastFrame);
+        }, kLittleStackMarginChunks );
+        const std::string output = testing::internal::GetCapturedStdout();
+        EXPECT_TRUE( isGraphTooDeepError(output) ) << output;
+        printStep("frame range with little stack left");
+
+        // with the whole stack of the main thread, it is computed down to the generator: the failure wasn't cached
+        const int timeDomainsBefore = NatronTestPlugin::counter("Generator.getTimeDomain");
+        rootEffect->getFrameRange_public(rootEffect->getHash(), &firstFrame, &lastFrame);
+        EXPECT_EQ( 1, NatronTestPlugin::counter("Generator.getTimeDomain") - timeDomainsBefore );
+        printStep("frame range");
+    }
+}
+
+namespace {
+// The nodes created by a test (createChainNode()), in creation order, destroyed in the reverse order at the end,
+// even if an ASSERT fails
+struct TestNodes
+{
+    NatronTest::NodeScope scope;
+    std::vector<NodePtr> nodes;
+
+    NodePtr add(const char* pluginID)
+    {
+        NodePtr node = scope.add( createChainNode(pluginID) );
+
+        if (node) {
+            nodes.push_back(node);
+        }
+
+        return node;
+    }
+};
+
+// The number of diamonds of NodesOnPathsUpstreamOfDiamonds: a walk that visits each node once per path to it makes
+// about 2^kDiamondsCount visits, and never finishes.
+const int kDiamondsCount = 40;
+
+// The diamonds of the reference walks, which make about 2^kReferenceDiamondsCount visits
+const int kReferenceDiamondsCount = 10;
+
+// The former isRotoPaintNodeInputRecursive() (ViewerInstance.cpp) and isBranchConnectedToRotoNodeRecursive()
+// (RotoPaintInteract.cpp): whether target is node or upstream of it. Counts its calls.
+bool
+referenceLeadsTo(const NodePtr& node,
+                 const Node* target,
+                 int* calls)
+{
+    ++*calls;
+    if (node.get() == target) {
+        return true;
+    }
+    for (int i = 0; i < node->getNInputs(); ++i) {
+        NodePtr input = node->getInput(i);
+        if ( input && referenceLeadsTo(input, target, calls) ) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// The former updateLastStrokeDataRecursively() (ViewerInstance.cpp), which appends the nodes it updates to updated
+void
+referenceUpdateRecursively(const NodePtr& node,
+                           const Node* target,
+                           NodesList* updated,
+                           int* calls)
+{
+    if ( !referenceLeadsTo(node, target, calls) ) {
+        return;
+    }
+    updated->push_back(node);
+    if (node.get() == target) {
+        return;
+    }
+    for (int i = 0; i < node->getNInputs(); ++i) {
+        NodePtr input = node->getInput(i);
+        if (input) {
+            referenceUpdateRecursively(input, target, updated, calls);
+        }
+    }
+}
+
+// The nodes, each once, in the order in which they first appear
+NodesList
+firstOccurrences(const NodesList& nodes)
+{
+    NodesList first;
+
+    for (NodesList::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
+        if ( std::find(first.begin(), first.end(), *it) == first.end() ) {
+            first.push_back(*it);
+        }
+    }
+
+    return first;
+}
+
+std::string
+scriptNames(const NodesList& nodes)
+{
+    std::string names;
+
+    for (NodesList::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
+        names += (*it)->getScriptName() + ' ';
+    }
+
+    return names;
+}
+} // anon namespace
+
+// The walks of a RotoPaint stroke (#1628) visit each node once: Node::getNodesOnPathsUpstreamTo(), which updates the
+// paint stroke data of the nodes between the Viewer and the RotoPaint node during a stroke, and tells whether the
+// Viewer's inputs lead to the RotoPaint node, on a chain of diamonds where the former recursions never finished. It
+// gives the nodes in the order of the first visits of the former recursion. The refresh of the input-related data also
+// runs on these nodes with two inputs.
+//
+//  Generator --> Dot A1 --> MultiPAR M1 (inputs A1, B1) --> Dot A2 --> M2 ... --> Mk --> MultiPAR Top (inputs Mk, C)
+//            \-> Dot B1 -/                              \-> Dot B2 -/                 Generator X --> Dot C -/
+//            \=> MultiPAR Twice (both inputs)
+TEST(DeepGraphRender, NodesOnPathsUpstreamOfDiamonds)
+{
+    if ( !canRunTest() ) {
+        return;
+    }
+    const NatronTest::SmallProjectScope smallProject("DeepGraphRender");
+    TestNodes nodes;
+    AppInstancePtr app = appPTR->getTopLevelInstance();
+    ProjectPtr project = app->getProject();
+    std::vector<NodePtr> a(1), b(1), m; // a[i], b[i] and m[i] for i >= 1; m[0] is the generator
+    NodePtr x, c, top, twice;
+    {
+        CreatingNodeTreeFlag_RAII creatingNodeTree(app);
+        m.push_back( nodes.add(kNatronTestPluginGenerator) );
+        ASSERT_TRUE( bool( m.back() ) );
+        for (int i = 1; i <= kDiamondsCount; ++i) {
+            a.push_back( nodes.add(PLUGINID_NATRON_DOT) );
+            b.push_back( nodes.add(PLUGINID_NATRON_DOT) );
+            m.push_back( nodes.add(kNatronTestPluginMultiPAR) );
+            ASSERT_TRUE( a[i] && b[i] && m[i] );
+            ASSERT_LE( 2, m[i]->getNInputs() );
+            ASSERT_TRUE( project->connectNodes(0, m[i - 1], a[i]) );
+            ASSERT_TRUE( project->connectNodes(0, m[i - 1], b[i]) );
+            ASSERT_TRUE( project->connectNodes(0, a[i], m[i]) );
+            ASSERT_TRUE( project->connectNodes(1, b[i], m[i]) );
+        }
+        x = nodes.add(kNatronTestPluginGenerator);
+        c = nodes.add(PLUGINID_NATRON_DOT);
+        top = nodes.add(kNatronTestPluginMultiPAR);
+        ASSERT_TRUE( x && c && top );
+        ASSERT_TRUE( project->connectNodes(0, x, c) );
+        ASSERT_TRUE( project->connectNodes(0, m.back(), top) );
+        ASSERT_TRUE( project->connectNodes(1, c, top) );
+        // a node connected to the generator through both of its inputs
+        twice = nodes.add(kNatronTestPluginMultiPAR);
+        ASSERT_TRUE( bool(twice) );
+        ASSERT_TRUE( project->connectNodes(0, m.front(), twice) );
+        ASSERT_TRUE( project->connectNodes(1, m.front(), twice) );
+    }
+    project->forceComputeInputDependentDataOnAllTrees();
+    const NodePtr& generator = m.front();
+
+    const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    const NodesList toGenerator = top->getNodesOnPathsUpstreamTo( generator.get() );
+    const int middle = kDiamondsCount / 2;
+    const NodesList toMiddle = top->getNodesOnPathsUpstreamTo( m[middle].get() );
+    const NodesList toX = top->getNodesOnPathsUpstreamTo( x.get() );
+    const NodesList fromMToX = m.back()->getNodesOnPathsUpstreamTo( x.get() );
+    const NodesList toTop = top->getNodesOnPathsUpstreamTo( top.get() );
+    const NodesList fromGeneratorToTop = generator->getNodesOnPathsUpstreamTo( top.get() );
+    // The former recursions never finished here: ctest's timeout would catch a regression.
+    std::cerr << "DeepGraphRender: walks on " << kDiamondsCount << " diamonds ("
+              << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count()
+              << " ms)" << std::endl;
+
+    // the order of the former recursion: down the A branches, then the B branches on the way back
+    NodesList expected;
+    expected.push_back(top);
+    for (int i = kDiamondsCount; i >= 1; --i) {
+        expected.push_back(m[i]);
+        expected.push_back(a[i]);
+    }
+    expected.push_back(generator);
+    for (int i = 1; i <= kDiamondsCount; ++i) {
+        expected.push_back(b[i]);
+    }
+    EXPECT_EQ( scriptNames(expected), scriptNames(toGenerator) );
+
+    expected.clear();
+    expected.push_back(top);
+    for (int i = kDiamondsCount; i > middle; --i) {
+        expected.push_back(m[i]);
+        expected.push_back(a[i]);
+    }
+    expected.push_back(m[middle]);
+    for (int i = middle + 1; i <= kDiamondsCount; ++i) {
+        expected.push_back(b[i]);
+    }
+    EXPECT_EQ( scriptNames(expected), scriptNames(toMiddle) );
+
+    expected.clear();
+    expected.push_back(top);
+    expected.push_back(c);
+    expected.push_back(x);
+    EXPECT_EQ( scriptNames(expected), scriptNames(toX) );
+    EXPECT_TRUE( fromMToX.empty() ) << scriptNames(fromMToX);
+    EXPECT_EQ( scriptNames( NodesList(1, top) ), scriptNames(toTop) );
+    EXPECT_TRUE( fromGeneratorToTop.empty() ) << scriptNames(fromGeneratorToTop);
+
+    // the same nodes, in the same order, as the former recursion, on a part of the chain where it finishes
+    const NodePtr& root = m[kReferenceDiamondsCount];
+    const NodePtr targets[] = { generator, m[kReferenceDiamondsCount / 2], m[kReferenceDiamondsCount], x };
+    for (std::size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
+        NodesList updated;
+        int calls = 0;
+        referenceUpdateRecursively(root, targets[i].get(), &updated, &calls);
+        EXPECT_EQ( scriptNames( firstOccurrences(updated) ), scriptNames( root->getNodesOnPathsUpstreamTo( targets[i].get() ) ) )
+            << "to " << targets[i]->getScriptName();
+        if (targets[i] == generator) {
+            // the former recursion is exponential on this graph
+            EXPECT_LE(1 << kReferenceDiamondsCount, calls);
+        }
+    }
+    {
+        NodesList updated;
+        int calls = 0;
+        referenceUpdateRecursively(twice, generator.get(), &updated, &calls);
+        EXPECT_EQ( scriptNames( firstOccurrences(updated) ), scriptNames( twice->getNodesOnPathsUpstreamTo( generator.get() ) ) );
+        expected.clear();
+        expected.push_back(twice);
+        expected.push_back(generator);
+        EXPECT_EQ( scriptNames(expected), scriptNames( twice->getNodesOnPathsUpstreamTo( generator.get() ) ) );
+    }
+
+    // The walks of the input-related data on nodes with several inputs, shared by two branches: as on project load
+    // (upstream from the outputs), then after a change at the top (downstream). Every node is refreshed.
+    const auto countDirty = [&nodes]() {
+        int dirty = 0;
+        for (std::vector<NodePtr>::const_iterator it = nodes.nodes.begin(); it != nodes.nodes.end(); ++it) {
+            if ( (*it)->isInputRelatedDataDirty() ) {
+                ++dirty;
+            }
+        }
+
+        return dirty;
+    };
+    project->forceComputeInputDependentDataOnAllTrees();
+    EXPECT_EQ( 0, countDirty() );
+    generator->forceRefreshAllInputRelatedData();
+    EXPECT_EQ( 0, countDirty() );
+}
+
+// After a change at the top, the refresh of the input-related data reaches every node downstream, also the other outputs
+// of a node that was refreshed through the dirty inputs of another node (#1951). Here the walk downstream from D refreshes
+// A, then M, whose dirty input B is refreshed first, upstream; the walk downstream must still visit B to reach C, which is
+// not downstream of M. Before #1951, the two walks shared their visited set, the walk downstream skipped B, and C stayed
+// dirty.
+//
+//  Generator --> Dot D --> Dot A --> MultiPAR M (inputs A, B)
+//                      \-> Dot B -/
+//                                \-> Dot C
+TEST(DeepGraphRender, InputRelatedDataOfOtherOutputsOfInputsRefreshedUpstream)
+{
+    if ( !canRunTest() ) {
+        return;
+    }
+    const NatronTest::SmallProjectScope smallProject("DeepGraphRender");
+    TestNodes nodes;
+    AppInstancePtr app = appPTR->getTopLevelInstance();
+    ProjectPtr project = app->getProject();
+    NodePtr generator, d, a, b, m, c;
+    {
+        CreatingNodeTreeFlag_RAII creatingNodeTree(app);
+        generator = nodes.add(kNatronTestPluginGenerator);
+        d = nodes.add(PLUGINID_NATRON_DOT);
+        a = nodes.add(PLUGINID_NATRON_DOT);
+        b = nodes.add(PLUGINID_NATRON_DOT);
+        m = nodes.add(kNatronTestPluginMultiPAR);
+        c = nodes.add(PLUGINID_NATRON_DOT);
+        ASSERT_TRUE( generator && d && a && b && m && c );
+        ASSERT_LE( 2, m->getNInputs() );
+        ASSERT_TRUE( project->connectNodes(0, generator, d) );
+        // A before B in the outputs of D: the walk downstream reaches M through A, before it reaches B
+        ASSERT_TRUE( project->connectNodes(0, d, a) );
+        ASSERT_TRUE( project->connectNodes(0, d, b) );
+        ASSERT_TRUE( project->connectNodes(0, a, m) );
+        ASSERT_TRUE( project->connectNodes(1, b, m) );
+        ASSERT_TRUE( project->connectNodes(0, b, c) );
+    }
+    NodesList outputsOfD;
+    d->getOutputsWithGroupRedirection(outputsOfD);
+    NodesList expected;
+    expected.push_back(a);
+    expected.push_back(b);
+    ASSERT_EQ( scriptNames(expected), scriptNames(outputsOfD) );
+    const auto dirtyNodes = [&nodes]() {
+        NodesList dirty;
+        for (std::vector<NodePtr>::const_iterator it = nodes.nodes.begin(); it != nodes.nodes.end(); ++it) {
+            if ( (*it)->isInputRelatedDataDirty() ) {
+                dirty.push_back(*it);
+            }
+        }
+
+        return scriptNames(dirty);
+    };
+    project->forceComputeInputDependentDataOnAllTrees();
+    EXPECT_EQ( "", dirtyNodes() );
+
+    // the refresh that Node::endInputEdition() runs after a change of the input of D
+    d->forceRefreshAllInputRelatedData();
+    EXPECT_EQ( "", dirtyNodes() );
+
+    // the same change, as the user makes it
+    ASSERT_TRUE( Project::disconnectNodes(generator, d) );
+    EXPECT_EQ( "", dirtyNodes() );
+    ASSERT_TRUE( Project::connectNodes(0, generator, d) );
+    EXPECT_EQ( "", dirtyNodes() );
+}
+
+// The refresh of the input-related data (metadata, layer menus...) on project load and after a connection doesn't
+// overflow the stack in a very deep chain (#1628). On project load, the nodes are split into trees, and each tree is
+// refreshed from its output, which first refreshes its dirty inputs; after a connection, the data of every node
+// downstream is marked dirty, then refreshed, from the top. These walks were recursions, one stack frame per node of the
+// chain. As in VeryDeepDotChainRenderArgsAndHash, they run with little stack left on the main thread, to keep the chain
+// short.
+TEST(DeepGraphRender, VeryDeepDotChainInputRelatedData)
+{
+    if ( !canRunTest() ) {
+        return;
+    }
+    const NatronTest::SmallProjectScope smallProject("DeepGraphRender");
+    printStep("start");
+    DeepChain chain(kVeryDeepDotChainLength, PLUGINID_NATRON_DOT);
+    ASSERT_TRUE( chain.isValid() );
+    printStep("Dot chain built");
+    const NodePtr generator = chain.nodes[0];
+    const NodePtr firstDot = chain.nodes[1];
+    ProjectPtr project = generator->getApp()->getProject();
+    const auto countDirty = [&chain]() {
+        int dirty = 0;
+        for (std::vector<NodePtr>::const_iterator it = chain.nodes.begin(); it != chain.nodes.end(); ++it) {
+            if ( (*it)->isInputRelatedDataDirty() ) {
+                ++dirty;
+            }
+        }
+
+        return dirty;
+    };
+
+    // as on project load: from the output, upstream
+    callWithLittleStackLeft( [&project]() {
+        project->forceComputeInputDependentDataOnAllTrees();
+    } );
+    EXPECT_EQ( 0, countDirty() );
+    printStep("input-related data refreshed upstream");
+
+    // after a connection at the top (Node::endInputEdition()): downstream. The former recursions use less stack per node
+    // there: 3000 nodes didn't overflow 256 KB, so this leaves 128 KB (56 of the 64 chunks of the margin).
+    const int kDownstreamMarginChunks = 56;
+    callWithLittleStackLeft( [&firstDot]() {
+        firstDot->forceRefreshAllInputRelatedData();
+    }, kDownstreamMarginChunks );
+    EXPECT_EQ( 0, countDirty() );
+    printStep("input-related data refreshed downstream");
+
+    // the walks downstream to the output nodes and the Viewers, which every connection runs (#1950)
+    {
+        std::list<OutputEffectInstance*> outputs;
+        std::list<ViewerInstance*> viewers;
+        callWithLittleStackLeft( [&firstDot, &outputs, &viewers]() {
+            firstDot->hasOutputNodesConnected(&outputs);
+            firstDot->hasViewersConnected(&viewers);
+        }, kDownstreamMarginChunks );
+        ASSERT_EQ( 1u, outputs.size() );
+        EXPECT_EQ( chain.output()->getEffectInstance().get(), outputs.front() );
+        EXPECT_TRUE( viewers.empty() );
+        printStep("output nodes and Viewers downstream found");
+    }
+
+    // a disconnection and a connection at the top, as the user makes them: each aborts the renders of the output nodes
+    // downstream, then refreshes the input-related data downstream and asks the Viewers downstream to render
+    bool disconnected = false;
+    callWithLittleStackLeft( [&generator, &firstDot, &disconnected]() {
+        disconnected = Project::disconnectNodes(generator, firstDot);
+    }, kDownstreamMarginChunks );
+    ASSERT_TRUE(disconnected);
+    EXPECT_FALSE( firstDot->getInput(0) );
+    EXPECT_EQ( 0, countDirty() );
+    printStep("top of the chain disconnected");
+    bool connected = false;
+    callWithLittleStackLeft( [&generator, &firstDot, &connected]() {
+        connected = Project::connectNodes(0, generator, firstDot);
+    }, kDownstreamMarginChunks );
+    ASSERT_TRUE(connected);
+    EXPECT_EQ( generator, firstDot->getInput(0) );
+    EXPECT_EQ( 0, countDirty() );
+    printStep("top of the chain connected");
 }

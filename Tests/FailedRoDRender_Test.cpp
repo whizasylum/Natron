@@ -23,6 +23,8 @@
 // a mandatory input that is not connected, or a disabled node without input still give a black input.
 // net.natron.test.Generator with "fail" plays the Read node, and net.natron.test.MultiPAR (which counts its
 // renders) the Write node: a working generator on its input Source gives it a RoD, the input tested is B.
+// net.natron.test.MaskIdentity plays a masked plug-in such as Merge, which only looks at its mask input in its
+// identity action: it is the identity of Source where the RoD of the mask doesn't intersect the render window (#1656).
 
 // ***** BEGIN PYTHON BLOCK *****
 // from <https://docs.python.org/3/c-api/intro.html#include-files>:
@@ -50,11 +52,14 @@ const double kTime = 1.;
 bool
 canRunTest()
 {
-    const char* ids[] = { kNatronTestPluginGenerator, kNatronTestPluginMultiPAR, kNatronTestPluginParamRoD, kNatronTestPluginTimeBlur };
+    const char* ids[] = {
+        kNatronTestPluginGenerator, kNatronTestPluginMultiPAR, kNatronTestPluginParamRoD, kNatronTestPluginTimeBlur,
+        kNatronTestPluginMaskIdentity, kNatronTestPluginMaskIdentityNoTiles
+    };
 
     for (const char* id : ids) {
         if ( !NatronTestPlugin::isAvailable(id) ) {
-            NatronTestPlugin::reportSkipped(id);
+            NatronTestPlugin::reportMissing(id);
 
             return false;
         }
@@ -65,26 +70,9 @@ canRunTest()
 
 // The nodes of a test, destroyed with it
 class Nodes
+    : public NatronTest::NodeScope
 {
 public:
-    ~Nodes()
-    {
-        for (std::vector<NodePtr>::reverse_iterator it = _nodes.rbegin(); it != _nodes.rend(); ++it) {
-            (*it)->destroyNode(true, false);
-        }
-    }
-
-    NodePtr create(const char* pluginID)
-    {
-        NodePtr node = NatronTestPlugin::createNode(pluginID);
-
-        if (node) {
-            _nodes.push_back(node);
-        }
-
-        return node;
-    }
-
     // a net.natron.test.Generator, whose RoD and render fail if fail is true
     NodePtr generator(bool fail)
     {
@@ -100,9 +88,6 @@ public:
 
         return node;
     }
-
-private:
-    std::vector<NodePtr> _nodes;
 };
 
 bool
@@ -197,7 +182,76 @@ TEST(FailedRoDRender, FailedInputFailsTheRoDOfAnOfxEffect)
     EXPECT_FALSE( rod.isNull() );
 }
 
-// What still gives a black input: the node is rendered
+// The number of renders of MaskIdentity (net.natron.test.MaskIdentity) when rendering it at kTime, and whether the
+// render worked: a generator that works on its input Source, mask on its input Mask. Each render is done twice, as
+// in renderMultiPAR().
+namespace {
+void
+renderMaskIdentity(Nodes& nodes,
+                   const NodePtr& mask,
+                   bool expectSuccess,
+                   int expectedRenders,
+                   const char* pluginID = kNatronTestPluginMaskIdentity)
+{
+    NodePtr maskIdentity = nodes.create(pluginID);
+    ASSERT_TRUE( connect(nodes.generator(false), 0, maskIdentity) );
+    ASSERT_TRUE( connect(mask, 1, maskIdentity) );
+    for (int i = 0; i < 2; ++i) {
+        const int renders = NatronTestPlugin::counter("MaskIdentity.render");
+        const bool rendered = bool( NatronTestPlugin::renderFrame(maskIdentity, kTime) );
+        EXPECT_EQ(expectSuccess, rendered) << "render " << i;
+        EXPECT_EQ(expectedRenders, NatronTestPlugin::counter("MaskIdentity.render") - renders) << "render " << i;
+    }
+}
+} // anon namespace
+
+// A failing mask, which the plug-in only looks at in its identity action, fails the render. Before #1656, the
+// plug-in got an empty RoD for the mask, so it was the identity of Source, and the render worked as if the mask
+// were black
+TEST(FailedRoDRender, FailedMaskFailsTheRender)
+{
+    if ( !canRunTest() ) {
+        return;
+    }
+    Nodes nodes;
+    renderMaskIdentity(nodes, nodes.generator(true), false, 0);
+}
+
+// The same without tiles support: the default region of interest of the mask is its (empty) RoD
+TEST(FailedRoDRender, FailedMaskWithoutTilesFailsTheRender)
+{
+    if ( !canRunTest() ) {
+        return;
+    }
+    Nodes nodes;
+    renderMaskIdentity(nodes, nodes.generator(true), false, 0, kNatronTestPluginMaskIdentityNoTiles);
+}
+
+// What still works: a working mask (MaskIdentity is rendered), and an empty mask (MaskIdentity is the identity of
+// Source, and the render works)
+TEST(FailedRoDRender, WorkingMaskRenders)
+{
+    if ( !canRunTest() ) {
+        return;
+    }
+    Nodes nodes;
+    renderMaskIdentity(nodes, nodes.generator(false), true, 1);
+    renderMaskIdentity(nodes, nodes.generator(false), true, 1, kNatronTestPluginMaskIdentityNoTiles);
+}
+
+TEST(FailedRoDRender, EmptyRoDMaskIsIdentity)
+{
+    if ( !canRunTest() ) {
+        return;
+    }
+    Nodes nodes;
+    NodePtr empty = nodes.create(kNatronTestPluginParamRoD);
+    ASSERT_TRUE( bool(empty) );
+    KnobDoublePtr size = std::dynamic_pointer_cast<KnobDouble>( empty->getKnobByName("size") );
+    ASSERT_TRUE( bool(size) );
+    size->setValue(0.);
+    renderMaskIdentity(nodes, empty, true, 0);
+}
 
 TEST(FailedRoDRender, WorkingInputRenders)
 {
@@ -244,4 +298,51 @@ TEST(FailedRoDRender, DisabledNodeWithoutInputRenders)
     ASSERT_TRUE( bool(disabled) );
     disabled->setNodeDisabled(true);
     renderMultiPAR(nodes, disabled, true);
+}
+
+// A failed RoD is not kept in the actions cache (#1602, #1649), but it is remembered for the time of the request
+// that found it: in a chain of nodes under a failing generator, the generator is asked once per request. Each
+// MultiPAR replies default to the RoD action, and an OFX effect that replies default asks for the RoD of its
+// Source twice (in HostSupport's default RoD, then in OfxEffectInstance::getRegionOfDefinition()), so the
+// generator was asked 2^kChain times. A plain chain of filters (most colour filters reply default) under a
+// missing Read is that case: a project with a missing file upstream of a few dozen nodes did not load.
+// The generator fails through the counter Generator.failRoD, not its "fail" parameter, so that the hashes don't
+// change when it works again: the last request then shows that neither the actions cache nor the remembered
+// failures hide an input that works again with the same hash (a missing file that is back).
+TEST(FailedRoDRender, FailedInputIsNotAskedOncePerPath)
+{
+    if ( !canRunTest() ) {
+        return;
+    }
+    const int kChain = 12;
+    // set before the nodes are made, so that no RoD of the generator gets into the actions cache, and reset
+    // whatever happens, so that the other tests get a working generator
+    struct FailRoDReset
+    {
+        ~FailRoDReset() { NatronTestPlugin::setCounter("Generator.failRoD", 0); }
+    } failRoDReset;
+    NatronTestPlugin::setCounter("Generator.failRoD", 1);
+    Nodes nodes;
+    NodePtr generator = nodes.generator(false);
+    ASSERT_TRUE( bool(generator) );
+    NodePtr last = generator;
+    for (int i = 0; i < kChain; ++i) {
+        NodePtr multiPAR = nodes.create(kNatronTestPluginMultiPAR);
+        ASSERT_TRUE( connect(last, 0, multiPAR) );
+        last = multiPAR;
+    }
+    const U64 hash = last->getHashValue();
+    // twice: the failure is not remembered after the request, so the generator is asked again by the second one
+    for (int i = 0; i < 2; ++i) {
+        const int calls = NatronTestPlugin::counter("Generator.regionOfDefinition");
+        RectD rod;
+        EXPECT_EQ( eStatusFailed, last->getEffectInstance()->getRegionOfDefinition_public(hash, kTime, RenderScale::identity, ViewIdx(0), &rod, 0) ) << "request " << i;
+        EXPECT_EQ(1, NatronTestPlugin::counter("Generator.regionOfDefinition") - calls) << "request " << i << " (" << (1 << kChain) << " if the failure is not remembered)";
+    }
+    // the generator works again, with the same hash (the missing file is back): the next request finds it
+    NatronTestPlugin::setCounter("Generator.failRoD", 0);
+    EXPECT_EQ( hash, last->getHashValue() );
+    RectD rod;
+    EXPECT_EQ( eStatusOK, last->getEffectInstance()->getRegionOfDefinition_public(hash, kTime, RenderScale::identity, ViewIdx(0), &rod, 0) );
+    EXPECT_FALSE( rod.isNull() );
 }

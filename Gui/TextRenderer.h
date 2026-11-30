@@ -28,6 +28,11 @@
 
 #include "Global/Macros.h"
 
+#include <cmath> // floor
+
+#include <QFont>
+#include <QFontMetrics>
+
 #include "Gui/GuiFwd.h"
 
 
@@ -36,10 +41,10 @@ NATRON_NAMESPACE_ENTER
 /**
  * @brief Draws text in the current OpenGL context, using glyph textures.
  *
- * The glyph textures are cached per OpenGL context: a QOpenGLWidget gets a new context each time
- * it moves to another top-level window (e.g. when a panel is dragged into a floating window), and
- * the textures of the old context can not be used in the new one (issue #536). The cache of a
- * context is dropped when that context is destroyed.
+ * The glyph textures are cached per OpenGL context: without Qt::AA_ShareOpenGLContexts, a
+ * QOpenGLWidget gets a new context each time it moves to another top-level window (e.g. when a
+ * panel is dragged into a floating window), and the textures of the old context can not be used in
+ * the new one (issue #536). The cache of a context is dropped when that context is destroyed.
  */
 class TextRenderer
 {
@@ -70,6 +75,22 @@ public:
     /// characters (renderText() draws one character at a time, so without kerning, which
     /// QFontMetrics::horizontalAdvance(text) includes)
     static int textWidth(const QFontMetrics& fontMetrics, const QString &text);
+
+    /// A metric of the font that renderText() draws with (e.g. [](const QFontMetrics& m) { return m.height(); }),
+    /// in widget pixels: font is in screen pixels, and there are screenPixelRatio screen pixels per widget
+    /// pixel. Without that font yet (font NULL or the ratio not known), the metric of the widget's font.
+    template <typename Metric>
+    static int widgetFontMetric(const QFont* font,
+                                double screenPixelRatio,
+                                const QFontMetrics& widgetFontMetrics,
+                                Metric metric)
+    {
+        if ( !font || !(screenPixelRatio > 0.) ) {
+            return metric(widgetFontMetrics);
+        }
+
+        return (int)std::floor(metric( QFontMetrics(*font) ) / screenPixelRatio + 0.5);
+    }
 
 private:
     struct Implementation;

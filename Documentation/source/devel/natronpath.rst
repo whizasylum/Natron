@@ -52,15 +52,51 @@ PyPlugs (Python group plug-ins and toolsets), Natron looks into the following se
 6. The bundled PyPlugs (see 1.), if "Use bundled plug-ins" is checked and
    "Prefer bundled plug-ins over system-wide plug-ins" is not.
 
-If "Use bundled plug-ins" is unchecked, Natron loads no bundled PyPlugs at all.
+7. The PyPlugs that ship with OpenFX plug-ins: the ``Contents/Resources/PyPlugs`` directory of each
+   OpenFX plug-in bundle that Natron loaded (for example
+   ``Misc.ofx.bundle/Contents/Resources/PyPlugs``, which has PIKColor, and
+   ``CImg.ofx.bundle/Contents/Resources/PyPlugs``, which has EdgeBlur), in the order of the OpenFX
+   plug-in search path. These come last, so that a copy of one of these PyPlugs in any of the
+   directories above overrides it: for example an old ``PIKColor.py`` left in ``~/.Natron`` hides
+   the one of openfx-misc. A directory that is already in the list above is not added again. Like
+   the other search paths, these directories may have startup scripts (``init.py`` and
+   ``initGui.py``), which run at every startup.
+
+If "Use bundled plug-ins" is unchecked, Natron loads no bundled PyPlugs at all. It doesn't load its
+bundled OpenFX plug-ins either (``Plugins/OFX/Natron``), so their PyPlugs, such as PIKColor and
+EdgeBlur in openfx-misc's bundles, aren't loaded. The PyPlugs of the other OpenFX plug-in bundles
+are loaded if their OpenFX plug-ins are.
+
+A PyPlug whose file name was already loaded from an earlier directory is skipped, whatever its ID
+and version (see below). Among PyPlugs with different file names, when two have the same ID and
+version, the first one found wins. A PyPlug with a higher version is also loaded, and new nodes
+use the highest version.
+
+A project stores the path of the file of each PyPlug it uses, on the computer that saved it. When
+a project is opened, Natron looks for the PyPlug's file by its file name, in this order: the file of
+a PyPlug that this Natron loaded at startup; the saved path, if it is absolute and exists; a file of
+the same name in these search paths, in the same order and recursively, the OpenFX plug-in bundles
+included. So a project saved with another installation of Natron uses the PyPlugs of this one, and a project saved
+when PIKColor was in Natron's ``Plugins/PyPlugs`` (it now ships in ``Misc.ofx.bundle``) finds it.
+If a file is found and the *Load PyPlugs in projects from .py if possible* preference is checked,
+the node is created from the PyPlug of that ID that Natron loaded at startup, in its highest version
+(by the rules above, it can come from another file); if the version of the file found differs from
+the one saved in the project, Natron first asks whether to use it, once for all the nodes of that
+PyPlug (NatronRenderer answers Yes, or No with ``--no-dialogs``). After the answer Yes, it saves the
+updated project right away, unless errors were logged while loading it, or plug-ins changed
+parameter values during the load: the project is then only marked modified. When no file is found,
+the file can't be imported, the preference is unchecked, or the answer is No, the node is loaded
+from the content saved in the project (see :ref:`pyplugWriting-update`).
 
 .. mermaid::
    :alt: The search order is: the bundled PyPlugs if "Use bundled plug-ins" and "Prefer
          bundled plug-ins" are both checked; ~/.Natron; the system location; the directories of
-         NATRON_PLUGIN_PATH; the "PyPlugs search path" preference; and last the bundled PyPlugs
-         if "Use bundled plug-ins" is checked but "Prefer bundled plug-ins" is not.
-   :caption: Order of the PyPlug search paths. The bundled PyPlugs are searched first or last,
-             depending on the preferences, or not at all.
+         NATRON_PLUGIN_PATH; the "PyPlugs search path" preference; the bundled PyPlugs
+         if "Use bundled plug-ins" is checked but "Prefer bundled plug-ins" is not; and last the
+         PyPlugs of the OpenFX plug-in bundles.
+   :caption: Order of the PyPlug search paths. The bundled PyPlugs are searched first or after the
+             preferences, depending on the preferences, or not at all; the PyPlugs of the OpenFX
+             plug-in bundles always come last.
 
    flowchart LR
        b1["Bundled PyPlugs<br/>(if Use bundled and<br/>Prefer bundled)"] --> user["~/.Natron"]
@@ -68,6 +104,7 @@ If "Use bundled plug-ins" is unchecked, Natron loads no bundled PyPlugs at all.
        sys --> env["NATRON_PLUGIN_PATH<br/>(; on Windows, : elsewhere)"]
        env --> pref["Preferences:<br/>PyPlugs search path"]
        pref --> b2["Bundled PyPlugs<br/>(if Use bundled and<br/>not Prefer bundled)"]
+       b2 --> ofx["OpenFX plug-in bundles:<br/>Contents/Resources/PyPlugs"]
 
 
 Each of these directories is searched **recursively**: Natron also looks into all its sub-directories.

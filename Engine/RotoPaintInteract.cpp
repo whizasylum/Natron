@@ -76,6 +76,8 @@ RotoPaintInteract::RotoPaintInteract(RotoPaintPrivate* p)
     , click()
     , selectedTool(eRotoToolSelectAll)
     , selectedRole(eRotoRoleSelection)
+    , cloneSourceType(1) // background
+    , revealSourceType(2) // background 2
     , state(eEventStateNone)
     , hoverState(eHoverStateNothing)
     , lastClickPos()
@@ -167,11 +169,18 @@ RotoPaintInteract::isMultiStrokeEnabled() const
 {
     KnobBoolPtr b =  multiStrokeEnabled.lock();
 
-    if (b) {
-        return b->getValue();
-    } else {
+    if ( !b || !b->getValue() ) {
         return false;
     }
+    // A clone or reveal stroke from the foreground copies what the strokes below it painted: it must be a new
+    // stroke, since it does not see what the previous strokes of its own multi-stroke painted (issue #629).
+    if ( (selectedTool == eRotoToolClone) || (selectedTool == eRotoToolReveal) ) {
+        KnobChoicePtr sourceType = sourceTypeChoice.lock();
+
+        return !sourceType || (sourceType->getValue() != 0);
+    }
+
+    return true;
 }
 
 bool
@@ -724,6 +733,13 @@ RotoPaintInteract::onToolChangedInternal(const KnobButtonPtr& actionButton)
         return true;
     }
 
+    // The source the user chose for the Clone or Reveal tool is kept for when it is selected again (#1814)
+    if (selectedTool == eRotoToolClone) {
+        cloneSourceType = sourceTypeChoice.lock()->getValue();
+    } else if (selectedTool == eRotoToolReveal) {
+        revealSourceType = sourceTypeChoice.lock()->getValue();
+    }
+
     bool isPaintRole = (selectedRole == eRotoRolePaintBrush) || (selectedRole == eRotoRoleCloneBrush) || (selectedRole == eRotoRoleMergeBrush) ||
                        (selectedRole == eRotoRoleEffectBrush);
     if (isPaintRole) {
@@ -733,9 +749,9 @@ RotoPaintInteract::onToolChangedInternal(const KnobButtonPtr& actionButton)
         sourceTypeChoice.lock()->setInViewerContextSecret(selectedRole != eRotoRoleCloneBrush);
         resetCloneOffsetButton.lock()->setInViewerContextSecret(selectedRole != eRotoRoleCloneBrush);
         if (tool == eRotoToolClone) {
-            sourceTypeChoice.lock()->setValue(1);
+            sourceTypeChoice.lock()->setValue(cloneSourceType);
         } else if (tool == eRotoToolReveal) {
-            sourceTypeChoice.lock()->setValue(2);
+            sourceTypeChoice.lock()->setValue(revealSourceType);
         }
 
         if ( (tool == eRotoToolSolidBrush ) || ( tool == eRotoToolOpenBezier ) ) {
@@ -1001,34 +1017,6 @@ RotoPaintInteract::onBreakMultiStrokeTriggered()
     makeStroke( true, RotoPoint() );
 }
 
-static bool
-isBranchConnectedToRotoNodeRecursive(Node* node,
-                                     const Node* rotoNode,
-                                     int* recursion,
-                                     std::list<Node*>& markedNodes)
-{
-    assert(recursion);
-    if (!node) {
-        return false;
-    }
-    if (rotoNode == node) {
-        return true;
-    }
-    markedNodes.push_back(node);
-    int maxInputs = node->getNInputs();
-    *recursion = *recursion + 1;
-    for (int i = 0; i < maxInputs; ++i) {
-        NodePtr inp = node->getInput(i);
-        if (inp) {
-            if ( isBranchConnectedToRotoNodeRecursive(inp.get(), rotoNode, recursion, markedNodes) ) {
-                return true;
-            }
-        }
-    }
-
-    return false;
-}
-
 void
 RotoPaintInteract::checkViewersAreDirectlyConnected()
 {
@@ -1045,19 +1033,16 @@ RotoPaintInteract::checkViewersAreDirectlyConnected()
         int hasBranchConnectedToRoto = -1;
         for (int i = 0; i < maxInputs; ++i) {
             NodePtr input = viewerNode->getInput(i);
-            if (input) {
-                std::list<Node*> markedNodes;
-                int recursion = 0;
-                if ( isBranchConnectedToRotoNodeRecursive(input.get(), rotoNode.get(), &recursion, markedNodes) ) {
-                    if (recursion == 0) {
-                        //This viewer is already connected to the Roto node directly.
-                        break;
-                    }
-                    viewerNode->disconnectInput(i);
-                    if (hasBranchConnectedToRoto == -1) {
-                        viewerNode->connectInput(rotoNode, i);
-                        hasBranchConnectedToRoto = i;
-                    }
+            // Whether the Roto node is this input or upstream of it: each node once (#1628)
+            if ( input && !input->getNodesOnPathsUpstreamTo( rotoNode.get() ).empty() ) {
+                if (input == rotoNode) {
+                    //This viewer is already connected to the Roto node directly.
+                    break;
+                }
+                viewerNode->disconnectInput(i);
+                if (hasBranchConnectedToRoto == -1) {
+                    viewerNode->connectInput(rotoNode, i);
+                    hasBranchConnectedToRoto = i;
                 }
             }
         }

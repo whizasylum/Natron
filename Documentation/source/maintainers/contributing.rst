@@ -95,8 +95,9 @@ pull request as follows:
   gone.
 
 When a pull request mixes these kinds of changes, split it along the same
-lines. Smaller pull requests, one topic each, are much easier to review and
-test on both Qt versions.
+lines, so that each one can be merged, forward-merged and tested on both Qt
+versions on its own. (Related fixes in the same area are otherwise grouped into
+one pull request, one commit per issue: see :doc:`guidelines`.)
 
 Code style
 ----------
@@ -110,17 +111,32 @@ surrounding code: the idioms in :ref:`maint-design` (namespace macros,
 ``Fwd`` typedefs, PIMPL, the ``…I`` interfaces, ``shared_ptr`` ownership rules)
 are conventions, not suggestions.
 
+.. _maint-tests:
+
 Tests
 -----
 
-The ``Tests`` module (Google Test / Google Mock) covers focused pieces of the
-engine: curves, LUT/color, images, hashing, tracking, the file-system model and
-GL contexts. Build and run the suite before opening a pull request. When you fix
-a bug that is unit-testable — anything in the color, image, curve, hashing or
-geometry code — add a regression test. Rendering and GUI behavior are harder to
-unit-test: GUI behaviour can be tested by a GUI test script in ``Tests/gui/``, run by
-``Natron --test`` (see :ref:`guiTests`; ``ctest -L gui`` runs them); otherwise, describe your
-manual test steps in the pull request.
+The ``Tests`` module (Google Test, about a hundred ``Tests/*_Test.cpp`` files)
+covers the engine (curves, LUTs, images, caches, hashing, knobs and
+expressions, rendering and its threads, tracking, projects, the Python API)
+and the OpenFX host (one ``Ofx*_Test.cpp`` per area). Before every push, build
+locally and run the tests that cover your change (``ctest -R`` or
+``--gtest_filter``); the CI runs the whole suite (see :doc:`github-builds`). GUI
+behaviour can be tested by a GUI test script in ``Tests/gui/``, run by ``Natron --test``
+(see :ref:`guiTests`; ``ctest -L gui`` runs them); when a bug can't be tested
+automatically, describe your manual test steps in the pull request.
+
+This describes the current layout. The test rules, including the regression test that
+every bug fix needs, the ``Tests/functional/`` and ``Tests/regression/`` layout that
+#2052 is introducing, how a test is documented, and when one may be removed or fused,
+are in :doc:`guidelines`, "Tests".
+
+Before writing a helper in a test, look in the shared ones: ``Tests/TestUtils.h``
+(skipping a test or a part of it, the plug-ins it needs, creating nodes, destroying
+them and resetting the project when the test ends, a small project format, reading and
+writing files, a deadlock watchdog, a joining thread, OpenGL rendering) and
+``Tests/OfxTestPlugin.h`` (the test plug-ins: whether they are loaded, their counters,
+rendering a frame or a sequence).
 
 Two changes deserve special care because they can silently break users:
 
@@ -171,9 +187,26 @@ version: two test runs at the same time would rewrite each other's (#1569).
 - ``Tests`` also enables Qt's test mode (``QStandardPaths::setTestModeEnabled()``): the
   auto-saves that the tests write go to ``~/.qttest/...``, not to the user's ``Autosaves``
   directory (on Linux, the native ``QSettings`` also go to ``~/.qttest/config``).
-- The GUI tests (``gui.*``) and *UndoGroupHeadless* use a cache directory of the build tree,
+- The GUI tests (``gui.*``) and the headless tests (``headless.*``) use a cache directory of the build tree,
   and the driver scripts of ``Tests/gui`` (``run_*.py``) a temporary one, removed at the end,
   unless ``NATRON_DISK_CACHE_PATH`` is set.
+
+So ``ctest -j`` can run them in parallel, next to other test runs or a running Natron: the
+Linux CI job does (#1505). Only two ``ctest`` runs in the same build tree at the same time
+share ``<build>/Tests/tests-cache``.
+
+OSMesa renders
+~~~~~~~~~~~~~~
+
+``ShadertoyOSMesaTest.*`` (``Tests/ShadertoyOSMesa_Test.cpp``) renders fixed shaders with
+openfx-misc's Shadertoy on the CPU, through OSMesa (llvmpipe, and softpipe if it can be
+selected), and compares them with ``Tests/data/osmesa/*.pfm`` (largest difference 0.001). This
+is what tests an OSMesa, Mesa or LLVM upgrade of the packages. The tests are skipped without
+Shadertoy or with a Shadertoy built without OSMesa (as in ``ci.yml``), and fail instead with
+``NATRON_TESTS_REQUIRE_OSMESA=1``, which ``tools/jenkins/common.sh`` sets for the release
+builds. After an intended change of the renders (never to hide an OSMesa regression), write new
+ones with ``NATRON_TESTS_OSMESA_OUTPUT_DIR=<dir> Tests --gtest_filter='ShadertoyOSMesaTest.*'``,
+look at them, and copy them to ``Tests/data/osmesa/``.
 
 Debugging and profiling
 -----------------------
@@ -208,75 +241,107 @@ the consolidated list (several are referenced from the P0 leads in
 - **Logging.** Route diagnostics through ``Engine/Log`` (visible in the GUI
   ``LogWindow``) rather than raw ``std::cout`` so they appear in user bug
   reports (see :ref:`maint-subsystems`).
-- **Crashes in the field.** Usable Breakpad minidumps are the way to diagnose
-  the "random crash" tail; see the crash-reporting notes in
-  :ref:`maint-subsystems`.
+- **Crashes in the field.** Natron 2.6 has no crash reporter, so ask reporters
+  for a backtrace (debugger or system crash log); see the crash-reporting notes
+  in :ref:`maint-subsystems`.
 
-.. _maint-ci:
+.. _maint-changelog:
+
+CHANGELOG
+---------
+
+Pull requests don't edit ``CHANGELOG.md``: when several pull requests added
+their lines to it, every one of them conflicted with the others. Instead, the
+description of each pull request ends with a ``### CHANGELOG`` section that
+holds its lines, each under the heading of ``CHANGELOG.md`` it belongs to
+(for 2.6.0: ``New features``, ``Known issues``, ``Changes``, ``Plugins``),
+written either as ``Changes:`` or as ``#### Changes``. A pull request that
+users won't notice (refactoring, tests, CI, documentation only) says
+``none``::
+
+    ### CHANGELOG
+
+    Changes:
+    - Viewer: autocontrast works in the Matte display mode. #1735
+
+Start each line with the component it is about (``Python:``, ``Viewer:``,
+``Node graph:``, ``Roto/RotoPaint:``, ``Tracker:``, ``OpenFX:``,
+``Read/Write:``, ``Preferences:``, ``Build/packaging:``; a plug-in name under
+``Plugins``), and write it for users: what they see, not how the code changed.
+A line without a ``#NNN`` reference gets the number of its pull request. The
+plug-in repositories' pull requests (openfx-io, openfx-misc, openfx-arena,
+openfx-gmic) carry the same section, with ``Plugins:`` lines such as
+``- ReadFFmpeg: ... (openfx-io#NNN)``. In them, a bare ``#NNN`` is an issue of
+that repository and becomes ``openfx-io#NNN``: write a Natron reference as
+``Natron#NNN``. openfx-gmic's ``CHANGELOG.md`` and openfx-arena's
+``ChangeLog.md`` are updated from these lines when a pre-release is tagged;
+pull requests don't edit them. Pull requests opened against
+RB-2.7 only (Qt 6 work) are not collected: the script reads RB-2.6.
+
+``tools/utils/collect-changelog.py`` collects the lines of the pull requests
+merged since the last collection into ``CHANGELOG.md``, in one commit, every
+week and always before a pre-release tag. The recurring task is the open
+issue labelled ``changelog`` (`#1835
+<https://github.com/NatronGitHub/Natron/issues/1835>`_). Before you start:
+
+- The previous collection pull request must be merged: otherwise the new run
+  collects the same pull requests again, and the two pull requests conflict.
+- After a release, add the section of the next version (``## Version x.y.z``
+  with its ``###`` headings) at the top first: the script always writes to,
+  and regroups, the topmost version.
+
+The procedure, from an up-to-date RB-2.6 checkout with ``gh`` authenticated:
+
+1. ``git fetch origin && git switch -c changelog-collect-$(date +%F)
+   origin/RB-2.6``.
+2. Run the script without ``--write`` or ``--commit`` (a dry run, which prints
+   the diff)::
+
+       tools/utils/collect-changelog.py --extra-repo NatronGitHub/openfx-io \
+           --extra-repo NatronGitHub/openfx-misc \
+           --extra-repo NatronGitHub/openfx-arena \
+           --extra-repo NatronGitHub/openfx-gmic
+
+   The first run needs ``--since <the merge commit of #1836>``, the pull
+   request that started this process; the later runs start where the last
+   collection ended. The script reports, on the standard error, the pull
+   requests without a ``### CHANGELOG`` section, the lines under a heading
+   that the topmost version of ``CHANGELOG.md`` doesn't have, and the lines it
+   can't parse. Fix those pull request descriptions (``gh pr edit N
+   --body-file ...``) and run it again.
+3. Run the same command with ``--write``. The script adds the new lines to the
+   topmost version, grouped by component (in ``Plugins``, by bundle and
+   plug-in), and drops and reports the lines of pull requests that say
+   ``none`` or have an internal label; ``--help`` lists the options. It
+   refuses to run when ``CHANGELOG.md`` has uncommitted changes: a second
+   ``--write`` would add the lines again.
+4. **Editorial pass**, which can't be automated: a person rewrites (or reviews
+   a rewrite of) the topmost version for users. One entry
+   per user-visible change; related fixes merged into one line; internal items
+   removed (refactors, test-only, CI and documentation-only changes, follow-ups
+   of features that no release has shipped yet); every pull request and issue
+   reference kept.
+5. Run the same command with ``--commit``. It commits ``CHANGELOG.md`` as it
+   is, with the message saved by ``--write`` (``CHANGELOG: collect #a..#b``,
+   and one ``Merged-until:`` trailer per repository); it fetches and pushes
+   nothing.
+6. Push the branch and open a pull request whose ``### CHANGELOG`` section
+   says ``none``. Merge it with *Rebase and merge* (or a merge commit), not
+   *Squash and merge*, so that the commit keeps its message: the next run
+   starts after the merge times in its ``Merged-until:`` trailers, and stops
+   with an error if it finds none for Natron (``--since`` overrides them).
+
+The script's unit tests (``tools/utils/test_collect_changelog.py``, with
+fixtures in ``tools/utils/testdata/collect_changelog``) run in the Linux CI
+job: ``python3 -m unittest discover -s tools/utils -p 'test_*.py'``.
 
 Continuous integration
 ----------------------
 
-The CI runs on GitHub Actions, and is kept small on purpose: hosted runners,
-macOS ones above all, are scarce, and every related repository (openfx,
-openfx-misc, openfx-io, openfx-arena, openfx-gmic, …) follows the same rules.
-
-**Per pull request and per push** (``.github/workflows/ci.yml``, workflow
-*Tests*), there are three jobs, each building Natron with CMake and running the
-``Tests`` suite:
-
-- **Linux**: Ubuntu 24.04 with its Qt 5, PySide2 and Python 3.12. It also
-  checks that qmake and CMake build the same sources.
-- **Windows**: MSYS2 UCRT64, with the stock MSYS2 packages (Qt 5, PySide2
-  and MSYS2's Python).
-- **macOS**: macOS 15 arm64, the system (Xcode) clang and MacPorts libraries
-  (never Homebrew), with ``/opt/local`` restored from a cache. It starts only
-  after the Linux and Windows jobs have passed.
-
-Each job builds the Fast configuration (CMake Debug with ``-O1`` and no
-``-g``) per pull request and per push; the weekly, tag and manual runs build
-Debug and Release instead.
-
-The ``Tests`` suite includes the GUI tests (``Tests/gui``, ctest label ``gui``, see
-:ref:`guiTests`), which take a few seconds each. On Linux they run under Xvfb with Mesa
-(the job checks the GLX context first, see #536, and sets ``NATRON_GUI_TESTS=1``),
-interactive ones included (``NATRON_TEST_INTERACTIVE=1``), in the Fast (per pull request) and
-Release builds, not in the weekly Debug one (``ctest -LE gui``). The environment variable ``NATRON_GUI_TESTS=1`` enables them at run
-time; the CMake option ``NATRON_BUILD_GUI_TESTS`` registers them (on by default). In the other jobs, which don't set
-``NATRON_GUI_TESTS``, they are skipped (exit status 77), not failed; they can be enabled there
-once their runners are known to have an OpenGL context for the viewer.
-
-Linux and Windows must pass before a pull request is merged. The macOS job is
-informative: it is never a required check, so a pull request doesn't wait for
-it.
-
-The workflow also:
-
-- runs on pushes to ``master``, the ``RB-*`` branches and ``v*`` tags only, and
-  on pull requests against ``master`` and ``RB-*``, so that a change on a topic
-  branch is built once, through its pull request;
-- skips draft pull requests (marking one as ready starts the run);
-- ignores changes under ``Documentation/`` (``paths-ignore``): Read the Docs
-  builds the documentation;
-- cancels a pull request's previous run when it gets a new push
-  (``concurrency``), but never a run for a push to a branch or a tag;
-- runs with read-only ``permissions`` (``contents: read``).
-
-**Weekly** (Sunday 03:17 UTC), all three jobs build the default branch in
-Debug and Release; macOS runs without waiting for Linux and Windows. The weekly
-run is never skipped: every job uses rolling toolchains. Any branch can also be run by hand (``workflow_dispatch``). Other configurations (Qt 6, extra C++
-standards such as C++23, other compilers or OS versions) are meant to run
-weekly or by hand, never per pull request; none is set up yet.
-
-**Installers and packages are release artifacts.** They are built only by hand
-or for pre-release tags, never for pull requests: ``build_installer.yml``
-builds the Windows installer and ``build_pacman_repo.yml`` the Windows package
-repository, both uploaded as workflow artifacts. The macOS and Linux installers
-are built outside GitHub Actions: the macOS release builds with ``tools/tart``
-(in a macOS VM on a maintainer's Apple Silicon Mac), the Linux installers with
-the ``tools/jenkins`` scripts in the Rocky Linux 9 SDK Docker image (being
-adapted from ``tools/docker/natron-sdk-rockylinux8``, see `#1343
-<https://github.com/NatronGitHub/Natron/pull/1343>`_).
+Every pull request that is ready for review is built and tested on GitHub
+Actions (Linux, Windows, then macOS); the packages are built weekly, on
+demand and for tags. :doc:`github-builds` explains every workflow, and how to
+run one by hand.
 
 Where to start
 --------------
@@ -285,6 +350,8 @@ The project README grades starter tasks by difficulty. A reasonable on-ramp is:
 build Natron locally; fix a small, well-scoped bug labeled ``difficulty:easy``;
 then take on a ``difficulty:medium`` item. The :ref:`maint-issue-triage` chapter
 lists concrete good-first-issue candidates.
+
+.. _maint-building-manual:
 
 Building this manual
 --------------------

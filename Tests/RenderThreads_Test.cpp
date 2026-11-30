@@ -55,34 +55,16 @@
 #include "Engine/Project.h"
 
 #include "OfxTestPlugin.h"
+#include "TestUtils.h"
 
 NATRON_NAMESPACE_USING
 
-#ifndef NATRON_PLAYBACK_USES_THREAD_POOL
 namespace {
 // The frames reported by RenderEngine::frameRendered, from several render threads
 struct RenderedFrames
 {
     std::mutex mutex;
     std::set<int> frames;
-};
-
-// Disconnects at the end of the scope, also when an ASSERT returns early
-class ConnectionGuard
-{
-public:
-    explicit ConnectionGuard(const QMetaObject::Connection& c)
-        : _c(c)
-    {
-    }
-
-    ~ConnectionGuard()
-    {
-        QObject::disconnect(_c);
-    }
-
-private:
-    QMetaObject::Connection _c;
 };
 
 class RenderThreadsTest
@@ -131,7 +113,7 @@ protected:
     bool skipped()
     {
         if (!_source) {
-            NatronTestPlugin::reportSkipped(kNatronTestPluginParams);
+            NatronTestPlugin::reportMissing(kNatronTestPluginParams);
 
             return true;
         }
@@ -189,7 +171,7 @@ TEST_F(RenderThreadsTest, NoFrameIsDropped)
         // frameRendered is emitted by the render threads (free-for-all scheduling), and a connection
         // without a context object is direct: the slot runs in those threads, at the same time.
         std::shared_ptr<RenderedFrames> rendered = std::make_shared<RenderedFrames>();
-        ConnectionGuard c( QObject::connect( engine.get(), &RenderEngine::frameRendered, [rendered](int time, double) {
+        NatronTest::ConnectionGuard c( QObject::connect( engine.get(), &RenderEngine::frameRendered, [rendered](int time, double) {
             std::lock_guard<std::mutex> l(rendered->mutex);
             rendered->frames.insert(time);
         } ) );
@@ -227,4 +209,3 @@ TEST_F(RenderThreadsTest, AbortStopsTheRender)
         ASSERT_TRUE( waitForRenderEnd(30000) ) << "the render did not stop after the abort (iteration " << i << ")";
     }
 }
-#endif // ifndef NATRON_PLAYBACK_USES_THREAD_POOL

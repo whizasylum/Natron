@@ -25,7 +25,10 @@
 
 #include "EffectInstancePrivate.h"
 
+#include <algorithm> // find
 #include <cassert>
+#include <iterator> // next
+#include <list>
 #include <stdexcept>
 #include <sstream> // stringstream
 
@@ -379,6 +382,7 @@ EffectInstance::RenderArgs::RenderArgs()
     , lastFrame(0)
     , transformRedirections()
     , isDoingOpenGLRender(false)
+    , openGLInputTextureFailed(false)
 {
 }
 
@@ -399,6 +403,7 @@ EffectInstance::RenderArgs::RenderArgs(const RenderArgs & o)
     , lastFrame(o.lastFrame)
     , transformRedirections(o.transformRedirections)
     , isDoingOpenGLRender(o.isDoingOpenGLRender)
+    , openGLInputTextureFailed(o.openGLInputTextureFailed)
 {
 }
 
@@ -422,6 +427,7 @@ EffectInstance::RenderArgs::operator=(const RenderArgs & o)
     lastFrame = o.lastFrame;
     transformRedirections = o.transformRedirections;
     isDoingOpenGLRender = o.isDoingOpenGLRender;
+    openGLInputTextureFailed = o.openGLInputTextureFailed;
     //}
     return *this;
 }
@@ -444,8 +450,6 @@ EffectInstance::Implementation::Implementation(EffectInstance* publicInterface)
     , metadata()
     , runningClipPreferences(false)
     , overlaysViewport(0)
-    , attachedContextsMutex()
-    , attachedContexts()
     , mainInstance(0)
     , isDoingInstanceSafeRender(false)
     , renderClonesMutex()
@@ -474,8 +478,6 @@ EffectInstance::Implementation::Implementation(const Implementation& other)
 , metadata(other.metadata)
 , runningClipPreferences(other.runningClipPreferences)
 , overlaysViewport(other.overlaysViewport)
-, attachedContextsMutex()
-, attachedContexts()
 , mainInstance(other._publicInterface)
 , isDoingInstanceSafeRender(false)
 , renderClonesMutex()
@@ -573,6 +575,7 @@ EffectInstance::Implementation::runChangedParamCallback(KnobI* k,
     std::string script = ss.str();
     std::string err;
     std::string output;
+    Node::PythonCallbackScope callbackScope;
     if ( !NATRON_PYTHON_NAMESPACE::interpretPythonScript(script, &err, &output) ) {
         _publicInterface->getApp()->appendToScriptEditor( tr("Failed to execute onParamChanged callback: %1").arg( QString::fromUtf8( err.c_str() ) ).toStdString() );
     } else {
@@ -746,6 +749,7 @@ EffectInstance::Implementation::ScopedRenderArgs::ScopedRenderArgs(const EffectT
     tlsData->currentRenderArgs.firstFrame = firstFrame;
     tlsData->currentRenderArgs.lastFrame = lastFrame;
     tlsData->currentRenderArgs.isDoingOpenGLRender = isDoingOpenGLRender;
+    tlsData->currentRenderArgs.openGLInputTextureFailed = false;
 
     tlsData->currentRenderArgs.validArgs = true;
 }
@@ -763,6 +767,26 @@ EffectInstance::Implementation::ScopedRenderArgs::~ScopedRenderArgs()
     tlsData->currentRenderArgs.outputPlanes.clear();
     tlsData->currentRenderArgs.inputImages.clear();
     tlsData->currentRenderArgs.validArgs = false;
+}
+
+EffectInstance::Implementation::ScopedFrameArgs::ScopedFrameArgs(const EffectTLSDataPtr& tlsData,
+                                                                 const ParallelRenderArgsPtr& frameArgs)
+    : _tlsData(tlsData)
+    , _frameArgs(frameArgs)
+{
+    assert(_tlsData && _frameArgs);
+    _tlsData->frameArgs.push_back(_frameArgs);
+}
+
+EffectInstance::Implementation::ScopedFrameArgs::~ScopedFrameArgs()
+{
+    // The render args set on this thread after these are removed before them (ParallelRenderArgsSetter, ScopedFrameArgs)
+    std::list<ParallelRenderArgsPtr>& frameArgs = _tlsData->frameArgs;
+    assert( !frameArgs.empty() && (frameArgs.back() == _frameArgs) );
+    const std::list<ParallelRenderArgsPtr>::reverse_iterator found = std::find(frameArgs.rbegin(), frameArgs.rend(), _frameArgs);
+    if ( found != frameArgs.rend() ) {
+        frameArgs.erase( std::next(found).base() );
+    }
 }
 
 void

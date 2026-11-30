@@ -72,13 +72,11 @@ GCC_DIAG_ON(unused-parameter)
 
 #include "Engine/CacheSerialization.h"
 #include "Engine/CLArgs.h"
-#include "Engine/ExistenceCheckThread.h"
 #include "Engine/Format.h"
 #include "Engine/FrameEntry.h"
 #include "Engine/Image.h"
 #include "Engine/OfxDrawSuiteGL.h"
 #include "Engine/OfxHost.h"
-#include "Engine/OSGLContext.h"
 #include "Engine/ProcessHandler.h" // ProcessInputChannel
 #include "Engine/RectDSerialization.h"
 #include "Engine/RectISerialization.h"
@@ -261,7 +259,6 @@ AppManagerPrivate::AppManagerPrivate()
     , useThreadPool(true)
     , nThreadsMutex()
     , runningThreadsCount()
-    , lastProjectLoadedCreatedDuringRC2Or3(false)
     , destroying(false)
     , testMode(false)
     , commandLineArgsWideOriginal()
@@ -271,23 +268,13 @@ AppManagerPrivate::AppManagerPrivate()
     , nArgs(0)
     , mainModule(0)
     , mainThreadState(0)
-#ifdef NATRON_USE_BREAKPAD
-    , breakpadProcessExecutableFilePath()
-    , breakpadProcessPID(0)
-    , breakpadHandler()
-    , breakpadAliveThread()
-#endif
-#ifdef USE_NATRON_GIL
-    , natronPythonGIL(QMutex::Recursive)
-#endif
     , pluginsUseInputImageCopyToRender(false)
     , glRequirements()
     , glHasTextureFloat(false)
     , hasInitializedOpenGLFunctions(false)
     , openGLFunctionsMutex()
-    , onWayland(false)
+    , openGLFunctionLoader(nullptr)
     , renderingContextPool()
-    , openGLRenderers()
 {
     setMaxCacheFiles();
 
@@ -344,71 +331,6 @@ AppManagerPrivate::startDiskCachesInstanceFileToucher()
         }
     });
 }
-
-#ifdef NATRON_USE_BREAKPAD
-void
-AppManagerPrivate::initBreakpad(const QString& breakpadPipePath,
-                                const QString& breakpadComPipePath,
-                                int breakpad_client_fd)
-{
-    assert(!breakpadHandler);
-    createBreakpadHandler(breakpadPipePath, breakpad_client_fd);
-
-    /*
-       We check periodically that the crash reporter process is still alive. If the user killed it somehow, then we want
-       the Natron process to terminate
-     */
-    breakpadAliveThread = std::make_shared<ExistenceCheckerThread>(QString::fromUtf8(NATRON_NATRON_TO_BREAKPAD_EXISTENCE_CHECK),
-                                                                     QString::fromUtf8(NATRON_NATRON_TO_BREAKPAD_EXISTENCE_CHECK_ACK),
-                                                                     breakpadComPipePath);
-    QObject::connect( breakpadAliveThread.get(), SIGNAL(otherProcessUnreachable()), appPTR, SLOT(onCrashReporterNoLongerResponding()) );
-    breakpadAliveThread->start();
-}
-
-void
-AppManagerPrivate::createBreakpadHandler(const QString& breakpadPipePath,
-                                         int breakpad_client_fd)
-{
-    QString dumpPath = StandardPaths::writableLocation(StandardPaths::eStandardLocationTemp);
-
-    Q_UNUSED(breakpad_client_fd);
-    try {
-#if defined(Q_OS_DARWIN)
-        Q_UNUSED(breakpad_client_fd);
-        breakpadHandler = std::make_shared<google_breakpad::ExceptionHandler>( dumpPath.toStdString(),
-                                                                                 google_breakpad::ExceptionHandler::FilterCallback(NULL),
-                                                                                 google_breakpad::ExceptionHandler::MinidumpCallback(NULL) /*dmpcb*/,
-                                                                                 (void*)NULL,
-                                                                                 true,
-                                                                                 breakpadPipePath.toStdString().c_str() );
-#elif defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
-        Q_UNUSED(breakpadPipePath);
-        breakpadHandler = std::make_shared<google_breakpad::ExceptionHandler>( google_breakpad::MinidumpDescriptor( dumpPath.toStdString() ),
-                                                                                 google_breakpad::ExceptionHandler::FilterCallback(NULL),
-                                                                                 google_breakpad::ExceptionHandler::MinidumpCallback(NULL) /*dmpCb*/,
-                                                                                 (void*)NULL,
-                                                                                 true,
-                                                                                 breakpad_client_fd);
-#elif defined(Q_OS_WIN32)
-        Q_UNUSED(breakpad_client_fd);
-        breakpadHandler = std::make_shared<google_breakpad::ExceptionHandler>( dumpPath.toStdWString(),
-                                                                                 google_breakpad::ExceptionHandler::FilterCallback(NULL), //filter callback
-                                                                                 google_breakpad::ExceptionHandler::MinidumpCallback(NULL) /*dmpcb*/,
-                                                                                 (void*)NULL, //context
-                                                                                 google_breakpad::ExceptionHandler::HANDLER_ALL,
-                                                                                 MiniDumpNormal,
-                                                                                 breakpadPipePath.toStdWString().c_str(),
-                                                                                 (google_breakpad::CustomClientInfo*)NULL);
-#endif
-    } catch (const std::exception& e) {
-        qDebug() << e.what();
-
-        return;
-    }
-}
-
-#endif // NATRON_USE_BREAKPAD
-
 
 void
 AppManagerPrivate::initProcessInputChannel(const QString & mainProcessServerName)
@@ -507,38 +429,19 @@ template <typename T>
 void
 saveCache(Cache<T>* cache)
 {
-    if (!cache) {
-        return;
-    }
-
-    std::string cacheRestoreFilePath = cache->getRestoreFilePath();
-    FStreamsSupport::ofstream ofile;
-    FStreamsSupport::open(&ofile, cacheRestoreFilePath);
-
-    if (!ofile) {
-        std::cerr << "Failed to save cache to " << cacheRestoreFilePath.c_str() << std::endl;
-
-        return;
-    }
-
-
-    typename Cache<T>::CacheTOC toc;
-    cache->save(&toc);
-    unsigned int version = cache->cacheVersion();
-    try {
-        boost::archive::binary_oarchive oArchive(ofile);
-        oArchive << version;
-        oArchive << toc;
-    } catch (const std::exception & e) {
-        qDebug() << "Failed to serialize the cache table of contents:" << e.what();
+    if (cache) {
+        // Prints the error, if any: the previous restore file is kept
+        cache->writeRestoreFile();
     }
 }
 
 void
 AppManagerPrivate::saveCaches()
 {
-    // Every project save calls this, and two projects may be saved at the same time (#1590): they would write
-    // the same files. Two processes that share a cache directory still can.
+    // Every project save calls this, and two projects may be saved at the same time (#1590). Each restore file is
+    // replaced atomically (#1594, see Cache::writeRestoreFile()), so concurrent writers, in this process or in another
+    // one sharing the cache directory, never corrupt it: saveCachesMutex only keeps this process's saves from
+    // running (and clearing the in-memory portions of the caches) at the same time.
     static std::mutex saveCachesMutex;
     std::lock_guard<std::mutex> lock(saveCachesMutex);
 
@@ -562,35 +465,23 @@ restoreCache(AppManagerPrivate* p,
         return;
     }
     if ( p->checkForCacheDiskStructure( cache->getCachePath(), cache->isTileCache() ) ) {
-        std::string settingsFilePath = cache->getRestoreFilePath();
-        FStreamsSupport::ifstream ifile;
-        FStreamsSupport::open(&ifile, settingsFilePath);
-        if (!ifile) {
-            std::cerr << "Failure to open cache restore file at: " << settingsFilePath << std::endl;
-
-            return;
-        }
         typename Cache<T>::CacheTOC tableOfContents;
-        unsigned int cacheVersion = 0x1; //< default to 1 before NATRON_CACHE_VERSION was introduced
-        try {
-            boost::archive::binary_iarchive iArchive(ifile);
-            if (cache->cacheVersion() >= NATRON_CACHE_VERSION) {
-                iArchive >> cacheVersion;
-            }
-            //Only load caches with same version, otherwise wipe it!
-            if ( cacheVersion == cache->cacheVersion() ) {
-                iArchive >> tableOfContents;
-            } else {
-                p->cleanUpCacheDiskStructure( cache->getCachePath(), cache->isTileCache() );
-            }
-        } catch (const std::exception & e) {
-            qDebug() << "Exception when reading disk cache TOC:" << e.what();
+        switch ( cache->readRestoreFile(&tableOfContents) ) {
+        case eRestoreFileStatusRead:
+            break;
+        case eRestoreFileStatusNotOpened:
+            return;
+        case eRestoreFileStatusOtherVersion:
+            // Only load caches with the same version, otherwise wipe it!
+            p->cleanUpCacheDiskStructure( cache->getCachePath(), cache->isTileCache() );
+            break;
+        case eRestoreFileStatusUnreadable:
             p->cleanUpCacheDiskStructure( cache->getCachePath(), cache->isTileCache() );
 
             return;
         }
 
-        QFile restoreFile( QString::fromUtf8( settingsFilePath.c_str() ) );
+        QFile restoreFile( QString::fromUtf8( cache->getRestoreFilePath().c_str() ) );
         restoreFile.remove();
 
         cache->restore(tableOfContents);
@@ -777,193 +668,32 @@ AppManagerPrivate::setMaxCacheFiles()
     maxCacheFiles = hardMax * 0.9;
 }
 
-#ifdef DEBUG
+#if defined(GLAD_DEBUG) && defined(GL_TRACE_CALLS)
 // logs every gl call to the console
 static void
-pre_gl_call(const char */*name*/,
+pre_gl_call(const char *name,
             void */*funcptr*/,
-            int /*len_args*/,
+            int len_args,
             ...)
 {
-#ifdef GL_TRACE_CALLS
     printf("Calling: %s (%d arguments)\n", name, len_args);
-#endif
 }
 
-// logs every gl call to the console
+// logs every gl error to the console
 static void
 post_gl_call(const char *name,
              void */*funcptr*/,
              int /*len_args*/,
              ...)
 {
-#ifdef GL_TRACE_CALLS
-    GLenum error_code;
-    error_code = glad_glGetError();
+    const GLenum error_code = glad_glGetError();
 
     if (error_code != GL_NO_ERROR) {
-        fprintf(stderr, "ERROR %d(%s) in %s\n", error_code, gluErrorString(error_code), name);
+        fprintf(stderr, "ERROR %d(%s) in %s\n", error_code, glErrorString(error_code), name);
     }
-#endif
 }
 
-#endif // debug
-
-#if defined(__NATRON_LINUX__) && defined(__NATRON_WAYLAND__)
-// Does dir contain a Qt Wayland platform plug-in?
-static bool
-hasQtWaylandPlugin(const QString& dir)
-{
-    return !QDir(dir).entryList(QStringList( QString::fromUtf8("libqwayland*") ), QDir::Files).isEmpty();
-}
-
-// Guess whether Qt will use its Wayland platform plugin. This has to be known before
-// the QApplication is created (see AppManager::loadFromArgs()), so this follows the
-// rules of QGuiApplicationPrivate::createPlatformIntegration() in Qt 5.15 and Qt 6.
-// When Qt runs on XWayland (the xcb platform), WAYLAND_DISPLAY is usually set too,
-// but the off-screen OpenGL context must then use GLX, not Wayland/EGL (issue #1001).
-static bool
-qtPlatformIsWayland(int argc,
-                    char* const* argv)
-{
-    if ( !qEnvironmentVariableIsSet("WAYLAND_DISPLAY") ) {
-        return false;
-    }
-    if ( !qEnvironmentVariableIsSet("DISPLAY") ) {
-        // No X11 server (not even XWayland): xcb can't work.
-        return true;
-    }
-
-    // An explicit choice: the -platform command-line option, else QT_QPA_PLATFORM.
-    // It may be a list of platforms to try ("wayland;xcb"), each with options ("xcb:foo").
-    QByteArray platformName = qgetenv("QT_QPA_PLATFORM");
-    // Extra directory searched for platform plug-ins: -platformpluginpath, else QT_QPA_PLATFORM_PLUGIN_PATH.
-    QString platformPluginPath = QString::fromLocal8Bit( qgetenv("QT_QPA_PLATFORM_PLUGIN_PATH") );
-    for (int i = 1; i < argc; ++i) {
-        const char* arg = argv[i];
-        if (!arg || arg[0] != '-') {
-            continue;
-        }
-        if (arg[1] == '-') { // startsWith("--")
-            ++arg;
-        }
-        if ( (std::strcmp(arg, "-platform") == 0) && (i + 1 < argc) && argv[i + 1] ) {
-            ++i;
-            platformName = argv[i];
-        } else if ( (std::strcmp(arg, "-platformpluginpath") == 0) && (i + 1 < argc) && argv[i + 1] ) {
-            ++i;
-            platformPluginPath = QString::fromLocal8Bit(argv[i]);
-        }
-    }
-    bool wayland;
-    if ( !platformName.isEmpty() ) {
-        wayland = platformName.trimmed().toLower().startsWith("wayland");
-    } else {
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-        // Qt 6 tries Wayland first when WAYLAND_DISPLAY is set.
-        wayland = true;
-#else
-        // Qt 5 uses xcb unless XDG_SESSION_TYPE is "wayland", which it ignores on GNOME.
-        wayland = false;
-        if (qgetenv("XDG_SESSION_TYPE") == "wayland") {
-            const QByteArray currentDesktop = qgetenv("XDG_CURRENT_DESKTOP").toLower();
-            const QByteArray sessionDesktop = qgetenv("XDG_SESSION_DESKTOP").toLower();
-            wayland = !currentDesktop.contains("gnome") && !sessionDesktop.contains("gnome");
-        }
-#endif
-    }
-    if (!wayland) {
-        return false;
-    }
-
-    // Qt falls back to xcb if it has no Wayland platform plugin (official Natron builds
-    // only ship the xcb plugin).
-    // Limitation: plug-in directories set in a qt.conf file ("Plugins=") are not seen here.
-    if ( !platformPluginPath.isEmpty() && hasQtWaylandPlugin(platformPluginPath) ) {
-        return true;
-    }
-    // Once the application exists, Qt also searches the executable's directory
-    // (<appdir>/platforms), which QCoreApplication::libraryPaths() can't report yet.
-    if ( (argc > 0) && argv[0] ) {
-        const QString appDir = QString::fromUtf8( ProcInfo::applicationDirPath(argv[0]).c_str() );
-        if ( !appDir.isEmpty() && hasQtWaylandPlugin( appDir + QString::fromUtf8("/platforms") ) ) {
-            return true;
-        }
-    }
-    const QStringList paths = QCoreApplication::libraryPaths();
-    for (QStringList::const_iterator it = paths.begin(); it != paths.end(); ++it) {
-        if ( hasQtWaylandPlugin( *it + QString::fromUtf8("/platforms") ) ) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-#endif // __NATRON_LINUX__ && __NATRON_WAYLAND__
-
-void
-AppManagerPrivate::initGLAPISpecific()
-{
-#if defined(__NATRON_LINUX__) && !defined(__NATRON_WAYLAND__)
-    // Built without Wayland support (e.g. qmake builds): always use X11 (GLX).
-    onWayland = false;
-#elif defined(__NATRON_LINUX__)
-    // Use the Wayland (EGL) off-screen context only if Qt itself runs on Wayland.
-    // The headless NatronRenderer has no Qt platform, so it uses Wayland whenever
-    // WAYLAND_DISPLAY is set (and falls back to GLX if that fails, see fallBackToGLX()).
-    // NATRON_DISABLE_WAYLAND forces X11 (GLX) in all cases.
-    if ( qEnvironmentVariableIsSet("NATRON_DISABLE_WAYLAND") ) {
-        onWayland = false;
-    } else if ( appPTR->isBackground() ) {
-        onWayland = qEnvironmentVariableIsSet("WAYLAND_DISPLAY");
-    } else {
-        onWayland = qtPlatformIsWayland( nArgs, commandLineArgsUtf8.empty() ? nullptr : &commandLineArgsUtf8.front() );
-    }
-#endif
-#ifdef Q_OS_WIN32
-    // scoped_ptr
-    wglInfo.reset(new OSGLContext_wgl_data);
-    OSGLContext_win::initWGLData( wglInfo.get() );
-#elif defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
-    // scoped_ptr
-    if (onWayland) {
-        eglInfo.reset(new OSGLContext_egl_data);
-        OSGLContext_wayland::initEGLData( eglInfo.get() );
-    } else {
-        glxInfo.reset(new OSGLContext_glx_data);
-        OSGLContext_x11::initGLXData( glxInfo.get() );
-    }
-#endif // Q_OS_WIN32
-}
-
-bool
-AppManagerPrivate::fallBackToGLX(const char* reason)
-{
-#if defined(__NATRON_LINUX__)
-    // Wayland/EGL may fail (e.g. no EGL config with EGL_WINDOW_BIT, issue #1001) where
-    // X11/GLX through XWayland works. Retry with GLX, but only if there is an X11 display.
-    if ( !onWayland || !qEnvironmentVariableIsSet("DISPLAY") ) {
-        return false;
-    }
-    std::cerr << "Wayland/EGL OpenGL context failed (" << reason << "), retrying with X11/GLX." << std::endl;
-    // No OSGLContext_wayland was created, so nothing else refers to the EGL display.
-    // Terminate it, but keep libEGL loaded until tearDownGL(): unloading it while
-    // libGL gets loaded may upset a shared GL dispatch library (glvnd).
-    if (eglInfo) {
-        OSGLContext_wayland::destroyEGLData( eglInfo.get(), false /*unloadLibrary*/ );
-    }
-    onWayland = false;
-    glxInfo.reset(new OSGLContext_glx_data);
-    OSGLContext_x11::initGLXData( glxInfo.get() );
-
-    return true;
-#else
-    Q_UNUSED(reason);
-
-    return false;
-#endif
-}
+#endif // GLAD_DEBUG && GL_TRACE_CALLS
 
 extern "C" {
 extern int GLAD_GL_ARB_vertex_buffer_object;
@@ -1091,18 +821,17 @@ AppManagerPrivate::addOpenGLRequirementsString(QString& str, OpenGLRequirementsT
             str += QLatin1Char('\n');
             str += tr("%1 requires at least OpenGL %2.%3 with the following extensions to perform OpenGL rendering:").arg(QLatin1String(NATRON_APPLICATION_NAME)).arg(NATRON_OPENGL_VERSION_REQUIRED_MAJOR).arg(NATRON_OPENGL_VERSION_REQUIRED_MINOR);
             str += QLatin1Char('\n');
-            str += QString::fromUtf8("GL_ARB_vertex_buffer_object <br /> GL_ARB_pixel_buffer_object <br /> GL_ARB_vertex_array_object or GL_APPLE_vertex_array_object <br /> GL_ARB_framebuffer_object or GL_EXT_framebuffer_object <br /> GL_ARB_texture_float");
+            str += QString::fromUtf8("GL_ARB_framebuffer_object or GL_EXT_framebuffer_object <br /> GL_ARB_texture_float");
             str += QLatin1Char('\n');
             break;
         }
     }
-    std::list<OpenGLRendererInfo> openGLRenderers;
-    OSGLContext::getGPUInfos(openGLRenderers);
+    const std::vector<OpenGLRendererInfo>& openGLRenderers = appPTR->getOpenGLRenderers();
     if ( !openGLRenderers.empty() ) {
         str += QLatin1Char('\n');
         str += tr("Available OpenGL renderers:");
         str += QLatin1Char('\n');
-        for (std::list<OpenGLRendererInfo>::iterator it = openGLRenderers.begin(); it != openGLRenderers.end(); ++it) {
+        for (std::vector<OpenGLRendererInfo>::const_iterator it = openGLRenderers.begin(); it != openGLRenderers.end(); ++it) {
             str += (tr("Vendor:") + QString::fromUtf8(" ") + QString::fromUtf8( it->vendorName.c_str() ) +
                     QLatin1Char('\n') +
                     tr("Renderer:") + QString::fromUtf8(" ") + QString::fromUtf8( it->rendererName.c_str() ) +
@@ -1117,29 +846,20 @@ AppManagerPrivate::addOpenGLRequirementsString(QString& str, OpenGLRequirementsT
 }
 
 void
-AppManagerPrivate::initGl(bool checkRenderingReq)
+AppManagerPrivate::initGl()
 {
     // Private should not lock
     assert( !openGLFunctionsMutex.tryLock() );
+#ifdef DEBUG
+    // no trapped floating point exception in the OpenGL driver
+    boost_adaptbx::floating_point::no_exception_trapping noTrap;
+#endif
 
     hasInitializedOpenGLFunctions = true;
 
-#ifdef __NATRON_LINUX__
-    bool glLoaded = false;
-    const OSGLContext_egl_data* eglInfo = nullptr;
-
-    if (appPTR->isOnWayland()) {
-        eglInfo = appPTR->getEGLData();
-    }
-
-    if (eglInfo && eglInfo->getProcAddress) {
-        glLoaded = gladLoadGLLoader(eglInfo->getProcAddress);
-    } else {
-        glLoaded = gladLoadGL();
-    }
-#else
-    bool glLoaded = gladLoadGL();
-#endif
+    // glad's functions are the viewer's: those of the current context, a context of Qt's (QOpenGLContext), with Qt's
+    // loader. The renders never use them: their contexts are HostSupport's, with HostSupport's loader (#1984).
+    const bool glLoaded = openGLFunctionLoader ? gladLoadGLLoader(openGLFunctionLoader) : gladLoadGL();
 
 #ifdef GLAD_DEBUG
     if (glLoaded) {
@@ -1300,11 +1020,6 @@ AppManagerPrivate::initGl(bool checkRenderingReq)
     OpenGLRequirementsData& viewerReq = glRequirements[eOpenGLRequirementsTypeViewer];
     viewerReq.hasRequirements = true;
 
-    OpenGLRequirementsData& renderingReq = glRequirements[eOpenGLRequirementsTypeRendering];
-    if (checkRenderingReq) {
-        renderingReq.hasRequirements = true;
-    }
-
 
     if (!GLAD_GL_ARB_texture_float) {
         glHasTextureFloat = false;
@@ -1322,55 +1037,39 @@ AppManagerPrivate::initGl(bool checkRenderingReq)
         viewerReq.error = tr("Failed to load OpenGL.");
         addOpenGLRequirementsString(viewerReq.error, eOpenGLRequirementsTypeViewer);
         viewerReq.hasRequirements = false;
-        renderingReq.hasRequirements = false;
 #ifdef DEBUG
         std::cerr << viewerReq.error.toStdString() << std::endl;
 #endif
 
         return;
     }
-
-    if (checkRenderingReq) {
-        if (!GLAD_GL_ARB_texture_float ||
-            (!GLAD_GL_ARB_framebuffer_object && !GLAD_GL_EXT_framebuffer_object) ||
-            (!GLAD_GL_ARB_vertex_array_object && !GLAD_GL_APPLE_vertex_array_object))
-        {
-            renderingReq.error += QLatin1String("<p>");
-            renderingReq.error += tr("Failed to load OpenGL.");
-            addOpenGLRequirementsString(renderingReq.error, eOpenGLRequirementsTypeRendering);
-
-
-            renderingReq.hasRequirements = false;
-        } else {
-            renderingReq.hasRequirements = true;
-        }
-    }
     // OpenGL is now read to be used! just include "Global/GLIncludes.h"
+}
+
+void
+AppManagerPrivate::probeOpenGLRendering()
+{
+    OpenGLRequirementsData& renderingReq = glRequirements[eOpenGLRequirementsTypeRendering];
+    std::string error;
+    // the renderers without OpenGL 2.0, framebuffer objects or float textures are not listed
+    const bool ok = renderingContextPool->probe(&error);
+    renderingReq.hasRequirements = ok;
+    if (!ok) {
+        renderingReq.error = tr("Failed to load OpenGL.");
+        if ( !error.empty() ) {
+            renderingReq.error += QLatin1Char(' ') + QString::fromUtf8( error.c_str() );
+        }
+        addOpenGLRequirementsString(renderingReq.error, eOpenGLRequirementsTypeRendering);
+        qDebug() << "OpenGL rendering is disabled:" << renderingReq.error;
+    }
 }
 
 void
 AppManagerPrivate::tearDownGL()
 {
-#ifdef DEBUG
-    // no trapped floating point exception in the OpenGL driver (e.g. Mesa's llvmpipe): this runs after the
-    // event loop, where main() traps them in debug builds
-    boost_adaptbx::floating_point::no_exception_trapping noTrap;
-#endif
-    // Kill all rendering context
+    // the contexts of the renders (no instance is attached to them any more); the pool masks the floating-point
+    // exceptions of the drivers
     renderingContextPool.reset();
-
-#ifdef Q_OS_WIN32
-    if (wglInfo) {
-        OSGLContext_win::destroyWGLData( wglInfo.get() );
-    }
-#elif defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
-    if (eglInfo) {
-        OSGLContext_wayland::destroyEGLData( eglInfo.get() );
-    }
-    if (glxInfo) {
-        OSGLContext_x11::destroyGLXData( glxInfo.get() );
-    }
-#endif
 }
 
 void

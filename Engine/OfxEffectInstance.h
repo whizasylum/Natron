@@ -80,9 +80,11 @@ public:
                                           int versionMajor, int versionMinor,
                                           const std::string & pluginLabel,
                                           const std::string & grouping) WARN_UNUSED_RETURN;
-    static std::string makePluginLabel(const std::string & shortLabel,
-                                       const std::string & label,
-                                       const std::string & longLabel) WARN_UNUSED_RETURN;
+    // the label Natron shows for the plug-in pluginIdentifier, whose effect descriptor is effect: its label, else
+    // its short label, else its long label, a label equal to pluginIdentifier counting as unset (HostSupport's
+    // default); pluginIdentifier if the plug-in set none
+    static std::string makePluginLabel(const std::string & pluginIdentifier,
+                                       const OFX::Host::ImageEffect::Base & effect) WARN_UNUSED_RETURN;
 };
 
 struct OfxEffectInstancePrivate;
@@ -252,7 +254,7 @@ public:
                                            bool draftMode,
                                            ViewIdx view,
                                            bool isOpenGLRender,
-                                           const EffectInstance::OpenGLContextEffectDataPtr& glContextData) OVERRIDE FINAL WARN_UNUSED_RETURN;
+                                           void* glContextData) OVERRIDE FINAL WARN_UNUSED_RETURN;
     virtual StatusEnum endSequenceRender(double first,
                                          double last,
                                          double step,
@@ -263,24 +265,26 @@ public:
                                          bool draftMode,
                                          ViewIdx view,
                                          bool isOpenGLRender,
-                                         const EffectInstance::OpenGLContextEffectDataPtr& glContextData) OVERRIDE FINAL WARN_UNUSED_RETURN;
+                                         void* glContextData) OVERRIDE FINAL WARN_UNUSED_RETURN;
     virtual void addAcceptedComponents(int inputNb, std::list<ImagePlaneDesc>* comps) OVERRIDE FINAL;
     virtual void addSupportedBitDepth(std::list<ImageBitDepthEnum>* depths) const OVERRIDE FINAL;
     virtual SequentialPreferenceEnum getSequentialPreference() const OVERRIDE FINAL WARN_UNUSED_RETURN;
     virtual StatusEnum getPreferredMetadata(NodeMetadata& metadata) OVERRIDE FINAL;
     virtual void onMetadataRefreshed(const NodeMetadata& metadata) OVERRIDE FINAL;
-    virtual void getComponentsNeededAndProduced(double time, ViewIdx view,
-                                                EffectInstance::ComponentsNeededMap* comps,
-                                                double* passThroughTime,
-                                                int* passThroughView,
-                                                int* passThroughInput) OVERRIDE;
+    virtual ComponentsNeededStatusEnum getComponentsNeededAndProduced(double time, ViewIdx view,
+                                                                      EffectInstance::ComponentsNeededMap* comps,
+                                                                      double* passThroughTime,
+                                                                      int* passThroughView,
+                                                                      int* passThroughInput) OVERRIDE WARN_UNUSED_RETURN;
     virtual bool isMultiPlanar() const OVERRIDE FINAL WARN_UNUSED_RETURN;
     virtual EffectInstance::PassThroughEnum isPassThroughForNonRenderedPlanes() const OVERRIDE FINAL WARN_UNUSED_RETURN;
     virtual bool isViewAware() const OVERRIDE FINAL WARN_UNUSED_RETURN;
     virtual EffectInstance::ViewInvarianceLevel isViewInvariant() const OVERRIDE FINAL WARN_UNUSED_RETURN;
     virtual bool supportsConcurrentOpenGLRenders() const OVERRIDE FINAL WARN_UNUSED_RETURN;
-    virtual StatusEnum attachOpenGLContext(OpenGLContextEffectDataPtr* data) OVERRIDE FINAL WARN_UNUSED_RETURN;
-    virtual StatusEnum dettachOpenGLContext(const OpenGLContextEffectDataPtr& data) OVERRIDE FINAL;
+    virtual void setSupportsConcurrentOpenGLRenders() OVERRIDE FINAL;
+    virtual OFX::Host::OpenGL::Attachment* getOpenGLAttachment() OVERRIDE FINAL;
+    virtual const OFX::Host::OpenGL::Context* getAttachedOpenGLContext() const OVERRIDE FINAL;
+    virtual void dettachAllOpenGLContexts() OVERRIDE FINAL;
     virtual EffectInstancePtr createRenderClone() OVERRIDE FINAL WARN_UNUSED_RETURN;
     virtual void onInteractViewportSelectionCleared(KeyboardModifiers modifiers) OVERRIDE FINAL;
     virtual void onInteractViewportSelectionUpdated(const RectD& rectangle, bool onRelease, KeyboardModifiers modifiers) OVERRIDE FINAL;
@@ -299,6 +303,7 @@ public:
     virtual bool isHostMixingEnabled() const OVERRIDE FINAL WARN_UNUSED_RETURN;
 
     /********OVERRIDDEN FROM EFFECT INSTANCE: END*************/
+    // the clip of an input, or NULL if the effect has no input inputNo (#1826)
     OfxClipInstance* getClipCorrespondingToInput(int inputNo) const;
     /**
      * @brief While an object of this class exists (main thread), a second active instance of a

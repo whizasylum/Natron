@@ -22,12 +22,14 @@ Functions
 - def :meth:`getDerivativeAtTime<NatronEngine.AnimatedParam.getDerivativeAtTime>` (time[, dimension=0])
 - def :meth:`getExpression<NatronEngine.AnimatedParam.getExpression>` (dimension)
 - def :meth:`getIntegrateFromTimeToTime<NatronEngine.AnimatedParam.getIntegrateFromTimeToTime>` (time1, time2[, dimension=0])
+- def :meth:`getInterpolationAtTime<NatronEngine.AnimatedParam.getInterpolationAtTime>` (time[, dimension=0])
 - def :meth:`getIsAnimated<NatronEngine.AnimatedParam.getIsAnimated>` ([dimension=0])
 - def :meth:`getKeyIndex<NatronEngine.AnimatedParam.getKeyIndex>` (time[, dimension=0])
 - def :meth:`getKeyTime<NatronEngine.AnimatedParam.getKeyTime>` (index, dimension)
 - def :meth:`getNumKeys<NatronEngine.AnimatedParam.getNumKeys>` ([dimension=0])
 - def :meth:`removeAnimation<NatronEngine.AnimatedParam.removeAnimation>` ([dimension=0])
 - def :meth:`setExpression<NatronEngine.AnimatedParam.setExpression>` (expr, hasRetVariable[, dimension=0])
+- def :meth:`setDerivativesAtTime<NatronEngine.AnimatedParam.setDerivativesAtTime>` (time, left, right[, dimension=0])
 - def :meth:`setInterpolationAtTime<NatronEngine.AnimatedParam.setInterpolationAtTime>` (time, interpolation[, dimension=0])
 
 .. _details:
@@ -115,6 +117,26 @@ Note that if this parameter has an expression, the return value is irrelevant.
 
 
 
+.. method:: AnimatedParam.getInterpolationAtTime(time[, dimension=0])
+
+    :param time: :class:`float`
+    :param dimension: :class:`int`
+    :rtype: :class:`KeyframeTypeEnum<NatronEngine.Natron.KeyframeTypeEnum>`
+
+Returns the interpolation of the keyframe at the given *time* on the animation curve of the
+given *dimension*, as set by :func:`setInterpolationAtTime()<NatronEngine.AnimatedParam.setInterpolationAtTime>`.
+If there is no keyframe at that *time*, or the *dimension* does not exist, this method returns
+``NatronEngine.Natron.KeyframeTypeEnum.eKeyframeTypeNone``.
+
+.. versionadded:: 2.6
+
+
+Example::
+
+    if app1.Blur2.size.getInterpolationAtTime(56) == NatronEngine.Natron.KeyframeTypeEnum.eKeyframeTypeConstant:
+        print("constant")
+
+
 .. method:: AnimatedParam.getIsAnimated([dimension=0])
 
 
@@ -193,6 +215,24 @@ Returns True on success. If the expression is invalid (a syntax error, an unknow
 or an exception when it is evaluated at the current frame), it is not set, and the previous
 expression of that *dimension* is removed: the method prints the error (in the Script Editor
 of the GUI, on the standard output of NatronRenderer) and returns False. Check the returned value.
+
+.. method:: AnimatedParam.setDerivativesAtTime(time, left, right[, dimension=0])
+
+    :param time: :class:`float`
+    :param left: :class:`float`
+    :param right: :class:`float`
+    :param dimension: :class:`int`
+    :rtype: :class:`bool`
+
+Sets the derivatives (the slopes of the tangents, in value units per frame) of the animation
+curve of the given *dimension* on each side of the keyframe at *time*: *left* before it, *right*
+after it. The keyframe becomes free (*eKeyframeTypeFree*), as when its tangents are moved in the
+Curve Editor: Natron no longer computes its derivatives when the curve changes.
+If the parameter is not animated or has no keyframe at *time*, if *dimension* doesn't exist, or if the parameter isn't a
+floating-point one (:doc:`DoubleParam`, :doc:`ColorParam`...: the curves of the other parameters are
+constant between keyframes), this method returns False.
+
+.. versionadded:: 2.6
 
 .. method:: AnimatedParam.setInterpolationAtTime(time, interpolation[, dimension=0])
 

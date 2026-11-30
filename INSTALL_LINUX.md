@@ -60,7 +60,7 @@ include/scripts/build-Linux-sdk.sh
 
 It puts build logs and the list of files installed by each package in the directory `/opt/Natron-sdk/var/log/Natron-Linux-<arch>-SDK`, where `<arch>` is `x86_64` or `aarch64`.
 
-The official Linux binaries are built with the Rocky Linux 9 SDK (`ROCKY=9`). It uses GCC 14 from `gcc-toolset-14`, Python 3.11, Qt 5.15.19, PySide2/Shiboken2 5.15.19 (built from source with EPEL's libclang 19), and librsvg 2.58 (built with Rust from `rust-toolset`). It doesn't build the Qt installer framework: the Linux releases are portable archives. The Rocky Linux 8 SDK (`ROCKY=8`) is the same, except for libclang 18 and librsvg 2.40. Both build natively on x86_64 and aarch64: the Docker image is built by `[ROCKY=8] tools/docker/natron-sdk-rockylinux/build.sh [amd64|arm64]` (see `tools/docker/README.md`). The `Linux packages` GitHub workflow (`.github/workflows/linux_packages.yml`) builds the Rocky Linux 9 image for both architectures, publishes it as `ghcr.io/natrongithub/natron-sdk-rockylinux9`, and builds and tests the portable archives in it.
+The official Linux binaries are built with the Rocky Linux 9 SDK (`ROCKY=9`). It uses GCC 14 from `gcc-toolset-14`, Python 3.11, Qt 5.15.19, PySide2/Shiboken2 5.15.19 (built from source with EPEL's libclang 19), and librsvg 2.58 (built with Rust from `rust-toolset`). It doesn't build the Qt installer framework: the Linux releases are portable archives. It builds natively on x86_64 and aarch64: the Docker image is built by `tools/docker/natron-sdk-rockylinux/build.sh [amd64|arm64]` (see `tools/docker/README.md`). The `Linux packages` GitHub workflow (`.github/workflows/linux_packages.yml`) builds the Rocky Linux 9 image for both architectures, publishes it as `ghcr.io/natrongithub/natron-sdk-rockylinux9`, and builds and tests the portable archives in it.
 
 Some packages have Natron-specific patches (in `tools/jenkins/include/patches`). Take a look at the SDK script to see which patches are applied to each packages, and what configuration options are used.
 
@@ -76,12 +76,12 @@ The official Linux binaries are built on Rocky Linux 9 with the Natron SDK. They
 - libstdc++ and libgcc_s from GCC 11 or later. On Rocky Linux 9 these are the system ones. Natron is compiled with a newer GCC, from `gcc-toolset`, but the libstdc++ symbols that are newer than GCC 11 are linked statically, from `libstdc++_nonshared.a`, so the binaries only need the system libstdc++.
 - libgomp (OpenMP runtime), from GCC 11 or later. It is a separate package (`libgomp` on RHEL/Rocky, `libgomp1` on Debian/Ubuntu). Most systems have it, but minimal images such as `rockylinux:9-minimal` don't.
 - libGL from GLVND (libGL, libEGL, libGLX, libGLdispatch, libOpenGL), and an OpenGL driver.
-- The X11 client libraries, at least as recent as those of Rocky Linux 9.0 (libX11 1.7.0, libxcb 1.13.1, libxkbcommon 1.0.3): libX11, libX11-xcb, libXext, libXrender, libXau, libXdmcp and the other libX\* libraries, libxcb and its extensions, the xcb-util libraries (libxcb-icccm, libxcb-image, libxcb-keysyms, libxcb-render-util), libSM, libICE, libxkbcommon and libxkbcommon-x11. Qt's X11 platform plug-in (`libqxcb.so`) needs them.
+- The X11 client libraries, at least as recent as those of Rocky Linux 9.0 (libX11 1.7.0, libxcb 1.13.1): libX11, libX11-xcb, libXext, libXrender, libXau, libXdmcp and the other libX\* libraries, the core libxcb (libxcb.so.1), libSM and libICE. Qt's X11 platform plug-in (`libqxcb.so`) needs them. As in the [AppImage excludelist](https://github.com/AppImageCommunity/pkg2appimage/blob/master/excludelist), libX11, libX11-xcb and libxcb must be the system's: a bundled libX11 needs symbols of the matching libxcb, libX11-xcb must match libX11, and the system's Mesa needs symbols of its own libxcb. The other xcb libraries that Qt needs are bundled, from Rocky Linux 9, with their MIT/X11 licences in `docs/licenses/`: the libxcb extension libraries (glx, randr, render, shape, shm, sync, xfixes, xinerama, xinput, xkb), the xcb-util libraries (libxcb-util, libxcb-icccm, libxcb-image, libxcb-keysyms, libxcb-render-util), libxkbcommon and libxkbcommon-x11, since a desktop doesn't always have them all (#2024). libxkbcommon reads the system's keyboard layouts from `/usr/share/X11/xkb`.
 - ALSA (libasound), for Qt Multimedia.
 
 Other libraries are not required, but they are never bundled either: when the system has them, they are used from the system, because they must match its drivers or services. A headless render node doesn't need them:
 
-- the rest of GLVND (libGLESv1_CM, libGLESv2), libdrm and libdrm\_\*, and Mesa's libgbm and libglapi: the system's OpenGL drivers use them, and an older bundled copy would break those drivers;
+- the rest of GLVND (libGLESv1_CM, libGLESv2), libdrm and libdrm\_\*, Mesa's libgbm and libglapi, and libxcb-dri2 and libxcb-dri3: the system's OpenGL drivers use them, and an older bundled copy would break those drivers;
 - systemd's libudev (it reads the running udev's database, whose format follows the system's udev) and libselinux;
 - the GPU drivers' libraries: libcuda, NVIDIA's libnvidia-\* and libnvcuvid, and the OpenCL vendor drivers (ICDs: libamdocl\*, libigdrcl, libintelocl, libMesaOpenCL, libRusticlOpenCL, libpocl). The OpenCL ICD loader only opens the ICDs listed in `/etc/OpenCL/vendors/*.icd`, so a bundled copy would never be used. The ICD loader itself, libOpenCL.so.1 (ocl-icd or the Khronos OpenCL-ICD-Loader), is not in this list, since a default EL9 or Ubuntu install doesn't have it: it is bundled when a bundled file needs it (none does today).
 
@@ -89,7 +89,7 @@ These are the system libraries of openfx's `Support/include/linuxCheckBundle.sh`
 
 Everything else comes from the SDK and is bundled. In particular, Python's `crypt` module (deprecated since Python 3.11) is not included: it needs libcrypt.so.2, which Debian and Ubuntu don't have. libva (VA-API) is neither bundled nor needed: the SDK image has no libva-devel, so the SDK's FFmpeg is built without VA-API (and `checkBundle` would fail if a bundled file needed the system's libva). A bundled libva would only find the VA-API drivers at the paths of the distribution it was built on.
 
-`tools/jenkins/build-Linux-installer.sh` checks this (`checkBundle`, on the portable tree and on the installer packages). It fails if:
+`tools/jenkins/build-Linux-installer.sh` checks this (`checkBundle`, on the portable tree). It fails if:
 - the directory doesn't exist or contains no ELF file;
 - one of the system libraries above is bundled;
 - an ELF file needs (DT_NEEDED) a library that is neither bundled nor one of the system libraries above;
@@ -229,7 +229,7 @@ Natron's nodes are contained in separate repositories. To use the default nodes,
 - [NatronGitHub/openfx-io](https://github.com/NatronGitHub/openfx-io)
 
 
-You'll find installation instructions in the README of both these repositories. Both openfx-misc and openfx-io have submodules as well.
+You'll find installation instructions in the README of both these repositories. Both openfx-misc and openfx-io have submodules as well. Natron builds the plug-ins with CMake only (#1181).
 
 Plugins can be installed in /usr/OFX/Plugins on Linux
 Or in a directory named "Plugins" located in the parent directory where the binary lies, e.g.:
@@ -258,7 +258,7 @@ Useful options (add them to the first `cmake` command):
 
 - `-DCMAKE_BUILD_TYPE=Debug`, `Release` or `RelWithDebInfo` (the default).
 - `-DNATRON_QT6=ON` builds with Qt 6 and PySide6 instead of Qt 5 and PySide2, as C++20 (Qt 5 builds are C++17). See [Debian-based](#debian-based) and [Arch Linux](#arch-linux) for the Qt 6 packages.
-- `-DNATRON_BUILD_TESTS=OFF` skips the unit tests.
+- `-DNATRON_BUILD_TESTS=OFF` skips the unit tests. They need Google Test 1.14 or later (googletest, with its CMake config): `libgtest-dev` on Ubuntu 24.04 or later, `gtest-devel` on Fedora and RHEL 10 (EPEL), `gtest` on Arch Linux. Ubuntu 22.04 (1.11), Debian 12 (1.12) and RHEL 9 (EPEL: 1.11) are too old: build without the tests, or install a newer googletest from source and add its prefix to `CMAKE_PREFIX_PATH`.
 - `-DNATRON_SYSTEM_LIBS=ON` uses the system copies of the libraries that Natron otherwise builds from `libs/`.
 - `-DCMAKE_CXX_COMPILER=clang++ -DCMAKE_C_COMPILER=clang` builds with Clang.
 
@@ -268,7 +268,7 @@ To run the unit tests, which need the OpenFX IO plug-ins and an OpenColorIO conf
 (cd build && OFX_PLUGIN_PATH=/path/to/Plugins OCIO=$PWD/../OpenColorIO-Configs/blender/config.ocio ctest -V)
 ```
 
-The tests open windows: on a machine without a display, run them under `xvfb-run` (package `xvfb`), as the CI job does: `xvfb-run --auto-servernum ctest -V`.
+The tests open windows: on a machine without a display, run them under `xvfb-run` (package `xvfb`), as the CI job does: `xvfb-run --auto-servernum ctest -V` (CI also starts the openbox window manager, package `openbox`: from `build/`, `xvfb-run -a ../.github/workflows/with-window-manager.sh ctest -V`).
 
 To install, run `cmake --install build --prefix /usr/local` (or another prefix). The default layout is the usual Unix one (`bin/`, `share/`); `-DNATRON_INSTALL_LAYOUT=PORTABLE` gives the self-contained layout that the release scripts will use once they move to CMake. See the Maintainer Guide (`Documentation/source/maintainers/building.rst`) for details.
 
@@ -332,8 +332,10 @@ sudo pacman -S expat boost-libs gcc
 You will also need additional Boost libraries, cairo, and Qt5 (provided by PySide2). They can be installed with the following command:
 
 ```
-sudo pacman -S cmake boost cairo pyside2 python-pyqt
+sudo pacman -S cmake boost cairo pyside2 python-pyqt gtest
 ```
+
+(`gtest` is Google Test, required to build the unit tests.)
 
 For a Qt 6 build (`-DNATRON_QT6=ON`), install `qt6-base pyside6 shiboken6 python-qtpy` instead of `pyside2 python-pyqt`.
 
@@ -407,11 +409,10 @@ For Ubuntu 24.04 (Python 3.12, Qt 5.15), these are the packages that the Linux C
 sudo apt install build-essential cmake libboost-serialization-dev libboost-system-dev libexpat1-dev libcairo2-dev \
   qt5-qmake qtbase5-dev qtdeclarative5-dev \
   python3-dev libshiboken2-dev libpyside2-dev python3-pyside2.qtwidgets python3-qtpy \
-  libwayland-dev libwayland-client0 libwayland-egl1 \
-  extra-cmake-modules clang
+  clang libgtest-dev
 ```
 
-(`qt5-qmake` is only needed for the deprecated qmake build.)
+(`qt5-qmake` is only needed for the deprecated qmake build. `libgtest-dev` is Google Test, required to build the unit tests; without it, configure CMake with `-DNATRON_BUILD_TESTS=OFF`.)
 
 For a Qt 6 build (`-DNATRON_QT6=ON`), replace the Qt 5 and PySide2 packages with the Qt 6 and PySide6 ones. Ubuntu 24.04 has no PySide6/Shiboken6 packages: they start with Ubuntu 26.04. On Ubuntu 26.04 (no `libboost-system-dev` there: Boost.System is header-only since Boost 1.89):
 
@@ -419,17 +420,16 @@ For a Qt 6 build (`-DNATRON_QT6=ON`), replace the Qt 5 and PySide2 packages with
 sudo apt install build-essential cmake libboost-serialization-dev libexpat1-dev libcairo2-dev \
   qt6-base-dev \
   python3-dev libshiboken6-dev shiboken6 libpyside6-dev python3-pyside6.qtwidgets python3-qtpy \
-  libwayland-dev libwayland-client0 libwayland-egl1 \
-  extra-cmake-modules clang
+  clang libgtest-dev
 ```
 
-For Ubuntu 22.04 using Python 3.10 and Qt 5.15, install the required dependencies:
+For Ubuntu 22.04 using Python 3.10 and Qt 5.15, install the required dependencies (its googletest is too old for the unit tests: configure with `-DNATRON_BUILD_TESTS=OFF`, see [Build](#build)):
 
 ```
 sudo apt install build-essential cmake libboost-serialization-dev libboost-system-dev libexpat1-dev libcairo2-dev qt5-qmake qtbase5-dev python3-dev libshiboken2-dev libpyside2-dev python3-pyside2.qtwidgets python3-qtpy
 ```
 
-For Debian 12, install the following packages instead:
+For Debian 12, install the following packages instead (its googletest is too old for the unit tests: configure with `-DNATRON_BUILD_TESTS=OFF`, see [Build](#build)):
 
 ```
 sudo apt install build-essential cmake qtbase5-dev libboost-serialization-dev libboost-system-dev libexpat1-dev libcairo2-dev python3-dev python3-pyside2.qtcore libpyside2-dev libshiboken2-dev
@@ -438,7 +438,7 @@ sudo apt install build-essential cmake qtbase5-dev libboost-serialization-dev li
 For most Debian/Ubuntu-based systems, install the required packages:
 
 ```
-sudo apt install build-essential cmake qtbase5-dev libboost-serialization-dev libboost-system-dev libexpat1-dev libcairo2-dev python3-dev python3-pyside2 libpyside2-dev libshiboken2-dev
+sudo apt install build-essential cmake qtbase5-dev libboost-serialization-dev libboost-system-dev libexpat1-dev libcairo2-dev python3-dev python3-pyside2 libpyside2-dev libshiboken2-dev libgtest-dev
 ```
 
 Get Natron:
@@ -471,14 +471,14 @@ On RHEL and derivative distributions you need the EPEL repository:
 Install required packages:
 
 ```
-yum install cmake fontconfig-devel gcc-c++ expat-devel python-pyside2-devel shiboken2-devel qt5-qtbase-devel boost-devel pixman-devel cairo-devel
+yum install cmake fontconfig-devel gcc-c++ expat-devel python-pyside2-devel shiboken2-devel qt5-qtbase-devel boost-devel pixman-devel cairo-devel gtest-devel
 ```
 or
 ```
-dnf install cmake fontconfig-devel gcc-c++ expat-devel python-pyside2-devel shiboken2-devel qt5-qtbase-devel boost-devel pixman-devel cairo-devel
+dnf install cmake fontconfig-devel gcc-c++ expat-devel python-pyside2-devel shiboken2-devel qt5-qtbase-devel boost-devel pixman-devel cairo-devel gtest-devel
 ```
 
-Then build with CMake, as described in [Build](#build).
+Then build with CMake, as described in [Build](#build). On RHEL 9 and derivatives, EPEL's googletest (1.11) is too old for the unit tests: configure with `-DNATRON_BUILD_TESTS=OFF`.
 
 # Generating Python bindings
 

@@ -26,6 +26,9 @@
 #include "NodePrivate.h"
 
 #include <set>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include <QDebug>
 #include <QThread>
@@ -186,6 +189,48 @@ Node::getOutputsWithGroupRedirection(NodesList& outputs) const
     }
 }
 
+void
+Node::getInputRelatedDataOutputs(NodesList& outputs) const
+{
+    // The cases of applyNodeRedirectionsDownstream(), one hop at a time: the walks visit the Group, Input and Output
+    // nodes that it jumps over (#2100).
+    NodeGroup* isGrp = isEffectGroup();
+    if (isGrp) {
+        std::vector<NodePtr> inputs;
+        isGrp->getInputs(&inputs, false);
+        outputs.insert( outputs.end(), inputs.begin(), inputs.end() );
+
+        return;
+    }
+    NodePtr container; // the node whose outputs are the outputs of this one
+    if ( dynamic_cast<GroupOutput*>( _imp->effect.get() ) ) {
+        NodeCollectionPtr collection = getGroup();
+        NodeGroup* group = dynamic_cast<NodeGroup*>( collection.get() );
+        if (group) {
+            container = group->getNode();
+            if (!container) {
+                return;
+            }
+        }
+    } else {
+        PrecompNodePtr isInPrecomp = isPartOfPrecomp();
+        if ( isInPrecomp && (isInPrecomp->getOutputNode().get() == this) ) {
+            container = isInPrecomp->getNode();
+        }
+    }
+    NodesWList containerOutputs;
+    if (container) {
+        container->getOutputs_mt_safe(containerOutputs);
+    } else {
+        getOutputs_mt_safe(containerOutputs);
+    }
+    for (NodesWList::const_iterator it = containerOutputs.begin(); it != containerOutputs.end(); ++it) {
+        NodePtr output = it->lock();
+        if (output) {
+            outputs.push_back(output);
+        }
+    }
+}
 
 NodePtr
 Node::getInput(int index) const
@@ -660,6 +705,75 @@ Node::isNodeUpstream(const Node* input,
     }
 }
 
+NodesList
+Node::getNodesOnPathsUpstreamTo(const Node* target) const
+{
+    // An iterative depth-first search, which visits the inputs in order, each node once: the pre-order of its visits
+    // is the order in which the recursion first reaches the nodes. A node leads to target if one of its inputs does,
+    // which is known once its inputs are visited (in a graph without cycles, an input that was already visited has
+    // been visited completely).
+    NodesList visitOrder; // every node visited, in pre-order
+    std::unordered_set<const Node*> visited;
+    std::unordered_set<const Node*> leading; // the visited nodes that lead to target
+    struct Visit
+    {
+        NodePtr node;
+        int nInputs;
+        int nextInput;
+        bool leads;
+    };
+    std::vector<Visit> toVisit; // the nodes being visited: the path from this node to the current one
+
+    NodePtr thisShared = std::const_pointer_cast<Node>( shared_from_this() );
+    visited.insert(this);
+    visitOrder.push_back(thisShared);
+    if (this == target) {
+        return visitOrder;
+    }
+    toVisit.push_back( Visit{thisShared, getNInputs(), 0, false} );
+    while ( !toVisit.empty() ) {
+        Visit& current = toVisit.back();
+        if (current.nextInput < current.nInputs) {
+            NodePtr input = current.node->getInput(current.nextInput++);
+            if (!input) {
+                continue;
+            }
+            if ( !visited.insert( input.get() ).second ) {
+                if ( leading.count( input.get() ) ) {
+                    current.leads = true;
+                }
+                continue;
+            }
+            visitOrder.push_back(input);
+            if (input.get() == target) {
+                leading.insert(target);
+                current.leads = true;
+                continue;
+            }
+            const int nInputs = input->getNInputs();
+            toVisit.push_back( Visit{std::move(input), nInputs, 0, false} ); // invalidates current
+        } else {
+            const bool leads = current.leads;
+            if (leads) {
+                leading.insert( current.node.get() );
+            }
+            toVisit.pop_back(); // invalidates current
+            if ( leads && !toVisit.empty() ) {
+                toVisit.back().leads = true;
+            }
+        }
+    }
+
+    NodesList nodes;
+    for (NodesList::iterator it = visitOrder.begin(); it != visitOrder.end(); ++it) {
+        if ( leading.count( it->get() ) ) {
+            nodes.push_back( std::move(*it) );
+        }
+    }
+
+    return nodes;
+} // Node::getNodesOnPathsUpstreamTo
+
 
 
 static Node::CanConnectInputReturnValue
@@ -853,13 +967,7 @@ Node::connectInput(const NodePtr & input,
         onInputChanged(inputNumber);
     }
 
-    bool creatingNodeTree = getApp()->isCreatingNodeTree();
-    if (!creatingNodeTree) {
-        ///Recompute the hash
-        computeHash();
-    }
-
-    _imp->ifGroupForceHashChangeOfInputs();
+    computeHashAfterInputChange();
 
     std::string inputChangedCB = getInputChangedCallback();
     if ( !inputChangedCB.empty() ) {
@@ -959,13 +1067,7 @@ Node::replaceInputInternal(const NodePtr& input, int inputNumber, bool useGuiInp
         onInputChanged(inputNumber);
     }
 
-    bool creatingNodeTree = getApp()->isCreatingNodeTree();
-    if (!creatingNodeTree) {
-        ///Recompute the hash
-        computeHash();
-    }
-
-    _imp->ifGroupForceHashChangeOfInputs();
+    computeHashAfterInputChange();
 
     std::string inputChangedCB = getInputChangedCallback();
     if ( !inputChangedCB.empty() ) {
@@ -1062,20 +1164,13 @@ Node::switchInput0And1()
         onInputChanged(inputAIndex);
         onInputChanged(inputBIndex);
     }
-    bool creatingNodeTree = getApp()->isCreatingNodeTree();
-    if (!creatingNodeTree) {
-        ///Recompute the hash
-        computeHash();
-    }
+    computeHashAfterInputChange();
 
     std::string inputChangedCB = getInputChangedCallback();
     if ( !inputChangedCB.empty() ) {
         _imp->runInputChangedCallback(inputAIndex, inputChangedCB);
         _imp->runInputChangedCallback(inputBIndex, inputChangedCB);
     }
-
-
-    _imp->ifGroupForceHashChangeOfInputs();
 
     if (mustCallEnd) {
         endInputEdition(true);
@@ -1183,13 +1278,7 @@ Node::disconnectInput(int inputNumber)
         mustCallEnd = true;
         onInputChanged(inputNumber);
     }
-    bool creatingNodeTree = getApp()->isCreatingNodeTree();
-    if (!creatingNodeTree) {
-        ///Recompute the hash
-        computeHash();
-    }
-
-    _imp->ifGroupForceHashChangeOfInputs();
+    computeHashAfterInputChange();
 
     std::string inputChangedCB = getInputChangedCallback();
     if ( !inputChangedCB.empty() ) {
@@ -1253,15 +1342,9 @@ Node::disconnectInputInternal(Node* input, bool useGuiValues)
             onInputChanged(found);
         }
         AppInstancePtr app = getApp();
-        if ( app && !app->isCreatingNodeTree() ) {
-            ///Recompute the hash
-            if ( !app->getProject()->isProjectClosing() ) {
-                computeHash();
-            }
+        if ( app && !app->getProject()->isProjectClosing() ) {
+            computeHashAfterInputChange();
         }
-
-
-        _imp->ifGroupForceHashChangeOfInputs();
 
         std::string inputChangedCB = getInputChangedCallback();
         if ( !inputChangedCB.empty() ) {
@@ -1825,30 +1908,6 @@ Node::duringInputChangedAction() const
 }
 
 
-bool
-Node::hasSequentialOnlyNodeUpstream(std::string & nodeName) const
-{
-    ///Just take into account sequentiallity for writers
-    if ( (_imp->effect->getSequentialPreference() == eSequentialPreferenceOnlySequential) && _imp->effect->isWriter() ) {
-        nodeName = getScriptName_mt_safe();
-
-        return true;
-    } else {
-        QMutexLocker l(&_imp->inputsMutex);
-
-        for (InputsV::iterator it = _imp->inputs.begin(); it != _imp->inputs.end(); ++it) {
-            NodePtr input = it->lock();
-            if ( input && input->isActivated() && input->hasSequentialOnlyNodeUpstream(nodeName) && input->getEffectInstance()->isWriter() ) {
-                nodeName = input->getScriptName_mt_safe();
-
-                return true;
-            }
-        }
-
-        return false;
-    }
-}
-
 //////////////////////////////////
 
 InspectorNode::InspectorNode(const AppInstancePtr& app,
@@ -1907,11 +1966,7 @@ InspectorNode::connectInput(const NodePtr& input,
     }
 
     if ( !Node::connectInput(input, inputNumber) ) {
-        bool creatingNodeTree = getApp()->isCreatingNodeTree();
-        if (!creatingNodeTree) {
-            ///Recompute the hash
-            computeHash();
-        }
+        computeHashAfterInputChange();
     }
 
     return true;
@@ -1928,11 +1983,7 @@ InspectorNode::setActiveInputAndRefresh(int inputNb,
         return;
     }
 
-    bool creatingNodeTree = getApp()->isCreatingNodeTree();
-    if (!creatingNodeTree) {
-        ///Recompute the hash
-        computeHash();
-    }
+    computeHashAfterInputChange();
 
     Q_EMIT inputChanged(inputNb);
     onInputChanged(inputNb, isASide);

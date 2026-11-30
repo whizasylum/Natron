@@ -58,13 +58,16 @@ Export Project As Group
 Quit
   Quit Natron (in the :menuselection:`Natron` menu on macOS).
 
-Project files are saved in one of two formats, both with the ``.ntp``
-extension:
+Project files are saved in one of three formats:
 
-- *Binary* (the default for new projects): smaller, and faster to load and
-  save. Natron 2.5 and earlier cannot open it.
-- *Text (Natron 2.5 compatible)*: XML, which Natron 2.5 can open, and which you
-  can read or compare with a text tool.
+- *Binary* (``.ntp``, the default for new projects): smaller, and faster to
+  load and save. Natron 2.5 and earlier cannot open it.
+- *Text (Natron 2.5 compatible)* (``.ntp``): XML, which Natron 2.5 can open, and
+  which you can read or compare with a text tool.
+- *Python script* (``.py``): a script that rebuilds the project, easy to read,
+  compare and generate. It keeps the node positions, sizes and colours, but not
+  the window layout, the viewer settings or the node graph zoom (see
+  :ref:`pythonProjects`). Natron 2.5 and earlier cannot open it.
 
 A project keeps its format when it is saved: choose another one with *Save
 Project As..*. The *Save projects as binary by default* preference (General
@@ -72,10 +75,13 @@ tab) gives the format of new projects.
 
 To convert projects without opening them, for example many of them in a
 script, use the ``natron_convert_project`` Python module, which is installed
-with Natron, in NatronRenderer (see :ref:`natron-convert-project`). It does
-not keep the GUI data of a project (node positions, viewer settings, window
-layout), so it only converts projects saved by NatronRenderer or
-``Natron -b``; convert the others with *Save Project As..*.
+with Natron, in NatronRenderer (see :ref:`natron-convert-project`); it also
+converts to and from projects saved as Python scripts. Between *.ntp*
+formats, it keeps the GUI data of a project (node positions, Viewers, viewer
+settings, window layout). To or from the Python format, it keeps the node
+positions, sizes and colours, but not the Viewers, so it doesn't convert a
+project with Viewers to or from that format; use *Save Project As..* for
+those. The Python format has no viewer settings or window layout.
 
 Edit menu
 ---------

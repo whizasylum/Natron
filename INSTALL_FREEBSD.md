@@ -9,8 +9,10 @@ Natron on FreeBSD.
 In order to have Natron compiling, first you need to install the required libraries.
 
 ```
-pkg install qt5 boost-all pyside2 expat cairo pkgconf
+pkg install qt5 boost-all pyside2 expat cairo pkgconf googletest
 ```
+
+(`googletest` is Google Test, required to build the unit tests; without it, configure CMake with `-DNATRON_BUILD_TESTS=OFF`.)
 
 For the CMake build, also install `cmake` (`pkg install cmake`).
 
@@ -79,14 +81,14 @@ The `<srcPath>` must be absolute and `<buildPath>` must not be a subdir of `<src
 ```
 mkdir <buildPath>
 cd <buildfolder>
-qmake -r CONFIG+=disable-breakpad <srcPath>/Project.pro
+qmake -r <srcPath>/Project.pro
 make
 ```
 
 If you want to build in DEBUG mode change the qmake call to this line:
 
 ```
-qmake -r CONFIG+=debug CONFIG+=disable-breakpad <srcPath>/Project.pro
+qmake -r CONFIG+=debug <srcPath>/Project.pro
 ```
 
 Some debug options are available for developers of Natron and you can see them in the `global.pri` file. To enable an option just add `CONFIG+=<option>` in the qmake call.

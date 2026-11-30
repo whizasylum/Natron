@@ -29,7 +29,7 @@
 #include <algorithm> // min, max
 #include <stdexcept>
 #include <cassert>
-#include <cstring> // for std::memcpy
+#include <cstring> // std::memcpy, std::memset
 #include <limits>
 
 CLANG_DIAG_OFF(deprecated)
@@ -285,53 +285,20 @@ ViewerInstance::executeDisconnectTextureRequestOnMainThread(int index,bool clear
     }
 }
 
-static bool
-isRotoPaintNodeInputRecursive(Node* node,
-                              const NodePtr& rotoPaintNode)
-{
-    if ( node == rotoPaintNode.get() ) {
-        return true;
-    }
-    int maxInputs = node->getNInputs();
-    for (int i = 0; i < maxInputs; ++i) {
-        NodePtr input = node->getInput(i);
-        if (input) {
-            if (input == rotoPaintNode) {
-                return true;
-            } else {
-                bool ret = isRotoPaintNodeInputRecursive(input.get(), rotoPaintNode);
-                if (ret) {
-                    return true;
-                }
-            }
-        }
-    }
-
-    return false;
-}
-
+// Sets, or invalidates, the data of the last paint stroke of every node between node and rotoPaintNode, both included:
+// each node once (#1628)
 static void
-updateLastStrokeDataRecursively(Node* node,
-                                const NodePtr& rotoPaintNode,
-                                const RectD& lastStrokeBbox,
-                                bool invalidate)
+updateLastStrokeDataUpstream(Node* node,
+                             const NodePtr& rotoPaintNode,
+                             bool invalidate)
 {
-    if ( isRotoPaintNodeInputRecursive(node, rotoPaintNode) ) {
-        if (invalidate) {
-            node->invalidateLastPaintStrokeDataNoRotopaint();
-        } else {
-            node->setLastPaintStrokeDataNoRotopaint();
-        }
+    const NodesList nodes = node->getNodesOnPathsUpstreamTo( rotoPaintNode.get() );
 
-        if ( node == rotoPaintNode.get() ) {
-            return;
-        }
-        int maxInputs = node->getNInputs();
-        for (int i = 0; i < maxInputs; ++i) {
-            NodePtr input = node->getInput(i);
-            if (input) {
-                updateLastStrokeDataRecursively(input.get(), rotoPaintNode, lastStrokeBbox, invalidate);
-            }
+    for (NodesList::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
+        if (invalidate) {
+            (*it)->invalidateLastPaintStrokeDataNoRotopaint();
+        } else {
+            (*it)->setLastPaintStrokeDataNoRotopaint();
         }
     }
 }
@@ -358,7 +325,8 @@ public:
                                    const NodePtr& viewerInput,
                                    bool draftMode,
                                    const RenderStatsPtr& stats)
-        : ParallelRenderArgsSetter(time, view, isRenderUserInteraction, isSequential, abortInfo, treeRoot, textureIndex, timeline, rotoPaintNode, isAnalysis, draftMode, stats)
+        : ParallelRenderArgsSetter(time, view, isRenderUserInteraction, isSequential, abortInfo, treeRoot, textureIndex, timeline, rotoPaintNode, isAnalysis, draftMode, stats,
+                                   FrameOrderRenderPtr(), true /*isFrameRender: the viewer's render threads*/)
         , rotoNode(rotoPaintNode)
         , viewerNode(treeRoot)
         , viewerInputNode()
@@ -371,14 +339,14 @@ public:
             U64 nodeHash = viewerInput->getHashValue();
 
 
-            viewerInput->getEffectInstance()->setParallelRenderArgsTLS(time, view, isRenderUserInteraction, isSequential, nodeHash,  abortInfo, treeRoot, 1, NodeFrameRequestPtr(), _openGLContext.lock(), textureIndex, timeline, isAnalysis, false, NodesList(), viewerInput->getCurrentRenderThreadSafety(), viewerInput->getCurrentOpenGLRenderSupport(), doNanHandling, draftMode, stats);
+            viewerInput->getEffectInstance()->setParallelRenderArgsTLS(time, view, isRenderUserInteraction, isSequential, nodeHash,  abortInfo, treeRoot, 1, NodeFrameRequestPtr(), _openGLLease.get(), textureIndex, timeline, isAnalysis, false, NodesList(), viewerInput->getCurrentRenderThreadSafety(), viewerInput->getCurrentOpenGLRenderSupport(), doNanHandling, draftMode, stats);
         }
     }
 
     virtual ~ViewerParallelRenderArgsSetter()
     {
         if (rotoNode) {
-            updateLastStrokeDataRecursively(viewerNode.get(), rotoNode, RectD(), true);
+            updateLastStrokeDataUpstream(viewerNode.get(), rotoNode, true);
         }
         if (viewerInputNode) {
             viewerInputNode->getEffectInstance()->invalidateParallelRenderArgsTLS();
@@ -492,7 +460,7 @@ ViewerInstance::getViewerArgsAndRenderViewer(SequenceTime time,
                     for (NodesList::iterator it = rotoPaintNodes.begin(); it != rotoPaintNodes.end(); ++it) {
                         (*it)->prepareForNextPaintStrokeRender();
                     }
-                    updateLastStrokeDataRecursively(thisNode.get(), rotoPaintNode, lastStrokeBbox, false);
+                    updateLastStrokeDataUpstream(thisNode.get(), rotoPaintNode, false);
                 } else {
                     ///The drawing is already up to date: all changes have been taken into account for this event
                     args[i].reset();
@@ -1247,6 +1215,28 @@ ViewerInstance::getRenderViewerArgsAndCheckCache(SequenceTime time,
     return getRoDAndLookupCache(true, viewerHash, rotoPaintNode, stats, outArgs);
 }
 
+AutoContrastGainOffset
+autoContrastGainOffset(const MinMaxVal& range)
+{
+    AutoContrastGainOffset ret = { 1., 0. }; // an empty RoI (min > max): no range was found
+    if (range.min == range.max) {
+        // a constant image: shown white if it is positive, black otherwise
+        if (range.max > 0) {
+            ret.gain = 1.;
+            ret.offset = 1. - range.max;
+        } else {
+            ret.gain = 0.;
+            ret.offset = 0.;
+        }
+    } else if (range.min < range.max) {
+        // the full range of the image, whatever its sign
+        ret.gain = 1. / (range.max - range.min);
+        ret.offset = -range.min / (range.max - range.min);
+    }
+
+    return ret;
+}
+
 ViewerInstance::ViewerRenderRetCode
 ViewerInstance::renderViewer_internal(ViewIdx view,
                                       bool singleThreaded,
@@ -1622,7 +1612,8 @@ ViewerInstance::renderViewer_internal(ViewIdx view,
                 if (!canUseOldTex) {
                     //The old texture did not exist or was not usable, just make a new buffer
                     updateParams->mustFreeRamBuffer = true;
-                    tile.ramBuffer =  (unsigned char*)malloc(tile.bytesCount);
+                    // calloc: the texture parts that the image does not cover stay transparent black (#2143)
+                    tile.ramBuffer = (unsigned char*)calloc(tile.bytesCount, 1);
                     unCachedTiles.push_back(tile);
                 } else {
                     //Overwrite the RoI to only the last portion rendered
@@ -1665,7 +1656,8 @@ ViewerInstance::renderViewer_internal(ViewIdx view,
                 assert(updateParams->tiles.size() == 1);
 
                 updateParams->mustFreeRamBuffer = true;
-                tile.ramBuffer =  (unsigned char*)malloc(tile.bytesCount);
+                // calloc: the texture parts that the image does not cover stay transparent black (#2143)
+                tile.ramBuffer = (unsigned char*)calloc(tile.bytesCount, 1);
                 unCachedTiles.push_back(tile);
             }
         } else { // useTextureCache
@@ -1775,22 +1767,10 @@ ViewerInstance::renderViewer_internal(ViewIdx view,
 
         if (singleThreaded) {
             if (inArgs.autoContrast && !inArgs.isDoingPartialUpdates) {
-                double vmin, vmax;
-                MinMaxVal vMinMax = findAutoContrastVminVmax(colorImage, lutFromColorspace(srcColorSpace), inArgs.channels, alphaChannelIndex, viewerRenderRoI);
-                vmin = vMinMax.min;
-                vmax = vMinMax.max;
-
-                ///if vmax - vmin is greater than 1 the gain will be really small and we won't see
-                ///anything in the image
-                if (vmin > vmax) {
-                    // empty RoI: no min/max was found
-                    vmin = 0.;
-                    vmax = 1.;
-                } else if (vmin == vmax) {
-                    vmin = vmax - 1.;
-                }
-                updateParams->gain = 1 / (vmax - vmin);
-                updateParams->offset = -vmin / ( vmax - vmin);
+                const MinMaxVal vMinMax = findAutoContrastVminVmax(colorImage, lutFromColorspace(srcColorSpace), inArgs.channels, alphaChannelIndex, viewerRenderRoI);
+                const AutoContrastGainOffset go = autoContrastGainOffset(vMinMax);
+                updateParams->gain = go.gain;
+                updateParams->offset = go.offset;
             }
 
             const RenderViewerArgs args(colorImage,
@@ -1848,21 +1828,9 @@ ViewerInstance::renderViewer_internal(ViewIdx view,
                     }
                 } // runInCurrentThread
 
-                if (vmin > vmax) {
-                    // empty RoI: no min/max was found
-                    vmin = 0.;
-                    vmax = 1.;
-                } else if (vmax == vmin) {
-                    vmin = vmax - 1.;
-                }
-
-                if (vmax <= 0) {
-                    updateParams->gain = 0;
-                    updateParams->offset = 0;
-                } else {
-                    updateParams->gain = 1 / (vmax - vmin);
-                    updateParams->offset =  -vmin / (vmax - vmin);
-                }
+                const AutoContrastGainOffset go = autoContrastGainOffset( MinMaxVal(vmin, vmax) );
+                updateParams->gain = go.gain;
+                updateParams->offset = go.offset;
             }
 
             const RenderViewerArgs args(colorImage,
@@ -2074,6 +2042,8 @@ findAutoContrastVminVmax_generic(const ImagePtr inputImage,
             double mini, maxi;
             switch (channels) {
             case eDisplayChannelsRGB:
+            case eDisplayChannelsMatte:
+                // Matte shows the RGB channels, with the matte over them (#1551)
                 mini = std::min(std::min(r, g), b);
                 maxi = std::max(std::max(r, g), b);
                 break;
@@ -2202,6 +2172,9 @@ scaleToTexture8bits_generic(const RectI& roi,
     if (applyMatte) {
         matteAcc = std::make_shared<Image::ReadAccess>( args.matteImage.get() );
     }
+    // The gamma applies to the display-referred values, after the display curve, as in the GL shader
+    // (Gui/Shaders.cpp) (#1337): r, g and b stay linear for the luminance and the matte.
+    const bool gammaAfterCurve = args.gamma > 0 && args.gamma != 1.;
 
     for (int y = y1; y < y2;
          ++y,
@@ -2302,16 +2275,13 @@ scaleToTexture8bits_generic(const RectI& roi,
                 r = r * args.gain + args.offset;
                 g = g * args.gain + args.offset;
                 b = b * args.gain + args.offset;
+                // gamma <= 0 can be applied before the display curve, which maps 1 to 1
                 if  (args.gamma <= 0) {
                     // the limit of pow(x, 1/gamma) when gamma -> 0 is 0 for x < 1, 1 for x = 1, and infinity for x > 1,
-                    // but values above 1 are displayed as 1 (and lookupGammaLut() also clamps to 1)
+                    // but values above 1 are displayed as 1 (and GammaLut::lookup() also clamps to 1)
                     r = (r < 1.) ? 0. : 1.;
                     g = (g < 1.) ? 0. : 1.;
                     b = (b < 1.) ? 0. : 1.;
-                } else if (args.gamma != 1.) {
-                    r = args.gammaLut->lookup(r);
-                    g = args.gammaLut->lookup(g);
-                    b = args.gammaLut->lookup(b);
                 }
 
 
@@ -2324,13 +2294,23 @@ scaleToTexture8bits_generic(const RectI& roi,
 
                 U8 uR, uG, uB;
                 if (!args.colorSpace) {
-                    uR = Color::floatToInt<256>(r);
-                    uG = Color::floatToInt<256>(g);
-                    uB = Color::floatToInt<256>(b);
+                    // no display curve
+                    uR = Color::floatToInt<256>(gammaAfterCurve ? args.gammaLut->lookup(r) : r);
+                    uG = Color::floatToInt<256>(gammaAfterCurve ? args.gammaLut->lookup(g) : g);
+                    uB = Color::floatToInt<256>(gammaAfterCurve ? args.gammaLut->lookup(b) : b);
                 } else {
-                    error_r = (error_r & 0xff) + args.colorSpace->toColorSpaceUint8xxFromLinearFloatFast(r);
-                    error_g = (error_g & 0xff) + args.colorSpace->toColorSpaceUint8xxFromLinearFloatFast(g);
-                    error_b = (error_b & 0xff) + args.colorSpace->toColorSpaceUint8xxFromLinearFloatFast(b);
+                    int dR = args.colorSpace->toColorSpaceUint8xxFromLinearFloatFast(r);
+                    int dG = args.colorSpace->toColorSpaceUint8xxFromLinearFloatFast(g);
+                    int dB = args.colorSpace->toColorSpaceUint8xxFromLinearFloatFast(b);
+                    if (gammaAfterCurve) {
+                        // 8.8 fixed point: 0xff00 is 1
+                        dR = Color::floatToInt<0xff01>( args.gammaLut->lookup( Color::intToFloat<0xff01>(dR) ) );
+                        dG = Color::floatToInt<0xff01>( args.gammaLut->lookup( Color::intToFloat<0xff01>(dG) ) );
+                        dB = Color::floatToInt<0xff01>( args.gammaLut->lookup( Color::intToFloat<0xff01>(dB) ) );
+                    }
+                    error_r = (error_r & 0xff) + dR;
+                    error_g = (error_g & 0xff) + dG;
+                    error_b = (error_b & 0xff) + dB;
                     assert(error_r < 0x10000 && error_g < 0x10000 && error_b < 0x10000);
                     uR = (U8)(error_r >> 8);
                     uG = (U8)(error_g >> 8);
@@ -2529,6 +2509,35 @@ scaleToTexture8bitsForDepth(const RectI& roi,
     }
 }
 
+// In texture-cache mode (!args.renderOnlyRoI), each tile has its own buffer of tile.rectRounded.height() rows of
+// args.tileRowElements 4-byte elements (U32 pixels for 8-bit textures, float components for 32-bit ones). The buffer
+// comes uninitialized from the viewer cache, and all of it is uploaded to the texture. roi, the rendered image clipped
+// to the area to draw, may cover only part of the tile, or none of it: when a node's region of definition is larger
+// than the image it renders, or at the edge of the region of definition (#2143, #2073). The part it doesn't cover is
+// cleared to transparent black, so that it does not show what the buffer held before.
+// roi is clipped to the image bounds here too, so that the converters never read outside the image.
+// Returns tile, clipped to the part to convert (null if roi covers no part of it).
+static UpdateViewerParams::CachedTile
+clearTileOutsideRoI(const RectI& roi,
+                    const RenderViewerArgs & args,
+                    const UpdateViewerParams::CachedTile& tile,
+                    void* tileBuffer)
+{
+    static_assert(sizeof(U32) == 4 && sizeof(float) == 4, "the tile buffer elements are 4 bytes");
+    assert(!args.renderOnlyRoI);
+    const RectI covered = roi.intersect( args.inputImage->getBounds() ).intersect(tile.rect);
+    if (covered != tile.rectRounded) {
+        const std::size_t size = static_cast<std::size_t>( tile.rectRounded.height() ) * args.tileRowElements * 4;
+        // bytesCount is 0 when the tile is not from the viewer cache (in the tests)
+        assert(tile.bytesCount == 0 || tile.bytesCount == size);
+        std::memset(tileBuffer, 0, size);
+    }
+    UpdateViewerParams::CachedTile coveredTile = tile;
+    coveredTile.rect.set(covered);
+
+    return coveredTile;
+}
+
 void
 scaleToTexture8bits(const RectI& roi,
                     const RenderViewerArgs & args,
@@ -2537,15 +2546,20 @@ scaleToTexture8bits(const RectI& roi,
                     U32* output)
 {
     assert(output);
+    // in renderOnlyRoI mode, the buffer is the whole texture, and the caller initialized the part outside roi
+    const UpdateViewerParams::CachedTile coveredTile = args.renderOnlyRoI ? tile : clearTileOutsideRoI(roi, args, tile, output);
+    if ( coveredTile.rect.isNull() ) {
+        return;
+    }
     switch ( args.inputImage->getBitDepth() ) {
     case eImageBitDepthFloat:
-        scaleToTexture8bitsForDepth<float, 1>(roi, args, viewer, tile, output);
+        scaleToTexture8bitsForDepth<float, 1>(roi, args, viewer, coveredTile, output);
         break;
     case eImageBitDepthByte:
-        scaleToTexture8bitsForDepth<unsigned char, 255>(roi, args, viewer, tile, output);
+        scaleToTexture8bitsForDepth<unsigned char, 255>(roi, args, viewer, coveredTile, output);
         break;
     case eImageBitDepthShort:
-        scaleToTexture8bitsForDepth<unsigned short, 65535>(roi, args, viewer, tile, output);
+        scaleToTexture8bitsForDepth<unsigned short, 65535>(roi, args, viewer, coveredTile, output);
         break;
     case eImageBitDepthHalf:
         assert(false);
@@ -2887,16 +2901,21 @@ scaleToTexture32bits(const RectI& roi,
                      float *output)
 {
     assert(output);
+    // in renderOnlyRoI mode, the buffer is the whole texture, and the caller initialized the part outside roi
+    const UpdateViewerParams::CachedTile coveredTile = args.renderOnlyRoI ? tile : clearTileOutsideRoI(roi, args, tile, output);
+    if ( coveredTile.rect.isNull() ) {
+        return;
+    }
 
     switch ( args.inputImage->getBitDepth() ) {
     case eImageBitDepthFloat:
-        scaleToTexture32bitsForPremult<float, 1>(roi, args, tile, output);
+        scaleToTexture32bitsForPremult<float, 1>(roi, args, coveredTile, output);
         break;
     case eImageBitDepthByte:
-        scaleToTexture32bitsForPremult<unsigned char, 255>(roi, args, tile, output);
+        scaleToTexture32bitsForPremult<unsigned char, 255>(roi, args, coveredTile, output);
         break;
     case eImageBitDepthShort:
-        scaleToTexture32bitsForPremult<unsigned short, 65535>(roi, args, tile, output);
+        scaleToTexture32bitsForPremult<unsigned short, 65535>(roi, args, coveredTile, output);
         break;
     case eImageBitDepthHalf:
         assert(false);
@@ -3005,6 +3024,21 @@ ViewerInstance::isInputOptional(int n) const
 }
 
 void
+ViewerInstance::refreshAfterDisplayTransformChange()
+{
+    assert(_imp->uiContext);
+    // 8-bit textures were converted with the gain, gamma and display LUT by the CPU: render again. Float
+    // textures are converted by the shader: redraw. Both the setting (the next frame) and the textures
+    // displayed now count: they differ after the setting changed, until a frame rendered with it is shown.
+    if ( ( (_imp->uiContext->getBitDepth() == eImageBitDepthByte) || _imp->uiContext->isDisplayingByteTexture() )
+         && !getApp()->getProject()->isLoadingProject() ) {
+        renderCurrentFrame(true);
+    } else {
+        _imp->uiContext->redraw();
+    }
+}
+
+void
 ViewerInstance::onGammaChanged(double value)
 {
     // always running in the main thread
@@ -3022,14 +3056,8 @@ ViewerInstance::onGammaChanged(double value)
         // Compute the LUT now rather than in the next render
         (void)_imp->getGammaLut(value);
     }
-    assert(_imp->uiContext);
     if (changed) {
-        if ( (_imp->uiContext->getBitDepth() == eImageBitDepthByte)
-             && !getApp()->getProject()->isLoadingProject() ) {
-            renderCurrentFrame(true);
-        } else {
-            _imp->uiContext->redraw();
-        }
+        refreshAfterDisplayTransformChange();
     }
 }
 
@@ -3056,13 +3084,7 @@ ViewerInstance::onGainChanged(double exp)
         }
     }
     if (changed) {
-        assert(_imp->uiContext);
-        if ( ( (_imp->uiContext->getBitDepth() == eImageBitDepthByte) )
-             && !getApp()->getProject()->isLoadingProject() ) {
-            renderCurrentFrame(true);
-        } else {
-            _imp->uiContext->redraw();
-        }
+        refreshAfterDisplayTransformChange();
     }
 }
 
@@ -3121,13 +3143,7 @@ ViewerInstance::onColorSpaceChanged(ViewerColorSpaceEnum colorspace)
         }
         _imp->viewerParamsLut = colorspace;
     }
-    assert(_imp->uiContext);
-    if ( ( (_imp->uiContext->getBitDepth() == eImageBitDepthByte) )
-         && !getApp()->getProject()->isLoadingProject() ) {
-        renderCurrentFrame(true);
-    } else {
-        _imp->uiContext->redraw();
-    }
+    refreshAfterDisplayTransformChange();
 }
 
 void

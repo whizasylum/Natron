@@ -24,6 +24,7 @@ introduced where needed.
     overview
     building
     build-macos
+    sdk-source-mirror
     codebase-map
     design-techniques
     engine
@@ -34,6 +35,8 @@ introduced where needed.
     python-bindings
     subsystems
     contributing
+    guidelines
+    github-builds
     qt6-migration
     todo
     issue-triage

@@ -41,71 +41,36 @@
 #include "Global/Macros.h"
 
 #include <atomic>
-#include <chrono>
-#include <cstdlib>
 #include <functional>
-#include <iostream>
+#include <limits>
 #include <list>
 #include <string>
 #include <thread>
 
 #include <gtest/gtest.h>
 
+#include <QtCore/QTemporaryDir>
+
 #include "Engine/AppInstance.h"
 #include "Engine/AppManager.h"
 #include "Engine/CreateNodeArgs.h"
 #include "Engine/EffectInstance.h"
+#include "Engine/GroupInput.h"
+#include "Engine/KnobTypes.h"
 #include "Engine/Node.h"
 #include "Engine/NodeGroup.h"
 #include "Engine/Project.h"
 
+#include "OfxTestPlugin.h"
+#include "TestUtils.h"
+
 NATRON_NAMESPACE_USING
 
 namespace {
-NodePtr
-createNodeIn(const AppInstancePtr& app,
-             const std::string& pluginID,
-             const NodeCollectionPtr& group,
-             bool createInitialNodes)
-{
-    CreateNodeArgs args(pluginID, group);
-    args.setProperty<bool>(kCreateNodeArgsPropNodeGroupDisableCreateInitialNodes, !createInitialNodes);
-    args.setProperty<bool>(kCreateNodeArgsPropAddUndoRedoCommand, false);
-    args.setProperty<bool>(kCreateNodeArgsPropAutoConnect, false);
+// the tests make the Input nodes of their groups
+const NatronTest::GroupInitialNodes kNoInitialNodes = NatronTest::GroupInitialNodes::eNone;
 
-    return app->createNode(args);
-}
-
-// If the threads deadlock, nothing else can report it: abort after a while.
-// Stops (and joins its thread) when destroyed, also when the test exits early.
-class Watchdog
-{
-    std::atomic<bool> _done;
-    std::thread _thread;
-
-public:
-    explicit Watchdog(const std::string& testName)
-        : _done(false)
-    {
-        _thread = std::thread([this, testName]() {
-            for (int i = 0; i < 600 && !_done; ++i) {
-                std::this_thread::sleep_for( std::chrono::milliseconds(100) );
-            }
-            if (!_done) {
-                std::cerr << testName << ": deadlock? (total time of 60 s exceeded)" << std::endl;
-                std::abort();
-            }
-        });
-    }
-
-    ~Watchdog()
-    {
-        _done = true;
-        if ( _thread.joinable() ) {
-            _thread.join();
-        }
-    }
-};
+using NatronTest::Watchdog;
 
 // Calls f() in a loop on another thread, as a render thread does, until destroyed (also when the test exits early).
 class RenderThreadLoop
@@ -139,11 +104,11 @@ TEST(NodeGroup, InitializeInputsDoesNotDeadlockWithRenderThread)
     AppInstancePtr app = appPTR->getTopLevelInstance();
     ASSERT_TRUE( bool(app) );
 
-    NodePtr groupNode = createNodeIn(app, PLUGINID_NATRON_GROUP, app->getProject(), false);
+    NodePtr groupNode = NatronTest::createNode(PLUGINID_NATRON_GROUP, app->getProject(), kNoInitialNodes);
     ASSERT_TRUE( bool(groupNode) );
     NodeGroupPtr group = std::dynamic_pointer_cast<NodeGroup>( groupNode->getEffectInstance() );
     ASSERT_TRUE( bool(group) );
-    NodePtr inputNode = createNodeIn(app, PLUGINID_NATRON_INPUT, group, false);
+    NodePtr inputNode = NatronTest::createNode(PLUGINID_NATRON_INPUT, group, kNoInitialNodes);
     ASSERT_TRUE( bool(inputNode) );
     ASSERT_EQ(1, groupNode->getNInputs());
 
@@ -171,17 +136,17 @@ TEST(NodeGroup, DeactivateGroupInputDoesNotDeadlockWithRenderThread)
     ASSERT_TRUE( bool(app) );
 
     // source -> [ group: inputA, inputB -> dot ]
-    NodePtr source = createNodeIn(app, PLUGINID_NATRON_DOT, app->getProject(), false);
+    NodePtr source = NatronTest::createNode(PLUGINID_NATRON_DOT, app->getProject(), kNoInitialNodes);
     ASSERT_TRUE( bool(source) );
-    NodePtr groupNode = createNodeIn(app, PLUGINID_NATRON_GROUP, app->getProject(), false);
+    NodePtr groupNode = NatronTest::createNode(PLUGINID_NATRON_GROUP, app->getProject(), kNoInitialNodes);
     ASSERT_TRUE( bool(groupNode) );
     NodeGroupPtr group = std::dynamic_pointer_cast<NodeGroup>( groupNode->getEffectInstance() );
     ASSERT_TRUE( bool(group) );
-    NodePtr inputA = createNodeIn(app, PLUGINID_NATRON_INPUT, group, false);
+    NodePtr inputA = NatronTest::createNode(PLUGINID_NATRON_INPUT, group, kNoInitialNodes);
     ASSERT_TRUE( bool(inputA) );
-    NodePtr inputB = createNodeIn(app, PLUGINID_NATRON_INPUT, group, false);
+    NodePtr inputB = NatronTest::createNode(PLUGINID_NATRON_INPUT, group, kNoInitialNodes);
     ASSERT_TRUE( bool(inputB) );
-    NodePtr dot = createNodeIn(app, PLUGINID_NATRON_DOT, group, false);
+    NodePtr dot = NatronTest::createNode(PLUGINID_NATRON_DOT, group, kNoInitialNodes);
     ASSERT_TRUE( bool(dot) );
     ASSERT_TRUE( dot->connectInput(inputB, 0) );
     ASSERT_EQ(2, groupNode->getNInputs());
@@ -236,7 +201,7 @@ TEST(NodeGroup, ExportedPyPlugLinksToVersionDocumentation)
     AppInstancePtr app = appPTR->getTopLevelInstance();
     ASSERT_TRUE( bool(app) );
 
-    NodePtr groupNode = createNodeIn(app, PLUGINID_NATRON_GROUP, app->getProject(), false);
+    NodePtr groupNode = NatronTest::createNode(PLUGINID_NATRON_GROUP, app->getProject(), kNoInitialNodes);
     ASSERT_TRUE( bool(groupNode) );
     NodeGroupPtr group = std::dynamic_pointer_cast<NodeGroup>( groupNode->getEffectInstance() );
     ASSERT_TRUE( bool(group) );
@@ -251,4 +216,400 @@ TEST(NodeGroup, ExportedPyPlugLinksToVersionDocumentation)
     EXPECT_TRUE( output.contains( QString::fromUtf8("named ExportTestExt.py") ) );
 
     groupNode->destroyNode(true, false);
+}
+
+// The PyPlug export saves "Use Point Interact" of a 2D user parameter (#1526): before the fix, the exported PyPlug had no point
+// overlay.
+TEST(NodeGroup, ExportedPyPlugKeepsUsePointInteract)
+{
+    AppInstancePtr app = appPTR->getTopLevelInstance();
+    ASSERT_TRUE( bool(app) );
+
+    NodePtr groupNode = NatronTest::createNode(PLUGINID_NATRON_GROUP, app->getProject(), kNoInitialNodes);
+    ASSERT_TRUE( bool(groupNode) );
+    NodeGroupPtr group = std::dynamic_pointer_cast<NodeGroup>( groupNode->getEffectInstance() );
+    ASSERT_TRUE( bool(group) );
+
+    KnobPagePtr page = group->getOrCreateUserPageKnob();
+    KnobDoublePtr withInteract = group->createDoubleKnob("withInteract", "With Interact", 2);
+    KnobDoublePtr withoutInteract = group->createDoubleKnob("withoutInteract", "Without Interact", 2);
+    ASSERT_TRUE(page && withInteract && withoutInteract);
+    page->addKnob(withInteract);
+    page->addKnob(withoutInteract);
+    withInteract->setHasHostOverlayHandle(true);
+    ASSERT_TRUE( withInteract->getHasHostOverlayHandle() );
+
+    QString output;
+    group->exportGroupToPython( QString::fromUtf8("fr.inria.test.PointInteract"), QString::fromUtf8("PointInteract"), QString(),
+                                QString(), QString::fromUtf8("Other"), 1, output );
+    const QString create = QString::fromUtf8("param = lastNode.createDouble2DParam(\"withInteract\", \"With Interact\")\n"
+                                             "    param.setUsePointInteract(True)\n");
+    EXPECT_TRUE( output.contains(create) ) << output.toStdString();
+    EXPECT_EQ( 1, output.count( QString::fromUtf8("setUsePointInteract") ) ) << output.toStdString();
+
+    groupNode->destroyNode(true, false);
+}
+
+// The PyPlug export writes an infinite parameter range as float("inf"): it wrote "inf", which a PyPlug (a module of
+// its own, without the "from math import *" of __main__) doesn't define, so the exported PyPlug didn't load
+// (NameError). Found by the week review of 2026-11-29 (#2078).
+TEST(NodeGroup, ExportedPyPlugWritesInfiniteRangeAsFloat)
+{
+    AppInstancePtr app = appPTR->getTopLevelInstance();
+    ASSERT_TRUE( bool(app) );
+
+    NodePtr groupNode = NatronTest::createNode(PLUGINID_NATRON_GROUP, app->getProject(), kNoInitialNodes);
+    ASSERT_TRUE( bool(groupNode) );
+    NodeGroupPtr group = std::dynamic_pointer_cast<NodeGroup>( groupNode->getEffectInstance() );
+    ASSERT_TRUE( bool(group) );
+
+    KnobPagePtr page = group->getOrCreateUserPageKnob();
+    KnobDoublePtr unbounded = group->createDoubleKnob("unbounded", "Unbounded", 1);
+    ASSERT_TRUE(page && unbounded);
+    page->addKnob(unbounded);
+    unbounded->setMinimum( -std::numeric_limits<double>::infinity() );
+    unbounded->setMaximum( std::numeric_limits<double>::infinity() );
+
+    QString output;
+    group->exportGroupToPython( QString::fromUtf8("fr.inria.test.Unbounded"), QString::fromUtf8("Unbounded"), QString(),
+                                QString(), QString::fromUtf8("Other"), 1, output );
+    EXPECT_TRUE( output.contains( QString::fromUtf8("param.setMinimum(-float(\"inf\"), 0)") ) ) << output.toStdString();
+    EXPECT_TRUE( output.contains( QString::fromUtf8("param.setMaximum(float(\"inf\"), 0)") ) ) << output.toStdString();
+    EXPECT_FALSE( output.contains( QString::fromUtf8("(inf,") ) || output.contains( QString::fromUtf8("(-inf,") ) ) << output.toStdString();
+
+    groupNode->destroyNode(true, false);
+}
+
+// Activating a group again (undoing its deletion) activates only the nodes that were active when the group was
+// deactivated: a node deleted inside the group before the group stays deleted, also in a nested group (#1456).
+TEST(NodeGroup, ActivateGroupKeepsNodesDeletedBeforeTheGroupDeactivated)
+{
+    AppInstancePtr app = appPTR->getTopLevelInstance();
+    ASSERT_TRUE( bool(app) );
+
+    // group: [ kept, deleted, deletedInput, inner group: [ innerKept, innerDeleted ] ]
+    NodePtr groupNode = NatronTest::createNode(PLUGINID_NATRON_GROUP, app->getProject(), kNoInitialNodes);
+    ASSERT_TRUE( bool(groupNode) );
+    NodeGroupPtr group = std::dynamic_pointer_cast<NodeGroup>( groupNode->getEffectInstance() );
+    ASSERT_TRUE( bool(group) );
+    NodePtr kept = NatronTest::createNode(PLUGINID_NATRON_DOT, group, kNoInitialNodes);
+    NodePtr deleted = NatronTest::createNode(PLUGINID_NATRON_DOT, group, kNoInitialNodes);
+    NodePtr deletedInput = NatronTest::createNode(PLUGINID_NATRON_INPUT, group, kNoInitialNodes);
+    ASSERT_TRUE( bool(deletedInput) );
+    ASSERT_EQ(1, groupNode->getNInputs());
+    NodePtr innerGroupNode = NatronTest::createNode(PLUGINID_NATRON_GROUP, group, kNoInitialNodes);
+    ASSERT_TRUE( kept && deleted && innerGroupNode );
+    NodeGroupPtr innerGroup = std::dynamic_pointer_cast<NodeGroup>( innerGroupNode->getEffectInstance() );
+    ASSERT_TRUE( bool(innerGroup) );
+    NodePtr innerKept = NatronTest::createNode(PLUGINID_NATRON_DOT, innerGroup, kNoInitialNodes);
+    NodePtr innerDeleted = NatronTest::createNode(PLUGINID_NATRON_DOT, innerGroup, kNoInitialNodes);
+    ASSERT_TRUE( innerKept && innerDeleted );
+    ASSERT_TRUE( deleted->connectInput(kept, 0) );
+
+    // What deleting a node does (like PythonUndoGroupCommand::deleteNode(), without a render), and undoing it.
+    const auto deleteNode = [](const NodePtr& node) {
+        node->deactivate(std::list<NodePtr>(), true /*disconnectAll*/, false /*reconnect*/, true /*hideGui*/,
+                         false /*triggerRender*/, true /*unslaveKnobs*/);
+    };
+    const auto undeleteNode = [](const NodePtr& node) {
+        node->activate(std::list<NodePtr>(), true /*restoreAll*/, false /*triggerRender*/);
+    };
+
+    deleteNode(deleted);
+    deleteNode(deletedInput);
+    deleteNode(innerDeleted);
+    ASSERT_EQ(0, groupNode->getNInputs());
+    for (int i = 0; i < 2; ++i) { // delete the group, undo; then redo, undo
+        deleteNode(groupNode);
+        EXPECT_FALSE( kept->isActivated() );
+        EXPECT_FALSE( innerGroupNode->isActivated() );
+        EXPECT_FALSE( innerKept->isActivated() );
+        undeleteNode(groupNode);
+        EXPECT_TRUE( groupNode->isActivated() );
+        EXPECT_TRUE( kept->isActivated() );
+        EXPECT_TRUE( innerGroupNode->isActivated() );
+        EXPECT_TRUE( innerKept->isActivated() );
+        EXPECT_FALSE( deleted->isActivated() ) << "a node deleted inside the group was activated with the group";
+        EXPECT_FALSE( innerDeleted->isActivated() ) << "a node deleted inside a nested group was activated with the group";
+        EXPECT_FALSE( deletedInput->isActivated() );
+        EXPECT_EQ(0, groupNode->getNInputs());
+    }
+
+    // Undoing the deletion of the nodes in the group still works.
+    undeleteNode(innerDeleted);
+    undeleteNode(deletedInput);
+    undeleteNode(deleted);
+    EXPECT_EQ(1, groupNode->getNInputs()) << "the Input deleted inside the group is not an input of the group again";
+    EXPECT_TRUE( innerDeleted->isActivated() );
+    EXPECT_TRUE( deleted->isActivated() );
+    EXPECT_EQ( kept, deleted->getInput(0) );
+
+    // A nested group deleted before its parent group stays deleted, with its nodes.
+    deleteNode(innerGroupNode);
+    deleteNode(groupNode);
+    undeleteNode(groupNode);
+    EXPECT_TRUE( kept->isActivated() );
+    EXPECT_FALSE( innerGroupNode->isActivated() );
+    EXPECT_FALSE( innerKept->isActivated() );
+    undeleteNode(innerGroupNode);
+    EXPECT_TRUE( innerKept->isActivated() );
+    EXPECT_TRUE( innerDeleted->isActivated() );
+
+    groupNode->destroyNode(true, false);
+}
+
+// Node::forceRefreshAllInputRelatedData() on a Group refreshed the nodes after its Input nodes, and the nodes
+// downstream, but not the Group node itself, which it had marked dirty, nor its Input nodes, which the walk
+// upstream skips: they kept stale input-related data (metadata, layer menus...). Both the refresh on project
+// load (NodeCollection::forceComputeInputDependentDataOnAllTrees(), from the output of each tree, here the
+// Group) and the one after a connection (Node::endInputEdition()) go through it (#1989).
+//
+//  Generator --> Group [ Input --> Dot --> Output ]
+TEST(NodeGroup, ForceRefreshAllInputRelatedDataRefreshesTheGroup)
+{
+    if ( !NatronTestPlugin::isAvailable(kNatronTestPluginGenerator) ) {
+        NatronTestPlugin::reportMissing(kNatronTestPluginGenerator);
+
+        return;
+    }
+    AppInstancePtr app = appPTR->getTopLevelInstance();
+    ASSERT_TRUE( bool(app) );
+    ProjectPtr project = app->getProject();
+
+    // destroys the Group (and the nodes inside it) and the Generator, also when an ASSERT fails
+    NatronTest::NodeScope nodes;
+    NodePtr generator = nodes.create(kNatronTestPluginGenerator, project);
+    ASSERT_TRUE( bool(generator) );
+    NodePtr groupNode = nodes.add( NatronTest::createNode(PLUGINID_NATRON_GROUP, project, kNoInitialNodes) );
+    ASSERT_TRUE( bool(groupNode) );
+    NodeGroupPtr group = std::dynamic_pointer_cast<NodeGroup>( groupNode->getEffectInstance() );
+    ASSERT_TRUE( bool(group) );
+    NodePtr input = NatronTest::createNode(PLUGINID_NATRON_INPUT, group, kNoInitialNodes);
+    NodePtr dot = NatronTest::createNode(PLUGINID_NATRON_DOT, group, kNoInitialNodes);
+    NodePtr output = NatronTest::createNode(PLUGINID_NATRON_OUTPUT, group, kNoInitialNodes);
+    ASSERT_TRUE( input && dot && output );
+    ASSERT_TRUE( dot->connectInput(input, 0) );
+    ASSERT_TRUE( output->connectInput(dot, 0) );
+    ASSERT_EQ( 1, groupNode->getNInputs() );
+    ASSERT_TRUE( groupNode->connectInput(generator, 0) );
+    ASSERT_EQ( generator, dot->getInput(0) ); // through the Input node and the Group
+
+    // the script names of the dirty nodes, so that a failure says which ones
+    const auto dirtyNodes = [&generator, &groupNode, &input, &dot, &output]() {
+        std::string dirty;
+        for (const NodePtr& node : {generator, groupNode, input, dot, output}) {
+            if ( node->isInputRelatedDataDirty() ) {
+                dirty += node->getScriptName_mt_safe() + " ";
+            }
+        }
+
+        return dirty;
+    };
+
+    // as on project load
+    project->forceComputeInputDependentDataOnAllTrees();
+    EXPECT_EQ( "", dirtyNodes() );
+
+    // as after a change of the input of the Group
+    groupNode->forceRefreshAllInputRelatedData();
+    EXPECT_EQ( "", dirtyNodes() );
+}
+
+namespace {
+// The nodes (by fully qualified name) whose input-related data is dirty, or whose frame rate is not fps (except the
+// Input nodes, which have no input and keep the frame rate of the project), so that a failure says which ones.
+std::string
+staleNodes(const std::vector<NodePtr>& nodes,
+           double fps)
+{
+    std::string stale;
+
+    for (const NodePtr& node : nodes) {
+        if ( node->isInputRelatedDataDirty() ) {
+            stale += node->getFullyQualifiedName() + " (dirty) ";
+        } else if ( !dynamic_cast<GroupInput*>( node->getEffectInstance().get() ) &&
+                    (node->getEffectInstance()->getFrameRate() != fps) ) {
+            stale += node->getFullyQualifiedName() + " (" +
+                     std::to_string( node->getEffectInstance()->getFrameRate() ) + " fps) ";
+        }
+    }
+
+    return stale;
+}
+
+// The nodes of the loaded project with these fully qualified names, or an empty vector if one is missing
+std::vector<NodePtr>
+loadedNodes(const AppInstancePtr& app,
+            const std::vector<std::string>& names)
+{
+    std::vector<NodePtr> nodes;
+
+    for (const std::string& name : names) {
+        NodePtr node = app->getNodeByFullySpecifiedName(name);
+        if (!node) {
+            ADD_FAILURE() << name << " not found in the loaded project";
+
+            return std::vector<NodePtr>();
+        }
+        nodes.push_back(node);
+    }
+
+    return nodes;
+}
+
+std::vector<std::string>
+fullyQualifiedNames(const std::vector<NodePtr>& nodes)
+{
+    std::vector<std::string> names;
+
+    for (const NodePtr& node : nodes) {
+        names.push_back( node->getFullyQualifiedName() );
+    }
+
+    return names;
+}
+
+// Sets the frame rate of a test Generator (its "fps" parameter)
+bool
+setGeneratorFrameRate(const NodePtr& generator,
+                      double fps)
+{
+    KnobDouble* fpsKnob = dynamic_cast<KnobDouble*>( generator->getKnobByName("fps").get() );
+
+    if (!fpsKnob) {
+        return false;
+    }
+    fpsKnob->setValue(fps);
+
+    return true;
+}
+} // anonymous namespace
+
+// After a project load, every node gets its input-related data (metadata, layer menus...) from the refresh of each
+// tree from its output (NodeCollection::forceComputeInputDependentDataOnAllTrees()). The walk upstream from the
+// node after a Group went through the redirected inputs (Node::getInput()), which skip the Group node, its Output
+// node and its Input nodes: the Group node and its Input nodes kept stale data, here the frame rate of the Group
+// (#2100). The second Input node of the Group is connected to nothing, inside and outside.
+//
+//  Generator --> Group [ Input --> Dot --> Output ] --> Dot
+//                      [ Input2 ]
+TEST(NodeGroup, GroupInTheMiddleOfATreeIsRefreshedAfterLoad)
+{
+    if ( !NatronTestPlugin::isAvailable(kNatronTestPluginGenerator) ) {
+        NatronTestPlugin::reportMissing(kNatronTestPluginGenerator);
+
+        return;
+    }
+    QTemporaryDir tmpDir;
+    ASSERT_TRUE( tmpDir.isValid() );
+    AppInstancePtr app = appPTR->getTopLevelInstance();
+    ASSERT_TRUE( bool(app) );
+    ProjectPtr project = app->getProject();
+    NatronTest::ProjectResetScope resetProject; // removes the nodes, also when an ASSERT fails
+    const double fps = app->getProjectFrameRate() * 2.;
+
+    std::vector<std::string> names;
+    {
+        NodePtr generator = NatronTest::createNode(kNatronTestPluginGenerator, project);
+        NodePtr groupNode = NatronTest::createNode(PLUGINID_NATRON_GROUP, project, kNoInitialNodes);
+        ASSERT_TRUE(generator && groupNode);
+        NodeGroupPtr group = std::dynamic_pointer_cast<NodeGroup>( groupNode->getEffectInstance() );
+        ASSERT_TRUE( bool(group) );
+        NodePtr input = NatronTest::createNode(PLUGINID_NATRON_INPUT, group, kNoInitialNodes);
+        NodePtr dot = NatronTest::createNode(PLUGINID_NATRON_DOT, group, kNoInitialNodes);
+        NodePtr output = NatronTest::createNode(PLUGINID_NATRON_OUTPUT, group, kNoInitialNodes);
+        NodePtr unconnectedInput = NatronTest::createNode(PLUGINID_NATRON_INPUT, group, kNoInitialNodes);
+        NodePtr downstream = NatronTest::createNode(PLUGINID_NATRON_DOT, project);
+        ASSERT_TRUE(input && dot && output && unconnectedInput && downstream);
+        ASSERT_EQ( 2, groupNode->getNInputs() );
+        ASSERT_TRUE( dot->connectInput(input, 0) );
+        ASSERT_TRUE( output->connectInput(dot, 0) );
+        ASSERT_TRUE( groupNode->connectInput(generator, 0) );
+        ASSERT_TRUE( downstream->connectInput(groupNode, 0) );
+        ASSERT_EQ( dot, downstream->getInput(0) ); // through the Group and its Output node
+        ASSERT_TRUE( setGeneratorFrameRate(generator, fps) );
+        names = fullyQualifiedNames({generator, groupNode, input, unconnectedInput, dot, output, downstream});
+    }
+    QString savedPath;
+    ASSERT_TRUE( project->saveProject( tmpDir.path() + QLatin1Char('/'), QString::fromUtf8("GroupInTheMiddle.ntp"),
+                                       &savedPath ) );
+
+    ASSERT_TRUE( project->loadProject( tmpDir.path() + QLatin1Char('/'), QString::fromUtf8("GroupInTheMiddle.ntp") ) );
+    const std::vector<NodePtr> nodes = loadedNodes(app, names);
+    ASSERT_FALSE( nodes.empty() );
+    EXPECT_EQ( "", staleNodes(nodes, fps) );
+}
+
+// The walks downstream (Node::getOutputsWithGroupRedirection()) jumped from a Group to the nodes after its Input
+// nodes, and from an Output node to the nodes after its Group, recursively: from the inner Output node, they jumped
+// over the outer Output node, which kept the frame rate it had before the outer Group was connected, and from the
+// outer Group over the Input nodes and the inner Group, which stayed dirty after a project load (#2100).
+//
+//  Generator --> Outer [ Input --> Inner [ Input --> Dot --> Output ] --> Output ] --> Dot
+TEST(NodeGroup, NestedGroupsAreRefreshed)
+{
+    if ( !NatronTestPlugin::isAvailable(kNatronTestPluginGenerator) ) {
+        NatronTestPlugin::reportMissing(kNatronTestPluginGenerator);
+
+        return;
+    }
+    QTemporaryDir tmpDir;
+    ASSERT_TRUE( tmpDir.isValid() );
+    AppInstancePtr app = appPTR->getTopLevelInstance();
+    ASSERT_TRUE( bool(app) );
+    ProjectPtr project = app->getProject();
+    NatronTest::ProjectResetScope resetProject; // removes the nodes, also when an ASSERT fails
+    const double fps = app->getProjectFrameRate() * 2.;
+    const double otherFps = app->getProjectFrameRate() * 3.;
+
+    std::vector<std::string> names;
+    {
+        NodePtr generator = NatronTest::createNode(kNatronTestPluginGenerator, project);
+        NodePtr otherGenerator = NatronTest::createNode(kNatronTestPluginGenerator, project);
+        NodePtr outerNode = NatronTest::createNode(PLUGINID_NATRON_GROUP, project, kNoInitialNodes);
+        ASSERT_TRUE(generator && otherGenerator && outerNode);
+        ASSERT_TRUE( setGeneratorFrameRate(generator, fps) );
+        ASSERT_TRUE( setGeneratorFrameRate(otherGenerator, otherFps) );
+        NodeGroupPtr outer = std::dynamic_pointer_cast<NodeGroup>( outerNode->getEffectInstance() );
+        ASSERT_TRUE( bool(outer) );
+        NodePtr outerInput = NatronTest::createNode(PLUGINID_NATRON_INPUT, outer, kNoInitialNodes);
+        NodePtr innerNode = NatronTest::createNode(PLUGINID_NATRON_GROUP, outer, kNoInitialNodes);
+        NodePtr outerOutput = NatronTest::createNode(PLUGINID_NATRON_OUTPUT, outer, kNoInitialNodes);
+        ASSERT_TRUE(outerInput && innerNode && outerOutput);
+        NodeGroupPtr inner = std::dynamic_pointer_cast<NodeGroup>( innerNode->getEffectInstance() );
+        ASSERT_TRUE( bool(inner) );
+        NodePtr innerInput = NatronTest::createNode(PLUGINID_NATRON_INPUT, inner, kNoInitialNodes);
+        NodePtr dot = NatronTest::createNode(PLUGINID_NATRON_DOT, inner, kNoInitialNodes);
+        NodePtr innerOutput = NatronTest::createNode(PLUGINID_NATRON_OUTPUT, inner, kNoInitialNodes);
+        NodePtr downstream = NatronTest::createNode(PLUGINID_NATRON_DOT, project);
+        ASSERT_TRUE(innerInput && dot && innerOutput && downstream);
+        ASSERT_TRUE( dot->connectInput(innerInput, 0) );
+        ASSERT_TRUE( innerOutput->connectInput(dot, 0) );
+        ASSERT_TRUE( innerNode->connectInput(outerInput, 0) );
+        ASSERT_TRUE( outerOutput->connectInput(innerNode, 0) );
+        ASSERT_TRUE( downstream->connectInput(outerNode, 0) );
+        ASSERT_TRUE( outerNode->connectInput(generator, 0) );
+        ASSERT_EQ( generator, dot->getInput(0) ); // through both Groups
+        ASSERT_EQ( dot, downstream->getInput(0) );
+        const std::vector<NodePtr> nodes = {
+            generator, outerNode, outerInput, innerNode, innerInput, dot, innerOutput, outerOutput, downstream
+        };
+        EXPECT_EQ( "", staleNodes(nodes, fps) ) << "after the connection of the outer Group";
+
+        // a change of the input of the outer Group (Node::endInputEdition())
+        ASSERT_TRUE( outerNode->replaceInput(otherGenerator, 0) );
+        ASSERT_EQ( otherGenerator, dot->getInput(0) );
+        std::vector<NodePtr> otherNodes = nodes;
+        otherNodes.front() = otherGenerator;
+        EXPECT_EQ( "", staleNodes(otherNodes, otherFps) ) << "after the change of the input of the outer Group";
+        names = fullyQualifiedNames(otherNodes);
+    }
+    QString savedPath;
+    ASSERT_TRUE( project->saveProject( tmpDir.path() + QLatin1Char('/'), QString::fromUtf8("NestedGroups.ntp"),
+                                       &savedPath ) );
+
+    ASSERT_TRUE( project->loadProject( tmpDir.path() + QLatin1Char('/'), QString::fromUtf8("NestedGroups.ntp") ) );
+    const std::vector<NodePtr> nodes = loadedNodes(app, names);
+    ASSERT_FALSE( nodes.empty() );
+    EXPECT_EQ( "", staleNodes(nodes, otherFps) ) << "after the load";
 }

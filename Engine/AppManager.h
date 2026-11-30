@@ -28,6 +28,7 @@
 
 #include "Global/Macros.h"
 
+#include <functional>
 #include <list>
 #include <string>
 #include <vector>
@@ -264,6 +265,27 @@ public:
 
     void removeAllCacheEntriesForHolder(const CacheEntryHolder* holder, bool blocking);
 
+    /**
+     * @brief Waits until the cleaner and deleter threads of the caches have processed all their requests (they start
+     * again at the next request). Only call it when no other thread uses the caches: at exit, or in the tests.
+     **/
+    void waitForCacheThreads();
+
+    /**
+     * @brief Gives this cache ID to a node, if no live node of this process (in any group or project) has it and
+     * it was not retired (see releaseCacheID()). Returns false if the cache ID is taken. The cache entries
+     * of a node are removed by its cache ID: two nodes with the same cache ID would remove each other's (#1855).
+     **/
+    bool reserveCacheID(const std::string& cacheID) WARN_UNUSED_RETURN;
+
+    /**
+     * @brief Releases the cache ID of a destroyed node, given by reserveCacheID(). If retire is true, no other node
+     * of this process gets it: the removal of the cache entries of the destroyed node is asynchronous, it would also
+     * remove those of the new node (#1848). Else (the project closes, its cache entries stay), the next node that
+     * asks for it, e.g. the same node when the project is opened again, gets it.
+     **/
+    void releaseCacheID(const std::string& cacheID, bool retire);
+
     SettingsPtr getCurrentSettings() const WARN_UNUSED_RETURN;
     const KnobFactory & getKnobFactory() const WARN_UNUSED_RETURN;
 
@@ -319,11 +341,6 @@ public:
      **/
     void quitNow(const AppInstancePtr& instance);
 
-    /*
-       @brief Calls quit() on all AppInstance's
-     */
-    void quitApplication();
-
     /**
      * @brief Starts the event loop and doesn't return until
      * quit() is called on all AppInstance's
@@ -377,6 +394,8 @@ public:
     public:
         NestedEventLoopRAII();
         ~NestedEventLoopRAII();
+        NestedEventLoopRAII(const NestedEventLoopRAII&) = delete;
+        NestedEventLoopRAII& operator=(const NestedEventLoopRAII&) = delete;
     };
 
     /// The number of nested event loops currently running, see NestedEventLoopRAII
@@ -519,11 +538,6 @@ public:
         return y * getLogicalDPIYRATIO();
     }
 
-    void setProjectCreatedDuringRC2Or3(bool b);
-
-    //To by-pass a bug introduced in RC3 with the serialization of bezier curves
-    bool wasProjectCreatedDuringRC2Or3() const;
-
     bool isNodeCacheAlmostFull() const;
 
     bool isAggressiveCachingEnabled() const;
@@ -566,12 +580,6 @@ public:
     int isProjectAlreadyOpened(const std::string& projectFilePath) const;
 
     virtual void reloadStylesheets() {}
-
-#ifdef USE_NATRON_GIL
-    void takeNatronGIL();
-
-    void releaseNatronGIL();
-#endif
 
 #ifdef __NATRON_WIN32__
     void registerUNCPath(const QString& path, const QChar& driveLetter);
@@ -620,13 +628,13 @@ public:
     void setOnProjectLoadedCallback(const std::string& pythonFunc);
     void setOnProjectCreatedCallback(const std::string& pythonFunc);
 
-    void requestOFXDIalogOnMainThread(OfxImageEffectInstance* instance, void* instanceData);
+    /// Calls the effect's kOfxActionDialog on the main thread: at once on the main thread, else queued.
+    /// The queued call holds only a weak reference: it does nothing if the effect was destroyed meanwhile.
+    void requestOFXDIalogOnMainThread(const OfxEffectInstancePtr& effect, void* instanceData);
 
 
     ///Closes the application not saving any projects.
     virtual void exitApp(bool warnUserForSave);
-
-    bool isSpawnedFromCrashReporter() const;
 
     virtual void reloadScriptEditorFonts() {}
 
@@ -649,9 +657,30 @@ public:
 
     QString getPySideVersion() const;
 
-    bool initializeOpenGLFunctionsOnce(bool createOpenGLContext = false);
+    /// the loader of the OpenGL functions of the viewer's contexts (Qt's: QOpenGLContext::getProcAddress()),
+    /// given by the GUI before any viewer is created; glad's own loader if none
+    typedef void* (*OpenGLFunctionLoader)(const char* name);
+    void setOpenGLFunctionLoader(OpenGLFunctionLoader loader);
 
-    const std::list<OpenGLRendererInfo>& getOpenGLRenderers() const;
+    /**
+     * @brief Loads glad's OpenGL functions, used by the viewer and the other OpenGL widgets, from the context current on
+     * this thread (a context of Qt's, see setOpenGLFunctionLoader()), once, and checks the viewer's OpenGL requirements.
+     * The renders don't use glad: their contexts are HostSupport's (GPUContextPool).
+     **/
+    bool initializeOpenGLFunctionsOnce();
+
+    /// No OpenGL context for the viewer could be made current: the viewer's requirements are not met, with error
+    void setViewerOpenGLUnavailable(const QString& error);
+
+    /// Saves the OpenGL context current on the main thread for Qt (the GUI's), and returns what makes it current
+    /// again; the GUI gives it (QOpenGLContext). Used around the main thread's use of HostSupport's contexts
+    /// (MainThreadOpenGLGuard).
+    typedef std::function<std::function<void()>()> OpenGLContextSaver;
+    void setOpenGLContextSaver(const OpenGLContextSaver& saver);
+    std::function<void()> saveOpenGLContext() const;
+
+    /// the OpenGL renderers that can render (GPUContextPool::renderers()), listed at startup
+    const std::vector<OpenGLRendererInfo>& getOpenGLRenderers() const;
 
     void refreshOpenGLRenderingFlagOnAllInstances();
 
@@ -666,16 +695,6 @@ public:
 
     virtual void updateAboutWindowLibrariesVersion() {}
 
-    bool isOnWayland() const;
-
-#ifdef __NATRON_WIN32__
-    const OSGLContext_wgl_data* getWGLData() const;
-#endif
-#ifdef __NATRON_LINUX__
-    const OSGLContext_egl_data* getEGLData() const;
-
-    const OSGLContext_glx_data* getGLXData() const;
-#endif
 
     const IOPluginsMap& getFileFormatsForReadingAndReader() const;
     const IOPluginsMap& getFileFormatsForWritingAndWriter() const;
@@ -736,10 +755,6 @@ public Q_SLOTS:
 
     void onQueueRendersChanged(bool queuingEnabled);
 
-    void onCrashReporterNoLongerResponding();
-
-    void onOFXDialogOnMainThreadReceived(OfxImageEffectInstance* instance, void* instanceData);
-
     void onShutDownSignalReceived();
 
 Q_SIGNALS:
@@ -747,9 +762,14 @@ Q_SIGNALS:
 
     void checkerboardSettingsChanged();
 
-    void s_requestOFXDialogOnMainThread(OfxImageEffectInstance* instance, void* instanceData);
-
 protected:
+
+    /// GUI: closes the active popup (menu) or modal dialog, one per call, as Cancel does; returns false if there is none
+    virtual bool closeModalWindows() { return false; }
+
+    /// Whether quitting now would delete the projects under code that uses them: Natron is loading, a nested event
+    /// loop runs (a modal dialog, a menu, a GUI test's waitIdle()), or a project is being saved
+    bool mustDeferQuit() const;
 
     virtual bool initGui(const CLArgs& cl);
     virtual void loadBuiltinNodePlugins(IOPluginsMap* readersMap,
@@ -799,6 +819,9 @@ private:
 
     /// GUI mode: calls quitInstanceNow() from the event loop, not from a nested one
     void queueAfterQuitProcessingCallback(const GenericWatcherCallerArgsPtr& args);
+
+    /// Termination signal: quits the application from the main event loop, once the modal windows are closed
+    void quitOnShutDownSignal();
 
     bool loadInternal(const CLArgs& cl);
 
@@ -877,19 +900,6 @@ void printDismissedDialog(const std::string & title, const std::string & message
 // put global functions in a namespace, see https://google.github.io/styleguide/cppguide.html#Nonmember,_Static_Member,_and_Global_Functions
 namespace NATRON_PYTHON_NAMESPACE {
 /**
- * @brief Ensures that the given Python script as imported the given module
- * and returns the position of the start of the next line after the imports. Note that this position
- * can be the first character after the last one in the script.
- **/
-//std::size_t ensureScriptHasModuleImport(const std::string& moduleName,std::string& script);
-
-/**
- * @brief If the script contains import modules commands, this will return the position of the first character
- * of the next line after the last import call, if there's any, otherwise it returns 0.
- **/
-//std::size_t findNewLineStartAfterImports(std::string& script);
-
-/**
  * @brief Return a handle to the __main__ Python module, containing all global definitions.
  **/
 PyObject* getMainModule();
@@ -907,8 +917,19 @@ PyObject* getMainModule();
 bool interpretPythonScript(const std::string& script, std::string* error, std::string* output,
                            PyObject* globals = NULL, PyObject* locals = NULL);
 
+/**
+ * @brief Runs the content of a Python script file (e.g. init.py, or a script given on the command line) in the
+ * __main__ module, as interpretPythonScript() does: the success depends on the result of the script, not on what
+ * it or other code wrote to sys.stderr. Unlike interpretPythonScript(), sys.exit() in the script exits the
+ * process with its status (as PyRun_SimpleString() does), and error does not contain the script.
+ **/
+bool runPythonScriptFile(const std::string& script, std::string* error, std::string* output);
 
-//void compilePyScript(const std::string& script,PyObject** code);
+/**
+ * @brief Returns the message and traceback of the pending Python exception, and clears it.
+ * The GIL must be held.
+ **/
+std::string takePythonException();
 
 std::string makeNameScriptFriendlyWithDots(const std::string& str);
 std::string makeNameScriptFriendly(const std::string& str);
@@ -948,9 +969,6 @@ class PythonGILLocker
     bool locked; // false if Python was not initialized
 #ifdef DEBUG_PYTHON_GIL
     static QMap<QString, int> pythonCount;
-#ifdef USE_NATRON_GIL
-    static QMap<QString, int> natronCount;
-#endif
 #endif
 public:
     PythonGILLocker();

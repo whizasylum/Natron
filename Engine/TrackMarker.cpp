@@ -475,9 +475,17 @@ TrackMarker::getFullyQualifiedName() const
 void
 TrackMarker::setLabel(const std::string& label)
 {
-    QMutexLocker l(&_imp->trackMutex);
-
-    _imp->trackLabel = label;
+    {
+        QMutexLocker l(&_imp->trackMutex);
+        if (_imp->trackLabel == label) {
+            return;
+        }
+        _imp->trackLabel = label;
+    }
+    TrackerContextPtr context = getContext();
+    if (context) {
+        context->s_trackLabelChanged( shared_from_this() );
+    }
 }
 
 std::string
@@ -1395,6 +1403,8 @@ TrackMarkerPM::initializeKnobs()
         args.setProperty<bool>(kCreateNodeArgsPropOutOfProject, true);
         args.setProperty<bool>(kCreateNodeArgsPropNoNodeGUI, true);
         args.setProperty<std::string>(kCreateNodeArgsPropNodeInitialName, "TrackerPMNode");
+        // TrackerPM is obsolete (kOfxImageEffectPluginPropObsolete): not offered to users, but used here (#1513)
+        args.setProperty<bool>(kCreateNodeArgsPropAllowNonUserCreatablePlugins, true);
 
         node = getContext()->getNode()->getApp()->createNode(args);
         if (!node) {
@@ -1434,7 +1444,14 @@ TrackMarkerPM::initializeKnobs()
     enableRefFrameKnob->setValue(true);
 
     KnobChoicePtr scoreType = getNodeKnob<KnobChoice>(node, kTrackerPMParamScore);
-    scoreType->slaveTo(0, getContext()->getCorrelationScoreTypeKnob(), 0);
+    // The Tracker has a score type parameter only in the builds that offer pattern matching
+    // (NATRON_TRACKER_ENABLE_TRACKER_PM, Debug builds). The others still make pattern-matching tracks, for
+    // Tracker.createTrack(True) and the projects that have one: these keep the score type of their TrackerPM
+    // node (#1949).
+    KnobChoicePtr contextScoreType = getContext()->getCorrelationScoreTypeKnob();
+    if (contextScoreType) {
+        scoreType->slaveTo(0, contextScoreType, 0);
+    }
     scoreTypeKnob = scoreType;
 
     KnobDoublePtr correlationScore = getNodeKnob<KnobDouble>(node, kTrackerPMParamTrackingCorrelationScore);

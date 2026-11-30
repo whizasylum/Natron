@@ -402,7 +402,17 @@ public:
 
     bool isCreatingNodeTree() const;
 
+    /**
+     * @brief Called by CreatingNodeTreeFlag_RAII. When the outermost node tree creation ends, computes the hashes of the
+     * nodes given to computeHashAfterNodeTreeCreation() meanwhile.
+     **/
     void setIsCreatingNodeTree(bool b);
+
+    /**
+     * @brief The inputs of node changed: if a node tree is created, compute its hashes when the outermost tree creation
+     * ends (except on project load) and return true, otherwise return false (see Node::computeHashAfterInputChange()).
+     **/
+    bool computeHashAfterNodeTreeCreation(const NodePtr& node) WARN_UNUSED_RETURN;
 
     virtual void appendToScriptEditor(const std::string& str);
     // Same as appendToScriptEditor(), for plain text (e.g. Python output), which must not be taken for HTML
@@ -416,6 +426,13 @@ public:
     virtual ViewerInstance* getLastViewerUsingTimeline() const { return 0; }
 
     bool loadPythonScript(const QFileInfo& file);
+
+    /**
+     * @brief Runs a project saved in eProjectFileFormatPython (see Project::exportToPython()), with "app" set to this app. Its nodes are
+     * created as a PyPlug's (no file dialogs, no node created callback flagged as user-created).
+     * @returns false, with the Python error in error, if the script raised an exception.
+     **/
+    bool runPythonProjectScript(const QString& filePath, std::string* error);
     virtual void queueRedrawForAllViewers() {}
 
     virtual void renderAllViewers(bool /* canAbort*/) {}
@@ -435,6 +452,10 @@ public:
     virtual void closeLoadProjectSplashScreen() {}
 
     std::string getAppIDString() const;
+
+    // "app = <getAppIDString()>\n", the line that makes "app" this instance in the project callbacks, or nothing in
+    // background mode, where "app" stays app1, also for a Precomp's instance (see getAppIDString())
+    std::string getAppVariableAssignment() const;
     const std::list<NodePtr>& getNodesBeingCreated() const;
     virtual bool isDraftRenderEnabled() const { return false; }
 

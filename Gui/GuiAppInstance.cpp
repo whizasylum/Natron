@@ -241,8 +241,12 @@ GuiAppInstance::aboutToQuit()
         _imp->_gui->close();
         _imp->_gui->deleteLater();
 
-        // Make sure all events are processed
-        qApp->processEvents();
+        // Make sure all events are processed. Another quit (natron.quit(), a termination signal) waits until
+        // this one is done (#1786).
+        {
+            AppManager::NestedEventLoopRAII nestedLoop;
+            qApp->processEvents();
+        }
         // Make sure all deleteLater calls are reached
         qApp->sendPostedEvents(0, QEvent::DeferredDelete);
 
@@ -326,8 +330,10 @@ GuiAppInstance::loadInternal(const CLArgs& cl,
                 Dialogs::printDismissedDialog(title, question);
             } else {
                 StandardButtonEnum reply = Dialogs::questionDialog(title, question, false);
-                bool checkForUpdates = reply == eStandardButtonYes;
-                nSettings->setCheckUpdatesEnabled(checkForUpdates);
+                // not answered (closed by a termination signal, #1730): ask again on the next launch
+                if ( (reply == eStandardButtonYes) || (reply == eStandardButtonNo) ) {
+                    nSettings->setCheckUpdatesEnabled(reply == eStandardButtonYes);
+                }
             }
         }
 
@@ -411,14 +417,15 @@ GuiAppInstance::loadInternal(const CLArgs& cl,
             handleFileOpenEvent( imageFile.toStdString() );
         }
     } else {
-        if ( info.suffix() == QString::fromUtf8("py") ) {
+        const bool isProject = Project::isProjectFile( info.absoluteFilePath() );
+        if ( !isProject && Project::hasPythonFileExtension( info.fileName() ) ) {
             appPTR->setLoadingStatus( tr("Loading script: ") + cl.getScriptFilename() );
 
             ///If this is a Python script, execute it
             loadPythonScript(info);
             execOnProjectCreatedCallback();
-        } else if ( info.suffix() == QString::fromUtf8(NATRON_PROJECT_FILE_EXT) ) {
-            ///Otherwise just load the project specified.
+        } else if (isProject) {
+            ///Otherwise just load the project specified (a .ntp file, or a project saved as a Python script).
             QString name = info.fileName();
             QString path = info.path();
             StrUtils::ensureLastPathSeparator(path);
@@ -496,13 +503,9 @@ GuiAppInstance::findAndTryLoadUntitledAutoSave()
             if ( !getProject()->loadProject(savesDir.path() + QLatin1Char('/'), autoSaveFileName, true) ) {
                 return false;
             }
-        } else {
-            CLArgs cl;
-            AppInstancePtr newApp = appPTR->newAppInstance(cl, false);
-            // newAppInstance() returns NULL, after showing an error dialog, if the new window could not be loaded
-            if ( !newApp || !newApp->getProject()->loadProject(savesDir.path() + QLatin1Char('/'), autoSaveFileName, true) ) {
-                return false;
-            }
+        } else if ( !loadProjectInNewWindow(savesDir.path() + QLatin1Char('/'), autoSaveFileName, true, true) ) {
+            // this window already restored the first auto-save: it must not also create a new project
+            return true;
         }
     }
 
@@ -628,6 +631,29 @@ GuiAppInstance::saveImageFileDialog()
     }
 
     return ret;
+}
+
+AppInstancePtr
+GuiAppInstance::loadProjectInNewWindow(const QString& path,
+                                       const QString& name,
+                                       bool isUntitledAutosave,
+                                       bool attemptToLoadAutosave)
+{
+    CLArgs cl;
+    AppInstancePtr newApp = appPTR->newAppInstance(cl, true);
+
+    // newAppInstance() returns NULL, after showing an error dialog, if the new window could not be loaded:
+    // this crashed, e.g. when app.loadProject() was called after a stale traceback (#1436)
+    if (!newApp) {
+        return AppInstancePtr();
+    }
+    if ( !newApp->getProject()->loadProject(path, name, isUntitledAutosave, attemptToLoadAutosave) ) {
+        newApp->execOnProjectCreatedCallback();
+
+        return AppInstancePtr();
+    }
+
+    return newApp;
 }
 
 Gui*
@@ -1084,7 +1110,10 @@ GuiAppInstance::declareCurrentAppVariable_Python()
 void
 GuiAppInstance::createLoadProjectSplashScreen(const QString& projectFile)
 {
-    QCoreApplication::processEvents();
+    {
+        AppManager::NestedEventLoopRAII nestedLoop; // a quit waits until this returns (#1786)
+        QCoreApplication::processEvents();
+    }
     if (_imp->loadProjectSplash) {
         return;
     }
@@ -1318,11 +1347,8 @@ GuiAppInstance::newProject()
 void
 GuiAppInstance::handleFileOpenEvent(const std::string &filename)
 {
-    QString fileCopy( QString::fromUtf8( filename.c_str() ) );
-
-    fileCopy.replace( QLatin1Char('\\'), QLatin1Char('/') );
-    QString ext = QtCompat::removeFileExtension(fileCopy);
-    if ( ext == QString::fromUtf8(NATRON_PROJECT_FILE_EXT) ) {
+    // the file as given: Project::isProjectFile() may read it (a .py file)
+    if ( Project::isProjectFile( QString::fromUtf8( filename.c_str() ) ) ) {
         AppInstancePtr app = getGui()->openProject(filename);
         if (!app) {
             Dialogs::errorDialog(tr("Project").toStdString(), tr("Failed to open project").toStdString() + ' ' + filename);

@@ -100,8 +100,7 @@ OfxImageEffectInstance::OfxImageEffectInstance(OFX::Host::ImageEffect::ImageEffe
     , _pluginEditHolder()
     , _progressStarted(false)
 {
-    getProps().setGetHook(kNatronOfxExtraCreatedPlanes, (OFX::Host::Property::GetHook*)this);
-
+    getProps().setGetHook(kNatronOfxExtraCreatedPlanes, this);
 }
 
 OfxImageEffectInstance::OfxImageEffectInstance(const OfxImageEffectInstance& other)
@@ -114,6 +113,12 @@ OfxImageEffectInstance::OfxImageEffectInstance(const OfxImageEffectInstance& oth
     , _pluginEditHolder()
     , _progressStarted(false)
 {
+    // A render clone (OfxEffectInstance::createRenderClone()) is a new plug-in instance: HostSupport's copy
+    // constructor gives it a NULL kOfxPropInstanceData and the get hooks of the properties that HostSupport computes
+    // (project size, frame rate...), but not those of Natron's own properties. Without this one, a render clone,
+    // which runs the renders that overlap one on the main instance, would report no extra planes (the project's
+    // default planes and the node's user-created ones).
+    getProps().setGetHook(kNatronOfxExtraCreatedPlanes, this);
 }
 
 OfxImageEffectInstance::~OfxImageEffectInstance()
@@ -603,6 +608,36 @@ OfxImageEffectInstance::getOfxParamOverlayInteractDescProps()
     return interactDescProps;
 }
 
+// the parameter types that never animate in Natron (see newParam())
+static bool
+neverAnimates(const std::string& paramType)
+{
+    return (paramType == kOfxParamTypeBytes) || (paramType == kOfxParamTypeStrChoice);
+}
+
+void
+OfxImageEffectInstance::warnIfAnimates(const std::string& paramName,
+                                       const OFX::Host::Param::Descriptor& descriptor) const
+{
+    if ( !descriptor.getCanAnimate() || !neverAnimates( descriptor.getType() ) ) {
+        return;
+    }
+    // once per plug-in and parameter: newParam() is called for each instance
+    static QMutex warnedMutex;
+    static std::set<std::string> warned;
+    const std::string key = getOfxEffectInstance()->getPluginID() + '/' + paramName;
+    bool warn;
+    {
+        QMutexLocker l(&warnedMutex);
+        warn = warned.insert(key).second;
+    }
+    if (warn) {
+        const char* typeName = (descriptor.getType() == kOfxParamTypeBytes) ? "Bytes" : "StrChoice";
+        std::cerr << getOfxEffectInstance()->getPluginID() << ": Warning: the " << typeName << " parameter " << paramName
+                  << " sets kOfxParamPropAnimates to 1, but Natron doesn't animate " << typeName << " parameters" << std::endl;
+    }
+}
+
 // make a parameter instance
 OFX::Host::Param::Instance *
 OfxImageEffectInstance::newParam(const std::string &paramName,
@@ -638,6 +673,13 @@ OfxImageEffectInstance::newParam(const std::string &paramName,
         instance = ret;
     } else if (paramType == kOfxParamTypeChoice) {
         OfxChoiceInstance *ret = new OfxChoiceInstance(getOfxEffectInstance(), descriptor);
+        knob = ret->getKnob();
+        instance = ret;
+    } else if (paramType == kOfxParamTypeStrChoice) {
+        // OFX 1.5 (kOfxParamHostPropSupportsStrChoice): a menu whose value is the enum of the option. It
+        // doesn't animate (kOfxParamHostPropSupportsStrChoiceAnimation is 0, forced below).
+        warnIfAnimates(paramName, descriptor);
+        OfxStrChoiceInstance *ret = new OfxStrChoiceInstance(getOfxEffectInstance(), descriptor);
         knob = ret->getKnob();
         instance = ret;
     } else if (paramType == kOfxParamTypeRGBA) {
@@ -694,21 +736,7 @@ OfxImageEffectInstance::newParam(const std::string &paramName,
         // no user interface; it doesn't animate (forced below).
         secretByDefault = true;
         enabledByDefault = false;
-        if ( descriptor.getCanAnimate() ) {
-            // once per plug-in and parameter: newParam() is called for each instance
-            static QMutex warnedMutex;
-            static std::set<std::string> warned;
-            const std::string key = getOfxEffectInstance()->getPluginID() + '/' + paramName;
-            bool warn;
-            {
-                QMutexLocker l(&warnedMutex);
-                warn = warned.insert(key).second;
-            }
-            if (warn) {
-                std::cerr << getOfxEffectInstance()->getPluginID() << ": Warning: the Bytes parameter " << paramName
-                          << " sets kOfxParamPropAnimates to 1, but Natron doesn't animate Bytes parameters" << std::endl;
-            }
-        }
+        warnIfAnimates(paramName, descriptor);
         OfxBytesInstance *ret = new OfxBytesInstance(getOfxEffectInstance(), descriptor);
         knob = ret->getKnob();
         instance = ret;
@@ -770,7 +798,7 @@ OfxImageEffectInstance::newParam(const std::string &paramName,
         instance = ret;
         //paramShouldBePersistent = false;
     } else if (paramType == kOfxParamTypeParametric) {
-        OfxParametricInstance* ret = new OfxParametricInstance(getOfxEffectInstance(), descriptor);
+        std::unique_ptr<OfxParametricInstance> ret( new OfxParametricInstance(getOfxEffectInstance(), descriptor) );
         OfxStatus stat = ret->defaultInitializeAllCurves(descriptor);
 
         if (stat == kOfxStatFailed) {
@@ -780,13 +808,15 @@ OfxImageEffectInstance::newParam(const std::string &paramName,
         ret->onCurvesDefaultInitialized();
 
         knob = ret->getKnob();
-        instance = ret;
+        instance = ret.release();
     }
 
     assert(knob);
     if (!instance) {
         throw std::runtime_error( std::string("Parameter ") + paramName + " has unknown OFX type " + paramType );
     }
+    // owned here until it is returned to HostSupport, so that it is deleted if anything below throws (#1609)
+    std::unique_ptr<OFX::Host::Param::Instance> instanceOwner(instance);
 
 #ifdef NATRON_ENABLE_IO_META_NODES
     /**
@@ -802,7 +832,7 @@ OfxImageEffectInstance::newParam(const std::string &paramName,
     OfxParamToKnob* ptk = dynamic_cast<OfxParamToKnob*>(instance);
     assert(ptk);
     if (!ptk) {
-        throw std::logic_error("");
+        throw std::logic_error( std::string("Parameter ") + paramName + " of type " + paramType + " is not an OfxParamToKnob" );
     }
 
     //knob->setName(paramName);
@@ -823,9 +853,10 @@ OfxImageEffectInstance::newParam(const std::string &paramName,
 
     knob->setIsMetadataSlave( isClipPreferencesSlaveParam(paramName) );
     knob->setIsPersistent(persistent);
-    // Bytes params are opaque data, which can't be interpolated: they never animate in Natron, even if the
-    // plug-in sets kOfxParamPropAnimates (HostSupport's default is 0 for them)
-    knob->setAnimationEnabled( descriptor.getCanAnimate() && paramType != kOfxParamTypeBytes );
+    // Bytes params are opaque data, which can't be interpolated, and the keyframes of StrChoice params would
+    // hold option indices: they never animate in Natron, even if the plug-in sets kOfxParamPropAnimates
+    // (HostSupport's default is 0 for them)
+    knob->setAnimationEnabled( descriptor.getCanAnimate() && !neverAnimates(paramType) );
     knob->setSecretByDefault(secretByDefault);
     knob->setDefaultAllDimensionsEnabled(enabledByDefault);
     knob->setHintToolTip( descriptor.getHint() );
@@ -872,7 +903,7 @@ OfxImageEffectInstance::newParam(const std::string &paramName,
 
     ptk->connectDynamicProperties();
 
-    return instance;
+    return instanceOwner.release();
 } // newParam
 
 struct PageOrdered
@@ -971,7 +1002,7 @@ OfxImageEffectInstance::addParamsToTheirParents()
     }
     assert( mainPage != finalPages.end() );
     if ( mainPage == finalPages.end() ) {
-        throw std::logic_error("");
+        throw std::logic_error( getDescriptor().getPlugin()->getIdentifier() + ": no main page for the parameters" );
     }
     // In this pass we check that all parameters belong to a page.
     // For parameters that do not belong to a page, we add them "on the fly" to the page
@@ -1510,7 +1541,14 @@ OfxImageEffectInstance::getClipPreferences_safe(NodeMetadata& defaultPrefs,
                 std::cout << it->first << "->" << outArgs.getStringProperty(depthParamName) << "," << outArgs.getStringProperty(componentParamName) << "," << outArgs.getDoubleProperty(parParamName) << " ";
 #       endif
 
-                defaultPrefs.setBitDepth( inputNb, OfxClipInstance::ofxDepthToNatronDepth( outArgs.getStringProperty(depthParamName) ) );
+                // A depth that the plug-in may not set (the property is read-only, see
+                // setupClipPreferencesArgsFromMetadata()) keeps the host's value even if the plug-in wrote it (the
+                // ePluginReadOnlyWarn policy accepts the write): "the host will transparently map all of an effect's
+                // input and output clips to a single depth" (ofxClipPreferences.rst), the deepest of the inputs.
+                const OFX::Host::Property::String* depthProp = outArgs.fetchStringProperty(depthParamName);
+                if ( depthProp && !depthProp->getPluginReadOnly() ) {
+                    defaultPrefs.setBitDepth( inputNb, OfxClipInstance::ofxDepthToNatronDepth( depthProp->getValue() ) );
+                }
                 ImagePlaneDesc plane, pairedPlane;
                 std::string ofxComponentsType = outArgs.getStringProperty(componentParamName);
                 ImagePlaneDesc::mapOFXComponentsTypeStringToPlanes(ofxComponentsType, &plane, &pairedPlane);
@@ -1661,6 +1699,43 @@ OfxImageEffectDescriptor::OfxImageEffectDescriptor(const OFX::Host::ImageEffect:
 {
 }
 
+namespace {
+// OFX 1.5.1 (ofxParam.h): kOfxParamPropHasHostOverlayHandle, on parameter descriptors, read only for the
+// plug-in, "If set to 1, then the host is flagging that there is some sort of native user overlay interface
+// handle available for the given parameter". Natron's native handle is a point, which it draws on its own
+// only for the Double2D parameters of type kOfxParamDoubleTypeXYAbsolute or
+// kOfxParamDoubleTypeNormalisedXYAbsolute (OfxDouble2DInstance's constructor). The plug-in sets the type
+// after paramDefine(), so the value is updated whenever it sets kOfxParamPropDoubleType (#1932).
+void
+updateHasHostOverlayHandle(OFX::Host::Param::Descriptor& param)
+{
+    const std::string& type = param.getDoubleType();
+    const bool hasHandle = (type == kOfxParamDoubleTypeXYAbsolute) || (type == kOfxParamDoubleTypeNormalisedXYAbsolute);
+
+    param.getProperties().setIntProperty(kOfxParamPropHasHostOverlayHandle, hasHandle ? 1 : 0);
+}
+
+class HostOverlayHandleHook
+    : public OFX::Host::Property::NotifyHook
+{
+public:
+    explicit HostOverlayHandleHook(OFX::Host::Param::Descriptor& param)
+        : _param(param)
+    {
+    }
+
+    virtual void notify(const std::string& /*name*/,
+                        bool /*singleValue*/,
+                        int /*indexOrN*/) OFX_EXCEPTION_SPEC OVERRIDE FINAL
+    {
+        updateHasHostOverlayHandle(_param);
+    }
+
+private:
+    OFX::Host::Param::Descriptor& _param;
+};
+} // anonymous namespace
+
 OFX::Host::Param::Descriptor *
 OfxImageEffectDescriptor::paramDefine(const char *paramType,
                                       const char *name)
@@ -1670,16 +1745,10 @@ OfxImageEffectDescriptor::paramDefine(const char *paramType,
     OFX::Host::Param::Descriptor *ret = OFX::Host::Param::SetDescriptor::paramDefine(paramType, name);
 
     if (std::strcmp(paramType, kOfxParamTypeDouble2D) == 0) {
-        OFX::Host::Property::Set& props = ret->getProperties();
-        const std::string& type = ret->getDoubleType();
-        // only kOfxParamDoubleTypeXYAbsolute and kOfxParamDoubleTypeNormalisedXYAbsolute are be supported
-        if (  //type == kOfxParamDoubleTypePlain ||
-                                                   ( type == kOfxParamDoubleTypeNormalisedXYAbsolute) ||
-                                                   //type == kOfxParamDoubleTypeNormalisedXY ||
-                                                   //type == kOfxParamDoubleTypeXY ||
-                                                   ( type == kOfxParamDoubleTypeXYAbsolute) ) {
-            props.setIntProperty(kOfxParamPropHasHostOverlayHandle, 1);
-        }
+        // the type is still HostSupport's default here (kOfxParamDoubleTypePlain)
+        updateHasHostOverlayHandle(*ret);
+        _hostOverlayHandleHooks.push_back( std::make_unique<HostOverlayHandleHook>(*ret) );
+        ret->getProperties().addNotifyHook( kOfxParamPropDoubleType, _hostOverlayHandleHooks.back().get() );
     }
 
     return ret;

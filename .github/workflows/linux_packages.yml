@@ -8,15 +8,28 @@ name: Linux packages
 # 2. the package: tools/jenkins/launchBuildMain.sh in the SDK image (CMake builds of Natron and
 #    the plug-ins, the bundled unit tests, the portable archive, whose system libraries and
 #    symbol versions build-Linux-installer.sh checks against Rocky Linux 9.0, checkBundle);
-# 3. Natron-Tests (master) on the archive, in a clean rockylinux/rockylinux:9 container
-#    (tools/docker/natron-test.sh): <name>-tests.txt, <name>-unit_tests_failures.zip.
+# 3. Natron-Tests (master, or the natron_tests_ref input) on the archive, in a clean rockylinux/rockylinux:9 container
+#    (tools/docker/natron-test.sh): <name>-tests.txt, <name>-unit_tests_failures.zip;
+# 4. Natron-Tests on the archive again, directly on the latest Ubuntu runner of each arch, with
+#    the runtime libraries that a desktop has installed (natron-test.sh -H; #1964, #1965): newer
+#    glibc, libstdc++ and X11/GL libraries than Rocky Linux 9's. The runner image has much more
+#    than a desktop, so only the Rocky Linux 9 job (and checkBundle) catches a library missing
+#    from the archive. Job 4 (test_latest) also runs the JPEG XL round trip (Tests/gui/headless_jpegxl_roundtrip.py,
+#    #980) with the archive's NatronRenderer, where it must not skip.
 # Weekly (Sunday), on demand, and on pre-release tags (v2.6.0-rc1, -beta1, -alpha.1, ...), whose release gets the
 # archives and the test results; never on pull requests. The archives and the test results are
-# kept 14 days as workflow artifacts. Never skipped: the plug-ins are built from their moving
-# branches (Global/plugin-branches.sh). GPL only (no COMMERCIAL build, see tools/jenkins/README.md).
+# kept 14 days as workflow artifacts. On RB-2.6, the weekly and on-demand runs whose packages and
+# Natron-Tests all passed also replace the archives and their test results on the rolling
+# natron_testing pre-release, for the plug-ins' CI and the testers (#1925, see the natron_testing
+# job). Never skipped: the plug-ins are built from their moving branches
+# (Global/plugin-branches.sh). GPL only (no COMMERCIAL build, see tools/jenkins/README.md).
 on:
   workflow_dispatch:
     inputs:
+      natron_tests_ref:
+        description: 'Natron-Tests branch, tag or full commit SHA (actions/checkout takes no short SHA) to test with (default master), e.g. the branch of a Natron-Tests pull request'
+        required: false
+        default: master
       rebuild_sdk:
         description: 'Rebuild the SDK image from scratch (newest Rocky Linux 9 base image and packages, no layer cache), even if its definition did not change'
         type: boolean
@@ -202,6 +215,7 @@ jobs:
     - name: Build Natron, the plug-ins and the portable archive
       env:
         SDK_IMAGE: ${{ needs.sdk_check.outputs.image }}:${{ needs.sdk_check.outputs.hash }}-${{ matrix.docker_arch }}
+        ARCH: ${{ matrix.arch }}
       run: |
         work="$RUNNER_TEMP/natron-build"
         mkdir -p "$work/builds" "$work/tmp"
@@ -236,14 +250,38 @@ jobs:
         df -h /
         archive=$(find "$work/builds" -name '*-no-installer.tar.xz' | head -1)
         [ -n "$archive" ] || { echo "Error: no portable archive in $work/builds"; exit 1; }
+        # no Python caches under Plugins/, as written by the Tests runs of the build and packaging (#1923)
+        listing=$(tar tJf "$archive")
+        caches=$(grep '/Plugins/.*__pycache__/' <<< "$listing" || true)
+        [ -z "$caches" ] || { echo "Error: the portable archive has Python caches under Plugins/:"; echo "$caches" | head -20; exit 1; }
         mkdir -p dist
         # cp: the build directories belong to root (the container)
         cp "$archive" dist/
+        # the commits that the build used, as build-natron.sh gives them to the About dialog
+        # (GitVersion.h): OPENFX_<P>_GIT_COMMIT, or else OPENFX_<P>_GIT_BRANCH, which
+        # checkoutRepository sets to the commit it checked out. One "<repository> <commit>" line
+        # each, for the natron_testing release (natron_testing job)
+        options="$(dirname "$archive")/buildOptions.sh"
+        if [ -f "$options" ]; then
+            option() { sed -n "s/^$1=//p" "$options" | tail -1 | tr -d "\"'"; }
+            {
+                echo "Natron $(option NATRON_GIT_COMMIT)"
+                for p in IO MISC ARENA GMIC; do
+                    commit=$(option "OPENFX_${p}_GIT_COMMIT")
+                    echo "openfx-${p,,} ${commit:-$(option "OPENFX_${p}_GIT_BRANCH")}"
+                done
+            } > "dist/Natron-Linux-$ARCH-commits.txt"
+            cat "dist/Natron-Linux-$ARCH-commits.txt"
+        else
+            echo "::warning::no $options: no commits file"
+        fi
         ls -l dist
     - uses: actions/upload-artifact@v4
       with:
         name: Natron-Linux-${{ matrix.arch }}
-        path: dist/*.tar.xz
+        path: |
+          dist/*.tar.xz
+          dist/*-commits.txt
         compression-level: 0
         retention-days: 14
         if-no-files-found: error
@@ -270,7 +308,7 @@ jobs:
     - uses: actions/checkout@v4
       with:
         repository: NatronGitHub/Natron-Tests
-        ref: master
+        ref: ${{ inputs.natron_tests_ref || 'master' }}
         path: Natron-Tests
         persist-credentials: false
     - uses: actions/download-artifact@v4
@@ -278,7 +316,9 @@ jobs:
         name: Natron-Linux-${{ matrix.arch }}
         path: dist
     - name: Run Natron-Tests in a clean Rocky Linux 9 container
-      run: tools/docker/natron-test.sh -n Natron-Tests -o results dist/*.tar.xz
+      run: |
+        echo "Natron-Tests: $(git -C Natron-Tests log -1 --format='%h %cs %s')" | tee -a "$GITHUB_STEP_SUMMARY"
+        tools/docker/natron-test.sh -n Natron-Tests -o results dist/*.tar.xz
     - uses: actions/upload-artifact@v4
       if: always()
       with:
@@ -287,15 +327,91 @@ jobs:
         retention-days: 14
         if-no-files-found: warn
 
+  # The same suite, on the latest Ubuntu runner of each arch, directly on the host: the archive
+  # installed as a user would (extracted into a new directory, run with a new empty HOME and a
+  # clean environment), with newer system libraries than Rocky Linux 9's (#1964, #1965). The
+  # results are named as in the test job; the artifact name doesn't match Natron-Linux-*, so the
+  # release job attaches only the Rocky Linux 9 results.
+  test_latest:
+    needs: package
+    if: ${{ !cancelled() && needs.package.result != 'skipped' }}
+    name: Natron-Tests ${{ matrix.arch }} on ${{ matrix.runner }}
+    timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - arch: x86_64
+          runner: ubuntu-26.04
+        - arch: aarch64
+          runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        repository: NatronGitHub/Natron-Tests
+        ref: ${{ inputs.natron_tests_ref || 'master' }}
+        path: Natron-Tests
+        persist-credentials: false
+    - uses: actions/download-artifact@v4
+      with:
+        name: Natron-Linux-${{ matrix.arch }}
+        path: dist
+    - name: Install the runtime libraries that every desktop has
+      run: |
+        # Ubuntu's names for the system libraries that the archive never bundles (INSTALL_LINUX.md,
+        # "Runtime requirements of the Linux binaries"; the dnf list of natron-test.sh): libgomp,
+        # GLVND's libGL/libEGL/libOpenGL (with Ubuntu's Mesa, which they depend on; no Xvfb:
+        # NatronRenderer needs no display), the X11 client libraries and the core libxcb (not the
+        # xcb extension, xcb-util and xkbcommon libraries, which the archive bundles, #2024) and
+        # ALSA, which Qt's libraries link to, and fontconfig with a font. Most of them are already
+        # on the runner image. Plus the tools that runTests.sh uses (zip, unzip, xz).
+        sudo apt-get update -q
+        sudo apt-get install -y -q --no-install-recommends libgomp1 libgl1 libegl1 libopengl0 \
+            libx11-6 libx11-xcb1 libxext6 libxrender1 libxi6 libxfixes3 libxrandr2 libxcursor1 \
+            libxinerama1 libxcomposite1 libxdamage1 libxtst6 libsm6 libice6 libxcb1 \
+            libasound2t64 fontconfig fonts-dejavu-core zip unzip xz-utils
+        . /etc/os-release
+        echo "$PRETTY_NAME, $(ldd --version | head -1), $(uname -m)"
+    - name: Run Natron-Tests on the latest Ubuntu
+      run: |
+        echo "Natron-Tests: $(git -C Natron-Tests log -1 --format='%h %cs %s')" | tee -a "$GITHUB_STEP_SUMMARY"
+        tools/docker/natron-test.sh -H -n Natron-Tests -o results dist/*.tar.xz
+    - name: JPEG XL round trip with the archive's NatronRenderer (#980)
+      # the archive's OpenImageIO has libjxl and its openfx-io includes openfx-io#483: the test must run, not skip
+      if: ${{ !cancelled() }}
+      run: |
+        d=$(mktemp -d)
+        tar -xJf dist/*.tar.xz -C "$d"
+        P=$(echo "$d"/*-no-installer)
+        env -i HOME="$d" PATH=/usr/bin:/bin LANG=C.UTF-8 NATRON_DISK_CACHE_PATH="$d/cache" \
+            NATRON_TEST_REQUIRE_JPEGXL=1 OCIO="$P/Resources/OpenColorIO-Configs/blender/config.ocio" \
+            timeout -k 10 600 "$P/NatronRenderer" -t "$PWD/Tests/gui/headless_jpegxl_roundtrip.py" < /dev/null
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: Natron-Tests-Linux-${{ matrix.arch }}-${{ matrix.runner }}
+        path: results/
+        retention-days: 14
+        if-no-files-found: warn
+
   # pre-release tags only: attach the archives and the test results to the GitHub pre-release
   release:
     needs: [package, test]
-    # what was built, even if one arch failed
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') && needs.package.result != 'skipped' }}
+    # what was built, even if one arch failed; never the results of a natron_tests_ref under test
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') && (inputs.natron_tests_ref || 'master') == 'master' && needs.package.result != 'skipped' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+        sparse-checkout: .github/workflows/attach_to_prerelease.sh
+        sparse-checkout-cone-mode: false
     - uses: actions/download-artifact@v4
       with:
         pattern: Natron-Linux-*
@@ -308,7 +424,74 @@ jobs:
       run: |
         # no archive at all (both arches failed): no release
         ls -l dist/*.tar.xz
-        gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --title "$GITHUB_REF_NAME" --notes "Natron $GITHUB_REF_NAME (pre-release)"
         shopt -s nullglob
-        gh release upload "$GITHUB_REF_NAME" dist/*.tar.xz dist/*-tests.txt dist/*-tests-summary.txt dist/*-unit_tests_failures.zip --clobber
+        .github/workflows/attach_to_prerelease.sh "$GITHUB_REF_NAME" dist/*.tar.xz dist/*-tests.txt dist/*-tests-summary.txt dist/*-unit_tests_failures.zip
+
+  # RB-2.6, weekly and on demand only (never pull requests, tags or other branches): replace the
+  # Linux assets of the rolling public pre-release natron_testing, which the plug-in repositories'
+  # CI downloads without a token (#1925; Documentation/source/devel/guitesting.rst), under stable
+  # names (attach_to_prerelease.sh -r), per arch: Natron-<branch>-Linux-<arch>.tar.xz (the
+  # portable archive) with its .sha256 and -commit.txt, -commits.txt (the commits of Natron and of
+  # the bundled plug-ins: the plug-ins are built from moving branches), and the Natron-Tests
+  # results of the Rocky Linux 9 test job: -tests-summary.txt, -tests.txt and -tests-failures.zip
+  # (with its .sha256). Then natron_testing-commit.txt (the Natron commit they were built from,
+  # whose Tests/gui/natronheadless.py and natrontest.py the plug-in tests use), last, once the
+  # archives are in place. The release and its tag are created at the first run; later runs only
+  # replace these assets (the tag doesn't move: the commit is in natron_testing-commit.txt), never
+  # the release notes, which are maintained by hand. The other package workflows
+  # (macos_x86_64.yml, build_installer.yml) publish theirs the same way.
+  natron_testing:
+    needs: [package, test, test_latest]
+    # all or nothing, so that both archives match natron_testing-commit.txt: the result of a matrix
+    # job is success only if every arch succeeded (package: built and checked, test and
+    # test_latest: Natron-Tests passed on Rocky Linux 9 and on the latest Ubuntu, known failures
+    # excepted, and so did the JPEG XL round trip; the plug-ins' CI runs on recent Ubuntu runners),
+    # with Natron-Tests master (not a natron_tests_ref under test). A package is published only if
+    # its tests passed, and always with its test results, so that the results on the release are
+    # those of the package there.
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/RB-2.6' && (inputs.natron_tests_ref || 'master') == 'master' && needs.package.result == 'success' && needs.test.result == 'success' && needs.test_latest.result == 'success' }}
+    runs-on: ubuntu-24.04
+    # one natron_testing publish of this workflow at a time (never a group shared with the other
+    # package workflows, which publish other assets)
+    concurrency:
+      group: natron_testing-${{ github.workflow }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+        sparse-checkout: .github/workflows/attach_to_prerelease.sh
+        sparse-checkout-cone-mode: false
+    - uses: actions/download-artifact@v4
+      with:
+        pattern: Natron-Linux-*
+        path: dist
+    - name: Replace the natron_testing assets
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        for arch in x86_64 aarch64; do
+            src=(dist/Natron-Linux-"$arch"/*-no-installer.tar.xz)
+            [ ${#src[@]} = 1 ] && [ -f "${src[0]}" ] || { echo "Error: expected one archive in dist/Natron-Linux-$arch"; ls -l "dist/Natron-Linux-$arch"; exit 1; }
+            # the name of the build, as natron-test.sh names the test results
+            build=$(basename "${src[0]}" -no-installer.tar.xz)
+            mv "${src[0]}" "dist/$build.tar.xz"
+            commits=(dist/Natron-Linux-"$arch"/*-commits.txt)
+            [ ${#commits[@]} = 1 ] && [ -f "${commits[0]}" ] || { echo "Error: expected one commits file in dist/Natron-Linux-$arch"; ls -l "dist/Natron-Linux-$arch"; exit 1; }
+            mv "${commits[0]}" "dist/$build-commits.txt"
+            results=dist/Natron-Linux-$arch-tests
+            for f in "$results/$build-tests-summary.txt" "$results/$build-tests.txt"; do
+                [ -f "$f" ] || { echo "Error: no $f"; ls -l "$results"; exit 1; }
+            done
+            failures=()
+            [ ! -f "$results/$build-unit_tests_failures.zip" ] || failures=("$results/$build-unit_tests_failures.zip")
+            .github/workflows/attach_to_prerelease.sh -r "$build" "Natron-$GITHUB_REF_NAME-Linux-$arch" natron_testing \
+                "dist/$build.tar.xz" "dist/$build-commits.txt" \
+                "$results/$build-tests-summary.txt" "$results/$build-tests.txt" "${failures[@]}"
+        done
+        # first and only line: the Natron commit (the per-arch commits files also have it)
+        echo "$GITHUB_SHA" > dist/natron_testing-commit.txt
+        .github/workflows/attach_to_prerelease.sh natron_testing dist/natron_testing-commit.txt

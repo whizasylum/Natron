@@ -33,6 +33,7 @@
 #include <map>
 #include <list>
 #include <bitset>
+#include <unordered_set>
 
 CLANG_DIAG_OFF(deprecated)
 #include <QMetaType>
@@ -223,6 +224,16 @@ public:
      **/
     U64 getHashValue() const;
 
+    /**
+     * @brief Recomputes the hashes after a change of the inputs of this node: its own hash, the hashes downstream, and,
+     * for a group, the hashes of the nodes inside it that read its inputs. While a node tree is created
+     * (CreatingNodeTreeFlag_RAII: a paste, a PyPlug instance, a Python project), this is done when the outermost tree
+     * creation ends (AppInstance::setIsCreatingNodeTree()), once the whole tree is connected (#1847). On project load,
+     * the hashes are computed from the saved knobs ages when the input-related data are refreshed
+     * (refreshAllInputRelatedData()).
+     **/
+    void computeHashAfterInputChange();
+
     virtual std::string getCacheID() const OVERRIDE FINAL;
 
     /**
@@ -245,20 +256,19 @@ public:
     void setKnobsFrozen(bool frozen);
 
 
-    /*Returns in viewers the list of all the viewers connected to this node*/
+    /**
+     * @brief Appends to viewers the Viewers downstream of this node (this node included), each once, in the order of a
+     * depth-first walk through the outputs (getOutputsWithGroupRedirection()) that visits each node once and doesn't go
+     * past a Viewer. The walk is iterative (#1950). Takes the locks of getOutputsWithGroupRedirection() one call at a
+     * time, and no other lock.
+     **/
     void hasViewersConnected(std::list<ViewerInstance* >* viewers) const;
 
+    /**
+     * @brief The same for the output nodes (isOutput(): Writers, DiskCache, Viewers...) other than GroupOutput nodes: the
+     * walk doesn't go past an output node.
+     **/
     void hasOutputNodesConnected(std::list<OutputEffectInstance* >* writers) const;
-
-private:
-
-    void hasViewersConnectedInternal(std::list<ViewerInstance* >* viewers,
-                                     std::list<const Node*>* markedNodes) const;
-
-    void hasOutputNodesConnectedInternal(std::list<OutputEffectInstance* >* writers,
-                                         std::list<const Node*>* markedNodes) const;
-
-public:
 
     /**
      * @brief Forwarded to the live effect instance
@@ -641,7 +651,8 @@ public:
     bool shouldCacheOutput(bool isFrameVaryingOrAnimated, double time, ViewIdx view, int visitsCount) const;
 
     /**
-     * @brief If the session is a GUI session, then this function sets the position of the node on the nodegraph.
+     * @brief Sets the position of the node on the nodegraph. Without a NodeGui (an application without a GUI,
+     * NatronRenderer), the position, size and colour are kept by the node (see getGuiDataWithoutGui()).
      **/
     void setPosition(double x, double y);
     void getPosition(double *x, double *y) const;
@@ -650,10 +661,31 @@ public:
     void getSize(double* w, double* h) const;
 
     /**
-     * @brief Get the colour of the node as it appears on the nodegraph.
+     * @brief Get the colour of the node as it appears on the nodegraph. False if it has none: without a NodeGui,
+     * if neither its project file nor setColor() gave it one.
      **/
     bool getColor(double* r, double *g, double* b) const;
     void setColor(double r, double g, double b);
+
+    /**
+     * @brief The colour of a new node on the nodegraph, from its kind (reader, writer...) or the group of its plug-in, as
+     * set in the preferences.
+     **/
+    void getDefaultColor(double* r, double* g, double* b) const;
+
+    /**
+     * @brief Whether the node has GUI data: a NodeGui, or without one, the data of getGuiDataWithoutGui().
+     **/
+    bool hasGuiData() const;
+
+    /**
+     * @brief Without a NodeGui (an application without a GUI: NatronRenderer, natron-python), the GUI data that the
+     * project file (setGuiDataWithoutGui()) or setPosition(), setSize() and setColor() gave the node, so that saving
+     * the project keeps them (see Project::saveProjectInternal()). A copy, without children; null if there are none,
+     * or if the node has a NodeGui.
+     **/
+    NodeGuiSerializationPtr getGuiDataWithoutGui() const;
+    void setGuiDataWithoutGui(const NodeGuiSerialization& data);
 
 
     std::string getKnobChangedCallback() const;
@@ -773,6 +805,20 @@ public:
      **/
     void destroyNode(bool blockingDestroy, bool autoReconnect);
 
+    /* Marks the run of a Python callback of a node (onParamChanged, onInputChanged, onNodeCreated,
+       onNodeDeletion) in this thread: while one runs, destroyNode(false) doesn't destroy the node at once,
+       since the code that runs the callback may still use the node it destroys. */
+    class PythonCallbackScope
+    {
+    public:
+        PythonCallbackScope();
+        ~PythonCallbackScope();
+        PythonCallbackScope(const PythonCallbackScope&) = delete;
+        PythonCallbackScope& operator=(const PythonCallbackScope&) = delete;
+
+        static bool isRunning();
+    };
+
 private:
 
     void doDestroyNodeInternalEnd(bool autoReconnect);
@@ -863,7 +909,7 @@ public:
 
 private:
 
-    void clearPersistentMessageRecursive(std::list<Node*>& markedNodes);
+    void clearPersistentMessageUpstream();
 
     void clearPersistentMessageInternal();
 
@@ -901,8 +947,6 @@ public:
     QMutex & getRenderInstancesSharedMutex();
 
     void refreshPreviewsRecursivelyDownstream(double time);
-
-    void refreshPreviewsRecursivelyUpstream(double time);
 
     void incrementKnobsAge();
 
@@ -1000,14 +1044,14 @@ private:
 public:
 
     /**
-     * @brief Returns whether this node or one of its inputs (recursively) is marked as
-     * eSequentialPreferenceOnlySequential
-     *
-     * @param nodeName If the return value is true, this will be set to the name of the node
-     * which is sequential.
-     *
+     * @brief The nodes on the paths from this node up to target through the inputs (getInput(), with the group
+     * redirections), this node and target included, or none if target is neither this node nor upstream of it. The
+     * walk doesn't go upstream of target. The nodes are in the order in which the recursion
+     *     visit(n) { if (n leads to target) { add n; if (n != target) { for (input : inputs of n) visit(input); } } }
+     * first reaches them, but each node is visited once: that recursion is exponential on chains of diamonds (#1628).
+     * Takes the locks of getInput() one at a time, and no other lock.
      **/
-    bool hasSequentialOnlyNodeUpstream(std::string & nodeName) const;
+    NodesList getNodesOnPathsUpstreamTo(const Node* target) const;
 
 
     /**
@@ -1333,7 +1377,8 @@ public:
     double getHostMixingValue(double time, ViewIdx view) const;
 
     void removeAllImagesFromCacheWithMatchingIDAndDifferentKey(U64 nodeHashKey);
-    void removeAllImagesFromCache(bool blocking);
+    // Returns false if the entries are not removed (there is no app, or the project is closing or loading)
+    bool removeAllImagesFromCache(bool blocking);
 
     bool isDraftModeUsed() const;
     bool isInputRelatedDataDirty() const;
@@ -1387,7 +1432,17 @@ private:
 
     bool setStreamWarningInternal(StreamWarningEnum warning, const QString& message);
 
-    void computeHashRecursive(std::list<Node*>& marked);
+    /**
+     * @brief Recomputes the hash of this node and, if it changed, of the nodes downstream, except those in marked.
+     * Adds the nodes whose hash it computes to marked.
+     **/
+    void computeHashDownstream(std::unordered_set<const Node*>& marked);
+
+    /**
+     * @brief Recomputes the hash of this node. Returns the nodes whose hash must be recomputed next, in order: its outputs
+     * and the nodes of its RotoPaint tree if its hash changed, nothing otherwise.
+     **/
+    NodesList computeHashOfThisNode();
 
     /**
      * @brief Refreshes the node hash depending on its context (knobs age, inputs etc...)
@@ -1397,7 +1452,26 @@ private:
 
     void refreshCreatedViews(KnobI* knob, bool silent);
 
-    void refreshInputRelatedDataRecursiveInternal(std::set<Node*>& markedNodes);
+    // The nodes already reached by a refresh of the input-related data: visited by the walk downstream
+    // (refreshInputRelatedDataRecursiveInternal()), and refreshed by the walk upstream through the dirty inputs
+    // (refreshInputRelatedDataInternal()). A node refreshed upstream is still visited downstream, so that its other
+    // outputs are refreshed too (#1951).
+    struct InputRelatedDataRefresh
+    {
+        std::set<Node*> visitedDownstream;
+        std::set<Node*> refreshedUpstream;
+    };
+
+    void refreshInputRelatedDataRecursiveInternal(InputRelatedDataRefresh& refresh);
+
+    // The nodes that the walks of the input-related data (markInputRelatedDataDirtyRecursive(),
+    // refreshInputRelatedDataRecursiveInternal()) visit after this one: its outputs, one node at a time. Unlike
+    // getOutputsWithGroupRedirection(), they don't jump over the containers: from a Group node, its Input nodes; from
+    // an Output node (or the output node of a Precomp), the outputs of its Group (or Precomp) node; else the outputs
+    // of this node, Group nodes included (#2100). The outputs of a Group node are not listed: their data depends on
+    // the inputs of the Group only through its Input nodes, so a Group without Input nodes, or whose Input nodes lead
+    // to nothing, doesn't reach them, which is correct.
+    void getInputRelatedDataOutputs(NodesList& outputs) const;
 
     void refreshInputRelatedDataRecursive();
 
@@ -1409,11 +1483,9 @@ private:
 
     void markInputRelatedDataDirtyRecursive();
 
-    void markInputRelatedDataDirtyRecursiveInternal(std::list<Node*>& markedNodes, bool recurse);
-
     bool refreshAllInputRelatedData(bool hasSerializationData, const std::vector<NodeWPtr>& inputs);
 
-    bool refreshInputRelatedDataInternal(bool domarking, std::set<Node*>& markedNodes);
+    void refreshInputRelatedDataInternal(InputRelatedDataRefresh& refresh);
 
     bool refreshDraftFlagInternal(const std::vector<NodeWPtr>& inputs);
 

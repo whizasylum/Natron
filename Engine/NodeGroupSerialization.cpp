@@ -25,10 +25,12 @@
 
 #include "NodeGroupSerialization.h"
 
+#include <algorithm> // std::max
 #include <cassert>
 #include <stdexcept>
 
 #include <QDateTime>
+#include <QFile>
 #include <QFileInfo>
 
 #include "Engine/AppManager.h"
@@ -36,10 +38,10 @@
 #include "Engine/Settings.h"
 #include "Engine/AppInstance.h"
 #include "Engine/NodeGroup.h"
+#include "Engine/Plugin.h"
 #include "Engine/RotoLayer.h"
 #include "Engine/ViewerInstance.h"
 
-#include <SequenceParsing.h> // for removePath
 
 NATRON_NAMESPACE_ENTER
 
@@ -58,6 +60,9 @@ NodeCollectionSerialization::initialize(const NodeCollection& group)
             _serializedNodes.push_back(state);
         }
     }
+    // the Viewers of the project file, in background mode (see restoreFromSerialization())
+    const std::list<NodeSerializationPtr> viewers = group.getViewersWithoutGui();
+    _serializedNodes.insert( _serializedNodes.end(), viewers.begin(), viewers.end() );
 }
 
 static QString lookForFileRecursively(const QString& dirPath, const QString& filenameUnPathed)
@@ -71,13 +76,56 @@ static QString lookForFileRecursively(const QString& dirPath, const QString& fil
     }
     QStringList subDirs = d.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
     for (QStringList::const_iterator it = subDirs.begin(); it != subDirs.end(); ++it) {
-        QString ret = lookForFileRecursively(*it, filenameUnPathed);
+        // entryList() gives names: not relative to the current directory (#1645)
+        QString ret = lookForFileRecursively(d.absoluteFilePath(*it), filenameUnPathed);
         if (!ret.isEmpty()) {
             return ret;
         }
     }
     return QString();
 
+}
+
+QString
+NodeCollectionSerialization::findPyPlugScript(const std::string& savedModule)
+{
+    QString savedPath = QString::fromUtf8( savedModule.c_str() );
+    //Workaround a bug introduced in Natron where we were not saving the .py extension
+    if ( !savedPath.endsWith( QString::fromUtf8(".py") ) ) {
+        savedPath.append( QString::fromUtf8(".py") );
+    }
+    // after the last / or \ (a path saved on Windows may use backslashes)
+    const QString fileName = savedPath.mid( std::max( savedPath.lastIndexOf( QLatin1Char('/') ), savedPath.lastIndexOf( QLatin1Char('\\') ) ) + 1 );
+
+    // the PyPlugs of this Natron first (Plugin::getPythonModule() has no .py extension)
+    const PluginsMap& plugins = appPTR->getPluginsList();
+    for (PluginsMap::const_iterator it = plugins.begin(); it != plugins.end(); ++it) {
+        for (PluginVersionsOrdered::const_reverse_iterator itv = it->second.rbegin(); itv != it->second.rend(); ++itv) {
+            const QString& module = (*itv)->getPythonModule();
+            if ( !module.isEmpty() ) {
+                const QString script = module + QString::fromUtf8(".py");
+                if ( (QFileInfo(script).fileName() == fileName) && QFile::exists(script) ) {
+                    return script;
+                }
+            }
+        }
+    }
+
+    // a file name alone is not looked for in the current directory
+    if ( !QFileInfo(savedPath).isRelative() && QFile::exists(savedPath) ) {
+        return savedPath;
+    }
+
+    // search by file name: the saved path doesn't exist here (#1645)
+    const QStringList natronPaths = appPTR->getAllNonOFXPluginsPaths();
+    for (int i = 0; i < natronPaths.size(); ++i) {
+        const QString found = lookForFileRecursively(natronPaths[i], fileName);
+        if ( !found.isEmpty() ) {
+            return found;
+        }
+    }
+
+    return QString();
 }
 
 NodesRestoreStatus
@@ -111,7 +159,8 @@ NodeCollectionSerialization::restoreFromSerialization(const std::list<NodeSerial
         std::string pluginID = (*it)->getPluginID();
 
         if ( appPTR->isBackground() && ( (pluginID == PLUGINID_NATRON_VIEWER) || (pluginID == "Viewer") ) ) {
-            //if the node is a viewer, don't try to load it in background mode
+            // there are no Viewers in background mode: keep it, to save it with the project
+            group->addViewerWithoutGui(*it);
             continue;
         }
 
@@ -161,33 +210,14 @@ NodeCollectionSerialization::restoreFromSerialization(const std::list<NodeSerial
         bool usingPythonModule = false;
         if ( !pythonModuleAbsolutePath.empty() ) {
             unsigned int savedPythonModuleVersion = (*it)->getPythonModuleVersion();
-            QString qPyModulePath = QString::fromUtf8( pythonModuleAbsolutePath.c_str() );
-            //Workaround a bug introduced in Natron where we were not saving the .py extension
-            if ( !qPyModulePath.endsWith( QString::fromUtf8(".py") ) ) {
-                qPyModulePath.append( QString::fromUtf8(".py") );
-            }
             // The path that has been saved in the project might not be corresponding on this computer.
-            // First try with the saved path
-            // Then search through all PyPlug search paths recursively for a match
-            if (!QFile::exists(qPyModulePath)) {
-                std::string pythonModuleUnPathed = qPyModulePath.toStdString();
-                std::string s = SequenceParsing::removePath(pythonModuleUnPathed);
-                Q_UNUSED(s);
-
-                qPyModulePath.clear();
-                QStringList natronPaths = appPTR->getAllNonOFXPluginsPaths();
-                for (int i = 0; i < natronPaths.size(); ++i) {
-                    qPyModulePath = lookForFileRecursively(natronPaths[i], QString::fromUtf8(pythonModuleAbsolutePath.c_str()));
-                    if (!qPyModulePath.isEmpty()) {
-                        break;
-                    }
-                }
-            }
+            const QString qPyModulePath = findPyPlugScript(pythonModuleAbsolutePath);
 
 
             //This is a python group plug-in, try to find the corresponding .py file, maybe a more recent version of the plug-in exists.
             QFileInfo pythonModuleInfo(qPyModulePath);
-            if (!pythonModuleInfo.exists() || appPTR->getCurrentSettings()->isLoadFromPyPlugsEnabled() ) {
+            // "Load PyPlugs in projects from .py if possible" off, or no .py found: load the Group saved in the project (#1646)
+            if ( !pythonModuleInfo.exists() || !appPTR->getCurrentSettings()->isLoadFromPyPlugsEnabled() ) {
                 pluginID = PLUGINID_NATRON_GROUP;
                 usingPythonModule = false;
             } else {
@@ -207,6 +237,10 @@ NodeCollectionSerialization::restoreFromSerialization(const std::list<NodeSerial
                             if (found->second) {
                                 pluginID = pythonPluginID;
                                 usingPythonModule = true;
+                            } else {
+                                // "No" for an earlier node of this PyPlug: the Group saved in the project, as for that node
+                                pluginID = PLUGINID_NATRON_GROUP;
+                                usingPythonModule = false;
                             }
                         } else {
                             StandardButtonEnum rep = Dialogs::questionDialog( ( (pyVersion > savedPythonModuleVersion) ? tr("New PyPlug version") : tr("Old PyPlug version") ).toStdString(),
@@ -229,6 +263,11 @@ NodeCollectionSerialization::restoreFromSerialization(const std::list<NodeSerial
                         pluginID = pythonPluginID;
                         usingPythonModule = true;
                     }
+                } else {
+                    // the script can't be imported: load the Group saved in the project, as when no script is found
+                    // (the saved PyPlug ID may not be registered, which would drop the node and its children)
+                    pluginID = PLUGINID_NATRON_GROUP;
+                    usingPythonModule = false;
                 }
             }
         } // if (!pythonModuleAbsolutePath.empty()) {
@@ -420,6 +459,9 @@ NodeCollectionSerialization::restoreFromSerialization(const std::list<NodeSerial
             }
         }
     } // for (std::list<NodeSerializationPtr>::const_iterator it = serializedNodes.begin(); it != serializedNodes.end(); ++it) {
+
+    // the Viewers kept in background mode follow their inputs from now on
+    group->connectViewersWithoutGui();
 
     ///Now that the graph is setup, restore expressions
     {

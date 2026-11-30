@@ -108,7 +108,6 @@ SOURCES += \
     EditExpressionDialog.cpp \
     EditScriptDialog.cpp \
     ExportGroupTemplateDialog.cpp \
-    FileTypeMainWindow_win.cpp \
     FloatingWidget.cpp \
     GroupBoxLabel.cpp \
     Gui.cpp \
@@ -150,14 +149,12 @@ SOURCES += \
     KnobWidgetDnD.cpp \
     Label.cpp \
     LineEdit.cpp \
-    LinkToKnobDialog.cpp \
     LogWindow.cpp \
     ManageUserParamsDialog.cpp \
     Menu.cpp \
     MessageBox.cpp \
     MultiInstancePanel.cpp \
     NewLayerDialog.cpp \
-    NodeBackdropSerialization.cpp \
     NodeCreationDialog.cpp \
     NodeGraph.cpp \
     NodeGraph05.cpp \
@@ -262,7 +259,6 @@ HEADERS += \
     EditExpressionDialog.h \
     EditScriptDialog.h \
     ExportGroupTemplateDialog.h \
-    FileTypeMainWindow_win.h \
     FloatingWidget.h \
     GroupBoxLabel.h \
     Gui.h \
@@ -297,14 +293,12 @@ HEADERS += \
     KnobWidgetDnD.h \
     Label.h \
     LineEdit.h \
-    LinkToKnobDialog.h \
     LogWindow.h \
     ManageUserParamsDialog.h \
     Menu.h \
     MessageBox.h \
     MultiInstancePanel.h \
     NewLayerDialog.h \
-    NodeBackdropSerialization.h \
     NodeClipBoard.h \
     NodeCreationDialog.h \
     NodeGraph.h \
@@ -313,7 +307,6 @@ HEADERS += \
     NodeGraphTextItem.h \
     NodeGraphUndoRedo.h \
     NodeGui.h \
-    NodeGuiSerialization.h \
     NodeSettingsPanel.h \
     NodeViewerContext.h \
     PanelWidget.h \
@@ -323,7 +316,6 @@ HEADERS += \
     ProgressPanel.h \
     ProgressTaskInfo.h \
     ProjectGui.h \
-    ProjectGuiSerialization.h \
     PropertiesBinWrapper.h \
     PyGlobalGui.h \
     PyGuiApp.h \

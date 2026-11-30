@@ -18,7 +18,8 @@
  * ***** END LICENSE BLOCK ***** */
 
 // Regression tests for https://github.com/NatronGitHub/Natron/issues/510
-// ("Rotopaint doesn't apply stroke to pencil at the first frame it is created").
+// ("Rotopaint doesn't apply stroke to pencil at the first frame it is created"), and for the other RotoPaint
+// overlay issues cited by each test.
 //
 // The RotoPaint overlay interact is driven headless, with a mock viewport. Every user edit that changes what the
 // node renders must evaluate the node (RotoContext::evaluateChange()), which increments the node hash: that is
@@ -37,6 +38,7 @@
 #include <list>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -58,7 +60,11 @@
 #include "Engine/RotoContext.h"
 #include "Engine/RotoLayer.h"
 #include "Engine/RotoPaintInteract.h"
+#include "Engine/RotoPoint.h"
+#include "Engine/RotoStrokeItem.h"
 #include "Engine/ViewIdx.h"
+
+#include "TestUtils.h"
 
 NATRON_NAMESPACE_USING
 
@@ -133,18 +139,6 @@ public:
     }
 };
 
-bool
-isPluginAvailable(const char* pluginID)
-{
-    try {
-        Plugin* p = appPTR->getPluginBinary(QString::fromUtf8(pluginID), -1, -1, false);
-
-        return p && p->getLibraryBinary();
-    } catch (...) {
-        return false;
-    }
-}
-
 // The overlay actions are protected in EffectInstance (and private in RotoPaint), and the public
 // EffectInstance::onOverlayPen*_public() wrappers only forward them when the node has a GUI (hasHostOverlay()).
 // A pointer to a protected member can be formed from a derived class: calling through it still dispatches
@@ -162,6 +156,12 @@ public:
     static PenMotionFn penMotion() { return &OverlayActions::onOverlayPenMotion; }
 
     static PenUpFn penUp() { return &OverlayActions::onOverlayPenUp; }
+
+    typedef bool (EffectInstance::*KeyFn)(double, const RenderScale &, ViewIdx, Key, KeyboardModifiers, const QString &);
+
+    static KeyFn keyDown() { return &OverlayActions::onOverlayKeyDown; }
+
+    static KeyFn keyUp() { return &OverlayActions::onOverlayKeyUp; }
 };
 
 const double kTime = 1.;
@@ -177,16 +177,8 @@ protected:
         _app = appPTR->getTopLevelInstance();
 
         // Every shape is backed by OpenFX nodes (see RotoDrawableItem::createNodes()).
-        _havePlugins = isPluginAvailable(PLUGINID_OFX_MERGE) && isPluginAvailable(PLUGINID_OFX_ROTO);
+        _havePlugins = NatronTest::requirePlugins({ PLUGINID_OFX_MERGE, PLUGINID_OFX_ROTO }, "openfx-misc");
         if (!_havePlugins) {
-            // The bundled google-test predates GTEST_SKIP(): the tests return early and are reported as passed,
-            // so say clearly that they did not run, as OSGLContext_Test does.
-            // TODO: Convert to GTEST_SKIP() when gtest updated.
-            const testing::TestInfo* info = testing::UnitTest::GetInstance()->current_test_info();
-            std::cerr << "[  SKIPPED ] " << info->test_case_name() << '.' << info->name()
-                      << ": plug-ins not found (needs " PLUGINID_OFX_MERGE " and " PLUGINID_OFX_ROTO
-                " from openfx-misc in OFX_PLUGIN_PATH)" << std::endl;
-
             return;
         }
 
@@ -259,6 +251,53 @@ protected:
         Q_UNUSED(redraw);
     }
 
+    void keyDown(Key key)
+    {
+        // The return value only tells whether the interact used the key
+        const bool used = ( (*_effect).*OverlayActions::keyDown() )(kTime, RenderScale(), ViewIdx(0), key, KeyboardModifiers(), QString());
+
+        Q_UNUSED(used);
+    }
+
+    void keyUp(Key key)
+    {
+        const bool used = ( (*_effect).*OverlayActions::keyUp() )(kTime, RenderScale(), ViewIdx(0), key, KeyboardModifiers(), QString());
+
+        Q_UNUSED(used);
+    }
+
+    // Paints a stroke from (x1, y1) to (x2, y2) with the selected paint tool.
+    void paintStroke(double x1,
+                     double y1,
+                     double x2,
+                     double y2)
+    {
+        penDown(x1, y1);
+        penMotion( (x1 + x2) / 2., (y1 + y2) / 2. );
+        penMotion(x2, y2);
+        penUp(x2, y2);
+    }
+
+    // The strokes in render order: the first one painted first.
+    std::list<RotoStrokeItemPtr> getStrokes() const
+    {
+        std::list<RotoStrokeItemPtr> strokes;
+        std::list<RotoDrawableItemPtr> items = _context->getCurvesByRenderOrder(false);
+
+        for (std::list<RotoDrawableItemPtr>::const_iterator it = items.begin(); it != items.end(); ++it) {
+            RotoStrokeItemPtr stroke = std::dynamic_pointer_cast<RotoStrokeItem>(*it);
+            if (stroke) {
+                strokes.push_back(stroke);
+            }
+        }
+
+        return strokes;
+    }
+
+    // Two strokes with the Clone or Reveal tool from the foreground must be two items, the second one
+    // cloning the first one.
+    void checkForegroundStartsNewStroke(const char* toolName);
+
     BezierPtr getDrawnBezier() const
     {
         // onlyActivated = false: a closed bezier that is not finished yet is not listed otherwise
@@ -305,6 +344,94 @@ TEST_F(RotoPaintOverlayTest, PencilStrokeEvaluatesNodeOnPenUp)
     EXPECT_EQ(2, bezier->getControlPointsCount());
     EXPECT_GT(_context->getAge(), ageBeforeSecondPenUp);
     EXPECT_NE(_node->getHashValue(), hashBeforeSecondPenUp);
+}
+
+// With Multi-Stroke on (the default), a clone stroke from the foreground must start a new stroke, which clones
+// what the strokes below it painted. It used to be appended to the previous clone stroke, so it could not clone
+// what that one painted, and "foreground" did the same as "background": issue 629.
+TEST_F(RotoPaintOverlayTest, CloneFromForegroundStartsNewStroke)
+{
+    if (!_havePlugins) {
+        return;
+    }
+    checkForegroundStartsNewStroke(kRotoUIParamCloneToolButtonAction);
+}
+
+// The Reveal tool too: issue 629.
+TEST_F(RotoPaintOverlayTest, RevealFromForegroundStartsNewStroke)
+{
+    if (!_havePlugins) {
+        return;
+    }
+    checkForegroundStartsNewStroke(kRotoUIParamRevealToolButtonAction);
+}
+
+void
+RotoPaintOverlayTest::checkForegroundStartsNewStroke(const char* toolName)
+{
+    selectTool(kRotoUIParamCloneBrushToolButton, toolName);
+    KnobBoolPtr multiStroke = std::dynamic_pointer_cast<KnobBool>( _node->getKnobByName(kRotoUIParamMultiStrokeEnabled) );
+    KnobChoicePtr sourceType = std::dynamic_pointer_cast<KnobChoice>( _node->getKnobByName(kRotoUIParamSourceType) );
+    ASSERT_TRUE(multiStroke && sourceType);
+    ASSERT_TRUE( multiStroke->getValue() );
+    sourceType->setValue(0); // foreground
+
+    paintStroke(100., 100., 150., 100.);
+    paintStroke(300., 100., 350., 100.);
+
+    std::list<RotoStrokeItemPtr> strokes = getStrokes();
+    ASSERT_EQ( 2u, strokes.size() ) << "each foreground clone stroke must be a new stroke";
+    RotoStrokeItemPtr first = strokes.front();
+    RotoStrokeItemPtr second = strokes.back();
+    EXPECT_EQ( 0, second->getBrushSourceTypeKnob()->getValue() );
+    // the clone source (through the time offset node) of the second stroke is the output of the first one
+    NodePtr source = second->getTimeOffsetNode();
+    ASSERT_TRUE( bool(source) );
+    EXPECT_EQ( first->getMergeNode(), source->getInput(0) );
+}
+
+// A clone stroke from a background input still goes to the same multi-stroke item: issue 629 must not change that.
+TEST_F(RotoPaintOverlayTest, CloneFromBackgroundIsAppendedToMultiStroke)
+{
+    if (!_havePlugins) {
+        return;
+    }
+    selectTool(kRotoUIParamCloneBrushToolButton, kRotoUIParamCloneToolButtonAction);
+    KnobChoicePtr sourceType = std::dynamic_pointer_cast<KnobChoice>( _node->getKnobByName(kRotoUIParamSourceType) );
+    ASSERT_TRUE( bool(sourceType) );
+    ASSERT_EQ( 1, sourceType->getValue() ); // background, the default of the Clone tool
+
+    paintStroke(100., 100., 150., 100.);
+    paintStroke(300., 100., 350., 100.);
+
+    EXPECT_EQ( 1u, getStrokes().size() );
+
+    // changing the source starts a new stroke, with the new source
+    sourceType->setValue(0);
+    paintStroke(500., 100., 550., 100.);
+    std::list<RotoStrokeItemPtr> strokes = getStrokes();
+    ASSERT_EQ( 2u, strokes.size() );
+    EXPECT_EQ( 0, strokes.back()->getBrushSourceTypeKnob()->getValue() );
+}
+
+// Unchecking Multi-Stroke after a multi-stroke must start a new item: the next stroke used to be painted into the
+// item already in the hierarchy (added to it again), and undoing it removed the whole multi-stroke.
+TEST_F(RotoPaintOverlayTest, UncheckingMultiStrokeStartsNewStroke)
+{
+    if (!_havePlugins) {
+        return;
+    }
+    selectTool(kRotoUIParamPaintBrushToolButton, kRotoUIParamDrawBrushToolButtonAction);
+    KnobBoolPtr multiStroke = std::dynamic_pointer_cast<KnobBool>( _node->getKnobByName(kRotoUIParamMultiStrokeEnabled) );
+    ASSERT_TRUE( multiStroke && multiStroke->getValue() );
+
+    paintStroke(100., 100., 150., 100.);
+    paintStroke(300., 100., 350., 100.);
+    ASSERT_EQ( 1u, getStrokes().size() );
+
+    multiStroke->setValue(false);
+    paintStroke(500., 100., 550., 100.);
+    EXPECT_EQ( 2u, getStrokes().size() );
 }
 
 // A closed bezier is not rendered before it is finished (see RotoContextPrivate::renderBezier()): adding a point
@@ -486,4 +613,132 @@ TEST_F(RotoPaintOverlayTest, PythonLayerAddItemAfterRemoveItem)
     // Python None is ignored
     baseLayer->addItem(NULL);
     baseLayer->insertItem(0, NULL);
+}
+
+// With a paint tool, Ctrl+Shift+drag changes the brush opacity, and Shift+drag the brush size. Ctrl+Shift+drag
+// used to change the size, and a small move to the left made the brush more opaque: issue 1813.
+TEST_F(RotoPaintOverlayTest, CtrlShiftDragChangesBrushOpacity)
+{
+    if (!_havePlugins) {
+        return;
+    }
+    selectTool(kRotoUIParamPaintBrushToolButton, kRotoUIParamDrawBrushToolButtonAction);
+    KnobDoublePtr opacity = std::dynamic_pointer_cast<KnobDouble>( _node->getKnobByName(kRotoUIParamOpacity) );
+    KnobDoublePtr size = std::dynamic_pointer_cast<KnobDouble>( _node->getKnobByName(kRotoUIParamSize) );
+    ASSERT_TRUE(opacity && size);
+    opacity->setValue(0.5);
+    const double sizeBefore = size->getValue();
+
+    keyDown(Key_Control_L);
+    keyDown(Key_Shift_L);
+    penDown(100., 100.);
+    penMotion(110., 110.); // to the right: more opaque
+    EXPECT_NEAR(0.55, opacity->getValue(), 1e-9);
+    penMotion(109.5, 109.5); // a little to the left: less opaque
+    penUp(109.5, 109.5);
+    keyUp(Key_Shift_L);
+    keyUp(Key_Control_L);
+
+    EXPECT_DOUBLE_EQ( sizeBefore, size->getValue() );
+    EXPECT_NEAR(0.5, opacity->getValue(), 1e-9);
+    EXPECT_TRUE( _context->getCurvesByRenderOrder(false).empty() ) << "the drag must not paint";
+}
+
+// Selecting the Clone or Reveal tool again keeps the source the user chose for it: it used to be reset to
+// the tool's default (background for Clone), also when a tablet eraser switched back to the tool: issue 1814.
+TEST_F(RotoPaintOverlayTest, CloneToolKeepsChosenSource)
+{
+    if (!_havePlugins) {
+        return;
+    }
+    KnobChoicePtr sourceType = std::dynamic_pointer_cast<KnobChoice>( _node->getKnobByName(kRotoUIParamSourceType) );
+    ASSERT_TRUE( bool(sourceType) );
+
+    selectTool(kRotoUIParamCloneBrushToolButton, kRotoUIParamCloneToolButtonAction);
+    EXPECT_EQ( 1, sourceType->getValue() ); // background, the default of the Clone tool
+    sourceType->setValue(0); // foreground
+
+    selectTool(kRotoUIParamCloneBrushToolButton, kRotoUIParamRevealToolButtonAction);
+    EXPECT_EQ( 2, sourceType->getValue() ); // background 2, the default of the Reveal tool
+    sourceType->setValue(3); // background 3
+
+    selectTool(kRotoUIParamPaintBrushToolButton, kRotoUIParamDrawBrushToolButtonAction);
+    selectTool(kRotoUIParamCloneBrushToolButton, kRotoUIParamCloneToolButtonAction);
+    EXPECT_EQ( 0, sourceType->getValue() ) << "the Clone tool lost its source";
+
+    // as a tablet eraser does: the eraser, then back to the last paint tool
+    selectTool(kRotoUIParamPaintBrushToolButton, kRotoUIParamEraserToolButtonAction);
+    selectTool(kRotoUIParamCloneBrushToolButton, kRotoUIParamCloneToolButtonAction);
+    EXPECT_EQ( 0, sourceType->getValue() ) << "the Clone tool lost its source after the eraser";
+
+    selectTool(kRotoUIParamCloneBrushToolButton, kRotoUIParamRevealToolButtonAction);
+    EXPECT_EQ( 3, sourceType->getValue() ) << "the Reveal tool lost its source";
+}
+
+// A stroke made from the points of a painted one (RotoStrokeItem::addStroke(), which Python projects use, see
+// StrokeItem.addStroke()) must be the same stroke: the same points and the same interpolation between them, also
+// for points that came too close in time, which appendPoint() spaces out (issue 1928).
+TEST_F(RotoPaintOverlayTest, StrokeFromPointsMatchesPaintedStroke)
+{
+    if (!_havePlugins) {
+        return;
+    }
+    selectTool(kRotoUIParamPaintBrushToolButton, kRotoUIParamDrawBrushToolButtonAction);
+    // (x, y, pressure, timestamp in seconds), as a tablet gives them: the second point is 4 ms after the first one
+    const double points[][4] = { { 100., 100., 0.3, 1000. }, { 120., 110., 0.5, 1000.004 }, { 150.3, 130., 0.8, 1000.03 },
+                                 { 190., 135.7, 0.6, 1000.07 } };
+    const int count = sizeof(points) / sizeof(points[0]);
+    for (int i = 0; i < count; ++i) {
+        const QPointF pos(points[i][0], points[i][1]);
+        if (i == 0) {
+            EXPECT_TRUE( ( (*_effect).*OverlayActions::penDown() )(kTime, RenderScale(), ViewIdx(0), pos, pos, points[i][2], points[i][3], ePenTypeLMB, KeyboardModifiers()) );
+        } else {
+            EXPECT_TRUE( ( (*_effect).*OverlayActions::penMotion() )(kTime, RenderScale(), ViewIdx(0), pos, pos, points[i][2], points[i][3], KeyboardModifiers()) );
+        }
+    }
+    const QPointF last(points[count - 1][0], points[count - 1][1]);
+    const bool redraw = ( (*_effect).*OverlayActions::penUp() )(kTime, RenderScale(), ViewIdx(0), last, last, points[count - 1][2], points[count - 1][3], KeyboardModifiers());
+    Q_UNUSED(redraw);
+
+    const std::list<RotoStrokeItemPtr> strokes = getStrokes();
+    ASSERT_EQ( 1u, strokes.size() );
+    const RotoStrokeItemPtr painted = strokes.front();
+    const std::vector<std::vector<RotoPoint> > lines = painted->getStrokesPoints();
+    ASSERT_EQ( 1u, lines.size() );
+    ASSERT_GE( lines[0].size(), 3u );
+
+    RotoStrokeItemPtr copy = _context->makeStroke(eRotoStrokeTypeSolid, "Copy", false);
+    ASSERT_TRUE( bool(copy) );
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        copy->addStroke(lines[i]);
+    }
+    copy->setStrokeFinished();
+
+    const std::vector<std::vector<RotoPoint> > copiedLines = copy->getStrokesPoints();
+    ASSERT_EQ( lines.size(), copiedLines.size() );
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        ASSERT_EQ( lines[i].size(), copiedLines[i].size() );
+        for (std::size_t j = 0; j < lines[i].size(); ++j) {
+            EXPECT_EQ( lines[i][j].pos().x, copiedLines[i][j].pos().x );
+            EXPECT_EQ( lines[i][j].pos().y, copiedLines[i][j].pos().y );
+            EXPECT_EQ( lines[i][j].pressure(), copiedLines[i][j].pressure() );
+            EXPECT_EQ( lines[i][j].timestamp(), copiedLines[i][j].timestamp() );
+        }
+    }
+    // the interpolated points, which depend on the derivatives of the curves
+    std::list<std::list<std::pair<Point, double> > > paintedPoints, copiedPoints;
+    painted->evaluateStroke(0, kTime, &paintedPoints);
+    copy->evaluateStroke(0, kTime, &copiedPoints);
+    ASSERT_EQ( paintedPoints.size(), copiedPoints.size() );
+    std::list<std::list<std::pair<Point, double> > >::const_iterator c = copiedPoints.begin();
+    for (std::list<std::list<std::pair<Point, double> > >::const_iterator p = paintedPoints.begin(); p != paintedPoints.end(); ++p, ++c) {
+        ASSERT_EQ( p->size(), c->size() );
+        ASSERT_FALSE( p->empty() );
+        std::list<std::pair<Point, double> >::const_iterator cp = c->begin();
+        for (std::list<std::pair<Point, double> >::const_iterator pp = p->begin(); pp != p->end(); ++pp, ++cp) {
+            EXPECT_EQ( pp->first.x, cp->first.x );
+            EXPECT_EQ( pp->first.y, cp->first.y );
+            EXPECT_EQ( pp->second, cp->second );
+        }
+    }
 }

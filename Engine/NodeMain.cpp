@@ -770,7 +770,8 @@ Node::doDestroyNodeInternalEnd(bool autoReconnect)
     // destroyNode()): the internal app of a Precomp node quits when the Precomp node is
     // destroyed (#1501), and its project is gone with it. The node is then not removed from the
     // project (deactivate() and the input changes it causes need the app and the project), but
-    // its renders, cache entries, Python variable and effect are still cleaned up below.
+    // its renders, cache entries and effect are still cleaned up below (its Python variable is
+    // deleted by deactivate() only, see below).
     AppInstancePtr app = getApp();
 
     ///Remove the node from the project
@@ -805,14 +806,32 @@ Node::doDestroyNodeInternalEnd(bool autoReconnect)
 
     ///Remove all images in the cache associated to this node
     ///This will not remove from the disk cache if the project is closing
-    removeAllImagesFromCache(false);
+    const bool cacheEntriesRemoved = removeAllImagesFromCache(false);
+    {
+        // The cleaner threads of the caches remove the entries later: a node created in the meantime must not get
+        // this cache ID, else they would remove its entries too (#1848). When the project closes, nothing is removed
+        // (the disk cache keeps its entries for the next time the project is opened): the cache ID is not retired,
+        // and the node gets it again then (#1855).
+        std::string cacheID;
+        bool reserved;
+        {
+            QMutexLocker l(&_imp->nameMutex);
+            reserved = _imp->cacheIDReserved;
+            _imp->cacheIDReserved = false;
+            cacheID = _imp->cacheID;
+        }
+        if (reserved) {
+            appPTR->releaseCacheID(cacheID, cacheEntriesRemoved);
+        }
+    }
 
     if (app) {
         app->recheckInvalidExpressions();
     }
 
-    ///Remove the Python node
-    deleteNodeVariableToPython( getFullyQualifiedName() );
+    // The Python variable of the node is not deleted here: deactivate() deleted it (above, or when the node was
+    // deleted in the node graph or by a deferred destroyNode()), and its script name may now be the name of
+    // another node, whose variable this would delete (#1805). Without an app, there is no variable to delete.
 
     ///Disconnect all inputs
     /*int maxInputs = getNInputs();
@@ -876,6 +895,27 @@ Node::onProcessingQuitInDestroyNodeInternal(int taskID,
 }
 
 
+NATRON_NAMESPACE_ANONYMOUS_ENTER
+// The number of PythonCallbackScope objects alive in this thread
+thread_local int pythonCallbacksRunning = 0;
+NATRON_NAMESPACE_ANONYMOUS_EXIT
+
+Node::PythonCallbackScope::PythonCallbackScope()
+{
+    ++pythonCallbacksRunning;
+}
+
+Node::PythonCallbackScope::~PythonCallbackScope()
+{
+    --pythonCallbacksRunning;
+}
+
+bool
+Node::PythonCallbackScope::isRunning()
+{
+    return pythonCallbacksRunning > 0;
+}
+
 void
 Node::destroyNode(bool blockingDestroy, bool autoReconnect)
 {
@@ -888,25 +928,56 @@ Node::destroyNode(bool blockingDestroy, bool autoReconnect)
         _imp->isBeingDestroyed = true;
     }
 
-    bool allProcessingQuit = areAllProcessingThreadsQuit();
-    if (allProcessingQuit || blockingDestroy) {
-        if (!allProcessingQuit) {
+    // No preview starts from now on
+    _imp->forbidPreviews();
+    if (blockingDestroy) {
+        if ( !areAllProcessingThreadsQuit() ) {
             quitAnyProcessing_blocking(false);
         }
-        doDestroyNodeInternalEnd(false);
+        doDestroyNodeInternalEnd(autoReconnect);
+
+        return;
+    }
+
+    // A deferred destruction is already pending (e.g. a second Effect.destroy())
+    if (_imp->renderWatcher) {
+        return;
+    }
+
+    NodeGroup* isGrp = dynamic_cast<NodeGroup*>( _imp->effect.get() );
+    NodesList nodesToWatch;
+    nodesToWatch.push_back( shared_from_this() );
+    if (isGrp) {
+        isGrp->getNodes_recursive(nodesToWatch, false);
+    }
+    // The node is destroyed at once (#1805), unless it or a node in it is processing, or a Python callback of a
+    // node is running: the code that runs the callback may still use the node (e.g. a node that destroys itself
+    // from its onParamChanged callback). The destruction is then done once the processing has quit, from the
+    // event loop.
+    bool destroyNow = !PythonCallbackScope::isRunning();
+    for (NodesList::const_iterator it = nodesToWatch.begin(); it != nodesToWatch.end(); ++it) {
+        (*it)->_imp->forbidPreviews();
+        destroyNow = destroyNow && (*it)->areAllProcessingThreadsQuit();
+    }
+    if (destroyNow) {
+        doDestroyNodeInternalEnd(autoReconnect);
     } else {
-        NodeGroup* isGrp = dynamic_cast<NodeGroup*>( _imp->effect.get() );
-        NodesList nodesToWatch;
-        nodesToWatch.push_back( shared_from_this() );
-        if (isGrp) {
-            isGrp->getNodes_recursive(nodesToWatch, false);
-        }
         _imp->renderWatcher = std::make_shared<NodeRenderWatcher>(nodesToWatch);
         QObject::connect( _imp->renderWatcher.get(), SIGNAL(taskFinished(int,GenericWatcherCallerArgsPtr)), this, SLOT(onProcessingQuitInDestroyNodeInternal(int,GenericWatcherCallerArgsPtr)) );
         NodeDestroyNodeInternalArgsPtr args = std::make_shared<NodeDestroyNodeInternalArgs>();
         args->autoReconnect = autoReconnect;
         _imp->renderWatcher->scheduleBlockingTask(NodeRenderWatcher::eBlockingTaskQuitAnyProcessing, args);
-
+        // Until then, the node is deactivated, as a node deleted in the node graph is (and as
+        // doDestroyNodeInternalEnd() does first): it is no longer found, its script name is free and its outputs
+        // are reconnected before destroy() returns (#1805). After the watcher is set, so that a destroyNode() from
+        // the callbacks that deactivate() runs (e.g. onNodeDeletion) finds the destruction pending.
+        if ( getApp() ) {
+            deactivate(NodesList(),
+                       true,
+                       autoReconnect,
+                       true,
+                       false);
+        }
     }
 } // Node::destroyNodeInternal
 

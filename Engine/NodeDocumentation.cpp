@@ -29,7 +29,6 @@
 
 #include <QTextStream>
 #include <QFile>
-#include <QRegularExpression>
 
 #include "Engine/DocumentationGroups.h"
 #include "Engine/EffectInstance.h"
@@ -254,7 +253,10 @@ Node::makeDocumentation(bool genHTML) const
                             valueStr = QString::fromUtf8( entries[index].label.c_str() );
                         }
                         bool first = true;
-                        for (size_t i = 0; i < entries.size(); i++) {
+                        // in the order of the menu (kOfxParamPropChoiceOrder)
+                        const std::vector<int> displayOrder = isChoice->getDisplayOrder_mt_safe();
+                        for (size_t k = 0; k < entries.size(); k++) {
+                            const size_t i = ( displayOrder.size() == entries.size() ) ? (size_t)displayOrder[k] : k;
                             QString entryHelp = QString::fromUtf8( entries[i].tooltip.c_str() );
                             QString entry;
                             if (entries[i].id != entries[i].label) {
@@ -411,12 +413,8 @@ Node::makeDocumentation(bool genHTML) const
     if (!pluginDescriptionIsMarkdown) {
         if (genHTML) {
             pluginDescription = NATRON_NAMESPACE::convertFromPlainText(pluginDescription, NATRON_NAMESPACE::WhiteSpaceNormal);
-
             // replace URLs with links
-            // (UseUnicodePropertiesOption: \w is ASCII-only in PCRE, it was Unicode in QRegExp)
-            QRegularExpression re( QString::fromUtf8("((http|ftp|https)://([\\w_-]+(?:(?:\\.[\\w_-]+)+))([\\w.,@?^=%&:/~+#-]*[\\w@?^=%&/~+#-])?)"),
-                                   QRegularExpression::UseUnicodePropertiesOption );
-            pluginDescription.replace( re, QString::fromUtf8("<a href=\"\\1\">\\1</a>") );
+            pluginDescription = NATRON_NAMESPACE::convertUrlsToHtmlLinks(pluginDescription);
         } else {
             pluginDescription = convertFromPlainTextToMarkdown(pluginDescription, genHTML, false);
         }

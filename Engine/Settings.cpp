@@ -25,10 +25,13 @@
 
 #include "Settings.h"
 
+#include <algorithm>
 #include <cassert>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 
+#include <QDateTime>
 #include <QDebug>
 #include <QDir>
 #include <QSettings>
@@ -50,7 +53,7 @@
 #include "Engine/LibraryBinary.h"
 #include "Engine/MemoryInfo.h" // getSystemTotalRAM, isApplication32Bits, printAsRAM
 #include "Engine/Node.h"
-#include "Engine/OSGLContext.h"
+#include "Engine/GPUContextPool.h"
 #include "Engine/OutputSchedulerThread.h"
 #include "Engine/Plugin.h"
 #include "Engine/Project.h"
@@ -59,9 +62,9 @@
 #include "Engine/ViewIdx.h"
 #include "Engine/ViewerInstance.h"
 
-#include "Gui/GuiDefines.h"
-
 #include <SequenceParsing.h> // for removePath
+
+#include <ofxSonyVegas.h> // kOfxVegasProHostName, kOfxSonyVegasHostName
 
 #ifdef WINDOWS
 #include <ofxhPluginCache.h>
@@ -87,6 +90,8 @@ Settings::Settings()
 {
 }
 
+// The folders where the OpenColorIO configs are searched, in order of preference: the bundled
+// ones (next to the binary) come first, so that a system-wide folder doesn't override them.
 static QStringList
 getDefaultOcioConfigPaths()
 {
@@ -95,9 +100,9 @@ getDefaultOcioConfigPaths()
 
 #ifdef __NATRON_LINUX__
     QStringList ret;
-    ret.push_back( QString::fromUtf8("/usr/share/OpenColorIO-Configs") );
-    ret.push_back( QString( binaryPath + QString::fromUtf8("../share/OpenColorIO-Configs") ) );
     ret.push_back( QString( binaryPath + QString::fromUtf8("../Resources/OpenColorIO-Configs") ) );
+    ret.push_back( QString( binaryPath + QString::fromUtf8("../share/OpenColorIO-Configs") ) );
+    ret.push_back( QString::fromUtf8("/usr/share/OpenColorIO-Configs") );
 
     return ret;
 #elif defined(__NATRON_WIN32__)
@@ -107,6 +112,21 @@ getDefaultOcioConfigPaths()
 
     return QStringList( QString( binaryPath + QString::fromUtf8("../Resources/OpenColorIO-Configs") ) );
 #endif
+}
+
+// The OpenColorIO configs folder: the first existing one of getDefaultOcioConfigPaths(), or an
+// empty string if there is none. The preference menu lists its configs, and the selected one is
+// loaded from it (#1266).
+static QString
+getDefaultOcioConfigsDir()
+{
+    Q_FOREACH(const QString &dir, getDefaultOcioConfigPaths()) {
+        if ( QDir(dir).exists() ) {
+            return dir;
+        }
+    }
+
+    return QString();
 }
 
 void
@@ -155,26 +175,6 @@ Settings::initializeKnobsGeneral()
     _checkForUpdates->setName("checkForUpdates");
     _checkForUpdates->setHintToolTip( tr("When checked, %1 will check for new updates on start-up of the application.").arg( QString::fromUtf8(NATRON_APPLICATION_NAME) ) );
     _generalTab->addKnob(_checkForUpdates);
-
-#ifdef NATRON_USE_BREAKPAD
-    _enableCrashReports = AppManager::createKnob<KnobBool>( this, tr("Enable crash reporting") );
-    _enableCrashReports->setName("enableCrashReports");
-    _enableCrashReports->setHintToolTip( tr("When checked, if %1 crashes a window will pop-up asking you "
-                                            "whether you want to upload the crash dump to the developers or not. "
-                                            "This can help them track down the bug.\n"
-                                            "If you need to turn the crash reporting system off, uncheck this.\n"
-                                            "Note that when using the application in command-line mode, if crash reports are "
-                                            "enabled, they will be automatically uploaded.\n"
-                                            "Changing this requires a restart of the application to take effect.").arg( QString::fromUtf8(NATRON_APPLICATION_NAME) ) );
-    _enableCrashReports->setAddNewLine(false);
-    _generalTab->addKnob(_enableCrashReports);
-
-    _testCrashReportButton = AppManager::createKnob<KnobButton>( this, tr("Test Crash Reporting") );
-    _testCrashReportButton->setName("testCrashReporting");
-    _testCrashReportButton->setHintToolTip( tr("This button is for developers only to test whether the crash reporting system "
-                                               "works correctly. Do not use this.") );
-    _generalTab->addKnob(_testCrashReportButton);
-#endif
 
     _autoSaveDelay = AppManager::createKnob<KnobInt>( this, tr("Auto-save trigger delay") );
     _autoSaveDelay->setName("autoSaveDelay");
@@ -236,7 +236,7 @@ Settings::initializeKnobsGeneral()
     assert(visibleHostEntries.size() == (int)eKnownHostNameCatalyst);
     visibleHostEntries.push_back(ChoiceOption("com.sony.Catalyst.Edit", "Sony Catalyst Edit", ""));
     assert(visibleHostEntries.size() == (int)eKnownHostNameVegas);
-    visibleHostEntries.push_back(ChoiceOption("com.sonycreativesoftware.vegas", "Sony Vegas", ""));
+    visibleHostEntries.push_back(ChoiceOption(kOfxVegasProHostName, "VEGAS Pro", ""));
     assert(visibleHostEntries.size() == (int)eKnownHostNameToxik);
     visibleHostEntries.push_back(ChoiceOption("Autodesk Toxik", "Toxik", ""));
     assert(visibleHostEntries.size() == (int)eKnownHostNameScratch);
@@ -312,7 +312,6 @@ Settings::initializeKnobsThreading()
     _numberOfThreads->setDisplayMinimum(-1);
     _threadingPage->addKnob(_numberOfThreads);
 
-#ifndef NATRON_PLAYBACK_USES_THREAD_POOL
     _numberOfParallelRenders = AppManager::createKnob<KnobInt>( this, tr("Number of parallel renders (0=\"guess\")") );
     _numberOfParallelRenders->setHintToolTip( tr("Controls the number of parallel frame that will be rendered at the same time by the renderer. "
                                                  "A value of 0 indicate that %1 should automatically determine "
@@ -324,7 +323,6 @@ Settings::initializeKnobsThreading()
     _numberOfParallelRenders->setMinimum(0);
     _numberOfParallelRenders->disableSlider();
     _threadingPage->addKnob(_numberOfParallelRenders);
-#endif
 
     _useThreadPool = AppManager::createKnob<KnobBool>( this, tr("Effects use the thread-pool") );
     _useThreadPool->setName("useThreadPool");
@@ -405,9 +403,10 @@ Settings::initializeKnobsRendering()
 }
 
 void
-Settings::populateOpenGLRenderers(const std::list<OpenGLRendererInfo>& renderers)
+Settings::populateOpenGLRenderers(const std::vector<OpenGLRendererInfo>& renderers)
 {
     if ( renderers.empty() ) {
+        // no OpenGL rendering: the GPU settings are hidden, and the pool is never asked for a context
         _availableOpenGLRenderers->setSecret(true);
         _nOpenGLContexts->setSecret(true);
         _enableOpenGL->setSecret(true);
@@ -417,14 +416,100 @@ Settings::populateOpenGLRenderers(const std::list<OpenGLRendererInfo>& renderers
     _nOpenGLContexts->setSecret(false);
     _enableOpenGL->setSecret(false);
 
-    std::vector<ChoiceOption> entries( renderers.size() );
-    int i = 0;
-    for (std::list<OpenGLRendererInfo>::const_iterator it = renderers.begin(); it != renderers.end(); ++it, ++i) {
-        std::string option = it->vendorName + ' ' + it->rendererName + ' ' + it->glVersionString;
-        entries[i] = ChoiceOption(option);
+    // Natron 2.5's single choice, kept only to read its saved value (restoreOpenGLDevices())
+    std::vector<ChoiceOption> entries;
+    for (const OpenGLRendererInfo& r : renderers) {
+        entries.push_back( ChoiceOption( r.label() ) );
     }
     _availableOpenGLRenderers->populateChoices(entries);
-    _availableOpenGLRenderers->setSecret(renderers.size() == 1);
+    _availableOpenGLRenderers->setSecret(true);
+    // never saved: a Natron 2.5 install sharing these settings keeps its choice
+    _sessionOnlyKnobs.insert( _availableOpenGLRenderers.get() );
+
+    // one checkbox per device: several may render at once (each frame on one of them)
+    for (std::size_t i = 0; i < renderers.size(); ++i) {
+        const OpenGLRendererInfo& r = renderers[i];
+        KnobBoolPtr k = AppManager::createKnob<KnobBool>( this, QString::fromUtf8( r.label().c_str() ) );
+        k->setName( "openGLDevice" + std::to_string(i) );
+        k->setHintToolTip( tr("Render with OpenGL on this device (%1, renderer %2). With several devices, each frame "
+                              "renders on one of them.").arg( QString::fromUtf8( r.backend.c_str() ) ).arg(r.id) );
+        k->setAnimationEnabled(false);
+        k->setSecret(renderers.size() == 1);
+        _gpuPage->addKnob(k);
+        _sessionOnlyKnobs.insert( k.get() ); // _openGLDevices is saved instead
+        _openGLDeviceKnobs.push_back(k);
+    }
+}
+
+void
+Settings::applyOpenGLDevices(const std::vector<int>& enabled)
+{
+    _updatingOpenGLDevices = true;
+    for (std::size_t i = 0; i < _openGLDeviceKnobs.size(); ++i) {
+        _openGLDeviceKnobs[i]->setValue( std::find(enabled.begin(), enabled.end(), (int)i) != enabled.end() );
+    }
+    _updatingOpenGLDevices = false;
+    if ( GPUContextPool* pool = appPTR->getGPUContextPool() ) {
+        pool->setDevices( enabled, getMaxOpenGLContexts() );
+    }
+
+    // the active devices, in the GPU page
+    const std::vector<OpenGLRendererInfo>& renderers = appPTR->getOpenGLRenderers();
+    QString text;
+    for (int d : enabled) {
+        if ( (d < 0) || ( d >= (int)renderers.size() ) ) {
+            continue;
+        }
+        const OpenGLRendererInfo& r = renderers[d];
+        const QString maxMemoryString = (r.maxMemBytes <= 0) ? tr("Unknown") : printAsRAM(r.maxMemBytes);
+        text += (QString::fromUtf8("<p><h2>") +
+                 tr("OpenGL Renderer Infos:") +
+                 QString::fromUtf8("</h2></p><p><b>") +
+                 tr("Vendor:") +
+                 QString::fromUtf8("</b> %1</p><p><b>").arg( QString::fromUtf8( r.vendorName.c_str() ) ) +
+                 tr("Renderer:") +
+                 QString::fromUtf8("</b> %1</p><p><b>").arg( QString::fromUtf8( r.rendererName.c_str() ) ) +
+                 tr("OpenGL Version:") +
+                 QString::fromUtf8("</b> %1</p><p><b>").arg( QString::fromUtf8( r.glVersionString.c_str() ) ) +
+                 tr("GLSL Version:") +
+                 QString::fromUtf8("</b> %1</p><p><b>").arg( QString::fromUtf8( r.glslVersionString.c_str() ) ) +
+                 tr("Max. Memory:") +
+                 QString::fromUtf8("</b> %1</p><p><b>").arg(maxMemoryString) +
+                 tr("Max. Texture Size (px):") +
+                 QString::fromUtf8("</b> %1</p>").arg(r.maxTextureSize));
+    }
+    if ( !text.isEmpty() ) {
+        _openglRendererString->setValue( text.toStdString() );
+    }
+}
+
+void
+Settings::restoreOpenGLDevices()
+{
+    const std::vector<OpenGLRendererInfo>& renderers = appPTR->getOpenGLRenderers();
+    if ( renderers.empty() ) {
+        return;
+    }
+    std::vector<std::string> stored;
+    {
+        const QStringList lines = QString::fromUtf8( _openGLDevices->getValue().c_str() ).split( QLatin1Char('\n'), Qt::SkipEmptyParts );
+        for (const QString& l : lines) {
+            stored.push_back( l.toStdString() );
+        }
+    }
+    if ( stored.empty() && (_availableOpenGLRenderers->getValue() > 0) ) {
+        // Natron 2.5's choice of renderer (its label)
+        stored.push_back( _availableOpenGLRenderers->getActiveEntry().id );
+    }
+    std::vector<std::string> missing;
+    const std::vector<int> enabled = OpenGLRenderers::enabled(renderers, stored, &missing);
+    for (const std::string& m : missing) {
+        const QString message = tr("The OpenGL device \"%1\" chosen in the Preferences is not available: rendering on the default device.")
+                                .arg( QString::fromUtf8( m.c_str() ) );
+        appPTR->writeToErrorLog_mt_safe( tr("OpenGL"), QDateTime::currentDateTime(), message );
+        std::cerr << message.toStdString() << std::endl;
+    }
+    applyOpenGLDevices(enabled);
 }
 
 bool
@@ -443,27 +528,12 @@ Settings::getMaxOpenGLContexts() const
     return _nOpenGLContexts->getValue();
 }
 
-GLRendererID
-Settings::getActiveOpenGLRendererID() const
+void
+Settings::refreshTexturesModeVisibility()
 {
-    if ( _availableOpenGLRenderers->getIsSecret() ) {
-        // We were not able to detect multiple renderers, use default
-        return GLRendererID();
+    if ( _texturesMode && appPTR->isOpenGLLoaded() && !appPTR->isTextureFloatSupported() ) {
+        _texturesMode->setSecret(true);
     }
-    int activeIndex = _availableOpenGLRenderers->getValue();
-    const std::list<OpenGLRendererInfo>& renderers = appPTR->getOpenGLRenderers();
-    if ( (activeIndex < 0) || ( activeIndex >= (int)renderers.size() ) ) {
-        // Invalid index
-        return GLRendererID();
-    }
-    int i = 0;
-    for (std::list<OpenGLRendererInfo>::const_iterator it = renderers.begin(); it != renderers.end(); ++it, ++i) {
-        if (i == activeIndex) {
-            return it->rendererID;
-        }
-    }
-
-    return GLRendererID();
 }
 
 void
@@ -511,6 +581,14 @@ Settings::initializeKnobsGPU()
     }
     _enableOpenGL->setHintToolTip( tr("Select whether to activate OpenGL rendering or not. If disabled, even though a Project enable GPU rendering, it will not be activated.") );
     _gpuPage->addKnob(_enableOpenGL);
+
+    _openGLDevices = AppManager::createKnob<KnobString>( this, tr("OpenGL devices") );
+    _openGLDevices->setName("openGLDevices");
+    _openGLDevices->setHintToolTip( tr("The OpenGL devices that render, one per line (backend:id:vendor renderer). "
+                                       "Empty: the default device. Set by the device checkboxes below.") );
+    _openGLDevices->setSecret(true);
+    _gpuPage->addKnob(_openGLDevices);
+    // the device checkboxes follow (populateOpenGLRenderers())
 }
 
 void
@@ -659,20 +737,14 @@ Settings::initializeKnobsColorManagement()
 
     std::vector<ChoiceOption> configs;
     int defaultIndex = 0;
-    QStringList defaultOcioConfigsPaths = getDefaultOcioConfigPaths();
-    Q_FOREACH(const QString &defaultOcioConfigsDir, defaultOcioConfigsPaths) {
-        QDir ocioConfigsDir(defaultOcioConfigsDir);
-
-        if ( ocioConfigsDir.exists() ) {
-            QStringList entries = ocioConfigsDir.entryList(QDir::AllDirs | QDir::NoDotAndDotDot);
-            for (int j = 0; j < entries.size(); ++j) {
-                if ( entries[j] == QString::fromUtf8(NATRON_DEFAULT_OCIO_CONFIG_NAME) ) {
-                    defaultIndex = j;
-                }
-                configs.push_back(ChoiceOption( entries[j].toStdString() ));
+    const QString defaultOcioConfigsDir = getDefaultOcioConfigsDir();
+    if ( !defaultOcioConfigsDir.isEmpty() ) {
+        QStringList entries = QDir(defaultOcioConfigsDir).entryList(QDir::AllDirs | QDir::NoDotAndDotDot);
+        for (int j = 0; j < entries.size(); ++j) {
+            if ( entries[j] == QString::fromUtf8(NATRON_DEFAULT_OCIO_CONFIG_NAME) ) {
+                defaultIndex = j;
             }
-
-            break; //if we found 1 OpenColorIO-Configs directory, skip the next
+            configs.push_back(ChoiceOption( entries[j].toStdString() ));
         }
     }
     configs.push_back(ChoiceOption(NATRON_CUSTOM_OCIO_CONFIG_NAME));
@@ -1497,9 +1569,6 @@ Settings::setDefaultValues()
 
     // General
     _checkForUpdates->setDefaultValue(false);
-#ifdef NATRON_USE_BREAKPAD
-    _enableCrashReports->setDefaultValue(true);
-#endif
     _autoSaveUnSavedProjects->setDefaultValue(true);
     _autoSaveDelay->setDefaultValue(5, 0);
     _saveVersions->setDefaultValue(1);
@@ -1509,9 +1578,7 @@ Settings::setDefaultValues()
 
     // General/Threading
     _numberOfThreads->setDefaultValue(0, 0);
-#ifndef NATRON_PLAYBACK_USES_THREAD_POOL
     _numberOfParallelRenders->setDefaultValue(0, 0);
-#endif
     _useThreadPool->setDefaultValue(true);
     _nThreadsPerEffect->setDefaultValue(0);
     _renderInSeparateProcess->setDefaultValue(false, 0);
@@ -1858,6 +1925,15 @@ Settings::saveAllSettings()
     saveSettings(k, false, true);
 }
 
+// The Enabled flag of a deprecated plug-in has its own key: a plug-in that becomes deprecated is disabled
+// by default (Plugin::isActivated()), even if it was saved as enabled before, and the user may enable it (#171)
+static QString
+pluginEnabledKey(const Plugin* plugin,
+                 const QString& pluginIDKey)
+{
+    return pluginIDKey + QString::fromUtf8( plugin->getIsDeprecated() ? "_deprecated_enabled" : "_enabled" );
+}
+
 void
 Settings::restorePluginSettings()
 {
@@ -1886,7 +1962,7 @@ Settings::restorePluginSettings()
 
             {
                 QString pluginIDKey = plugin->getPluginID() + QString::fromUtf8("_") + QString::number( plugin->getMajorVersion() ) + QString::fromUtf8("_") + QString::number( plugin->getMinorVersion() );
-                QString enabledKey = pluginIDKey + QString::fromUtf8("_enabled");
+                QString enabledKey = pluginEnabledKey(plugin, pluginIDKey);
                 if ( settings.contains(enabledKey) ) {
                     bool enabled = settings.value(enabledKey).toBool();
                     plugin->setActivated(enabled);
@@ -1937,7 +2013,7 @@ Settings::savePluginsSettings()
             assert(plugin);
 
             QString pluginID = plugin->getPluginID() + QString::fromUtf8("_") + QString::number( plugin->getMajorVersion() ) + QString::fromUtf8("_") + QString::number( plugin->getMinorVersion() );
-            QString enabledKey = pluginID + QString::fromUtf8("_enabled");
+            QString enabledKey = pluginEnabledKey(plugin, pluginID);
             settings.setValue( enabledKey, plugin->isActivated() );
 
             QString rsKey = pluginID + QString::fromUtf8("_rs");
@@ -2080,6 +2156,10 @@ Settings::restoreKnobsFromSettings(const std::vector<KnobI*>& knobs)
                     if (isChoice) {
                         ///For choices,serialize the choice name instead
                         std::string value = settings.value(qDimName).toString().toStdString();
+                        // Settings saved before 2.6 name the VEGAS host entry by its old Sony ID.
+                        if ( (value == kOfxSonyVegasHostName) && (isChoice == _hostName.get()) ) {
+                            value = kOfxVegasProHostName;
+                        }
                         const std::vector<ChoiceOption> entries = isChoice->getEntries_mt_safe();
                         int found = -1;
 
@@ -2136,53 +2216,22 @@ Settings::restoreSettings(bool useDefault)
         tryLoadOpenColorIOConfig();
     }
 
-    // Restore opengl renderer
+    // Restore the OpenGL devices
     {
-        std::vector<ChoiceOption> availableRenderers = _availableOpenGLRenderers->getEntries_mt_safe();
         QString missingGLError;
-        bool hasGL = appPTR->hasOpenGLForRequirements(eOpenGLRequirementsTypeRendering, &missingGLError);
-
-        if ( availableRenderers.empty() || !hasGL) {
-            if (missingGLError.isEmpty()) {
+        const bool hasGL = appPTR->hasOpenGLForRequirements(eOpenGLRequirementsTypeRendering, &missingGLError);
+        if ( appPTR->getOpenGLRenderers().empty() || !hasGL ) {
+            if ( missingGLError.isEmpty() ) {
                 _openglRendererString->setValue( tr("OpenGL rendering disabled: No device meeting %1 requirements could be found.").arg( QString::fromUtf8(NATRON_APPLICATION_NAME) ).toStdString() );
             } else {
-                _openglRendererString->setValue(missingGLError.toStdString());
+                _openglRendererString->setValue( missingGLError.toStdString() );
             }
-        }
-        int curIndex = _availableOpenGLRenderers->getValue();
-        if ( (curIndex >= 0) && ( curIndex < (int)availableRenderers.size() ) ) {
-            const std::list<OpenGLRendererInfo>& renderers = appPTR->getOpenGLRenderers();
-            int i = 0;
-            for (std::list<OpenGLRendererInfo>::const_iterator it = renderers.begin(); it != renderers.end(); ++it, ++i) {
-                if (i == curIndex) {
-                    QString maxMemoryString = it->maxMemBytes == 0 ? tr("Unknown") : printAsRAM(it->maxMemBytes);
-                    QString curRenderer = (QString::fromUtf8("<p><h2>") +
-                                           tr("OpenGL Renderer Infos:") +
-                                           QString::fromUtf8("</h2></p><p><b>") +
-                                           tr("Vendor:") +
-                                           QString::fromUtf8("</b> %1</p><p><b>").arg( QString::fromUtf8( it->vendorName.c_str() ) ) +
-                                           tr("Renderer:") +
-                                           QString::fromUtf8("</b> %1</p><p><b>").arg( QString::fromUtf8( it->rendererName.c_str() ) ) +
-                                           tr("OpenGL Version:") +
-                                           QString::fromUtf8("</b> %1</p><p><b>").arg( QString::fromUtf8( it->glVersionString.c_str() ) ) +
-                                           tr("GLSL Version:") +
-                                           QString::fromUtf8("</b> %1</p><p><b>").arg( QString::fromUtf8( it->glslVersionString.c_str() ) ) +
-                                           tr("Max. Memory:") +
-                                           QString::fromUtf8("</b> %1</p><p><b>").arg(maxMemoryString) +
-                                           tr("Max. Texture Size (px):") +
-                                           QString::fromUtf8("</b> %5</p<").arg(it->maxTextureSize));
-                    _openglRendererString->setValue( curRenderer.toStdString() );
-                    break;
-                }
-            }
+        } else {
+            restoreOpenGLDevices();
         }
     }
 
-    if (!appPTR->isTextureFloatSupported()) {
-        if (_texturesMode) {
-            _texturesMode->setSecret(true);
-        }
-    }
+    refreshTexturesModeVisibility();
 
     _settingsExisted = false;
     try {
@@ -2246,15 +2295,13 @@ Settings::tryLoadOpenColorIOConfig()
             ///try to load from the combobox
             QString activeEntryText  = QString::fromUtf8( _ocioConfigKnob->getActiveEntry().id.c_str() );
             QString configFileName = QString( activeEntryText + QString::fromUtf8(".ocio") );
-            QStringList defaultConfigsPaths = getDefaultOcioConfigPaths();
-            Q_FOREACH(const QString &defaultConfigsDirStr, defaultConfigsPaths) {
+            // the folder whose configs the menu lists
+            const QString defaultConfigsDirStr = getDefaultOcioConfigsDir();
+            if ( defaultConfigsDirStr.isEmpty() ) {
+                qDebug() << "Attempt to read an OpenColorIO configuration but none of the configuration directories"
+                         << getDefaultOcioConfigPaths() << "exists.";
+            } else {
                 QDir defaultConfigsDir(defaultConfigsDirStr);
-
-                if ( !defaultConfigsDir.exists() ) {
-                    qDebug() << "Attempt to read an OpenColorIO configuration but the configuration directory"
-                             << defaultConfigsDirStr << "does not exist.";
-                    continue;
-                }
                 ///try to open the .ocio config file first in the defaultConfigsDir
                 ///if we can't find it, try to look in a subdirectory with the name of the config for the file config.ocio
                 if ( !defaultConfigsDir.exists(configFileName) ) {
@@ -2287,11 +2334,7 @@ Settings::tryLoadOpenColorIOConfig()
     qDebug() << "setting OCIO=" << configFile;
 #endif
     std::string stdConfigFile = configFile.toStdString();
-#if 0 //def __NATRON_WIN32__ // commented out in https://github.com/NatronGitHub/Natron/commit/3445d671f15fbd97bca164b53ceb41cef47c61c3
-    _wputenv_s(L"OCIO", StrUtils::utf8_to_utf16(stdConfigFile).c_str());
-#else
     qputenv( NATRON_OCIO_ENV_VAR_NAME, stdConfigFile.c_str() );
-#endif
 
     std::string configPath = SequenceParsing::removePath(stdConfigFile);
     if ( !configPath.empty() && (configPath[configPath.size() - 1] == '/') ) {
@@ -2301,19 +2344,6 @@ Settings::tryLoadOpenColorIOConfig()
 
     return true;
 } // tryLoadOpenColorIOConfig
-
-#ifdef NATRON_USE_BREAKPAD
-inline
-void
-crash_application()
-{
-    std::cerr << "CRASHING APPLICATION NOW UPON USER REQUEST!" << std::endl;
-    volatile int* a = (int*)(NULL);
-
-    // coverity[var_deref_op]
-    *a = 1;
-}
-#endif
 
 bool
 Settings::onKnobValueChanged(KnobI* k,
@@ -2325,8 +2355,10 @@ Settings::onKnobValueChanged(KnobI* k,
     Q_EMIT settingChanged(k);
     bool ret = true;
 
-    if (reason == eValueChangedReasonUserEdited) {
-        _sessionOnlyKnobs.erase(k); // the user chose this value: save it
+    const bool isOpenGLDeviceKnob = std::find_if( _openGLDeviceKnobs.begin(), _openGLDeviceKnobs.end(),
+                                                  [k](const KnobBoolPtr& d) { return d.get() == k; } ) != _openGLDeviceKnobs.end();
+    if ( (reason == eValueChangedReasonUserEdited) && !isOpenGLDeviceKnob ) {
+        _sessionOnlyKnobs.erase(k); // the user chose this value: save it (the device checkboxes: _openGLDevices is)
     }
 
     if ( k == _maxViewerDiskCacheGB.get() ) {
@@ -2383,15 +2415,8 @@ Settings::onKnobValueChanged(KnobI* k,
     } else if ( k == _customOcioConfigFile.get() ) {
         if ( _customOcioConfigFile->isEnabled(0) ) {
             tryLoadOpenColorIOConfig();
-            bool warnOcioChanged = _warnOcioConfigKnobChanged->getValue();
-            if ( warnOcioChanged && appPTR->getTopLevelInstance() ) {
-                bool stopAsking = false;
-                Dialogs::warningDialog(tr("OCIO config changed").toStdString(),
-                                       tr("The OpenColorIO config change requires a restart of %1 to be effective.").arg( QString::fromUtf8(NATRON_APPLICATION_NAME) ).toStdString(), &stopAsking);
-                if (stopAsking) {
-                    _warnOcioConfigKnobChanged->setValue(false);
-                }
-            }
+            // No "requires a restart" warning here: the file is not saved yet, and restarting now
+            // would lose it (#841). warnChangedKnobs() gives it when the preferences are saved.
         }
     } else if ( k == _maxUndoRedoNodeGraph.get() ) {
         appPTR->setUndoRedoStackLimit( _maxUndoRedoNodeGraph->getValue() );
@@ -2455,20 +2480,32 @@ Settings::onKnobValueChanged(KnobI* k,
         std::string hostName = _hostName->getActiveEntry().id;
         bool isCustom = hostName == NATRON_CUSTOM_HOST_NAME_ENTRY;
         _customHostName->setSecret(!isCustom);
-#ifdef NATRON_USE_BREAKPAD
-    } else if ( ( k == _testCrashReportButton.get() ) && (reason == eValueChangedReasonUserEdited) ) {
-        StandardButtonEnum reply = Dialogs::questionDialog( tr("Crash Test").toStdString(),
-                                                            tr("You are about to make %1 crash to test the reporting system.\n"
-                                                               "Do you really want to crash?").arg( QString::fromUtf8(NATRON_APPLICATION_NAME) ).toStdString(), false,
-                                                            StandardButtons(eStandardButtonYes | eStandardButtonNo) );
-        if (reply == eStandardButtonYes) {
-            crash_application();
-        }
-#endif
     } else if ( ( k == _scriptEditorFontChoice.get() ) || ( k == _scriptEditorFontSize.get() ) ) {
         appPTR->reloadScriptEditorFonts();
     } else if ( k == _pluginUseImageCopyForSource.get() ) {
         appPTR->setPluginsUseInputImageCopyToRender( _pluginUseImageCopyForSource->getValue() );
+    } else if ( ( k == _nOpenGLContexts.get() ) && !_restoringSettings ) {
+        if ( GPUContextPool* pool = appPTR->getGPUContextPool() ) {
+            pool->setDevices( pool->devices(), getMaxOpenGLContexts() );
+        }
+    } else if (isOpenGLDeviceKnob) {
+        if (!_updatingOpenGLDevices && !_restoringSettings) {
+            // the checked devices render from now on (each frame on one of them); none checked: the default one
+            const std::vector<OpenGLRendererInfo>& renderers = appPTR->getOpenGLRenderers();
+            std::vector<int> enabled;
+            std::string keys;
+            for (std::size_t i = 0; i < _openGLDeviceKnobs.size() && i < renderers.size(); ++i) {
+                if ( _openGLDeviceKnobs[i]->getValue() ) {
+                    enabled.push_back( (int)i );
+                    keys += renderers[i].key() + '\n';
+                }
+            }
+            if ( enabled.empty() ) {
+                enabled = OpenGLRenderers::enabled( renderers, std::vector<std::string>(), nullptr );
+            }
+            _openGLDevices->setValue(keys);
+            applyOpenGLDevices(enabled);
+        }
     } else if ( k == _enableOpenGL.get() ) {
         appPTR->refreshOpenGLRenderingFlagOnAllInstances();
         if (!_restoringSettings) {
@@ -2927,17 +2964,28 @@ Settings::getUseStdOFXPluginsLocation() const
 }
 
 void
+Settings::removeSettingsFile()
+{
+    // When saving is off (--no-settings, --test which implies it, or --setting), the settings file
+    // is not the session's: leave it alone (#1728).
+    if ( _saveSettings->getValue() ) {
+        QSettings settings( QString::fromUtf8(NATRON_ORGANIZATION_NAME), QString::fromUtf8(NATRON_APPLICATION_NAME) );
+
+        if ( !QFile::remove( settings.fileName() ) ) {
+            qDebug() << "Failed to remove settings ( " << settings.fileName() << " ).";
+        }
+    }
+}
+
+void
 Settings::restoreDefault()
 {
-    QSettings settings( QString::fromUtf8(NATRON_ORGANIZATION_NAME), QString::fromUtf8(NATRON_APPLICATION_NAME) );
-
-    if ( !QFile::remove( settings.fileName() ) ) {
-        qDebug() << "Failed to remove settings ( " << settings.fileName() << " ).";
-    }
-
     beginChanges();
     const KnobsVec & knobs = getKnobs();
     for (U32 i = 0; i < knobs.size(); ++i) {
+        if (knobs[i] == _saveSettings) {
+            continue; // not a preference: resetting it would turn saving back on
+        }
         for (int j = 0; j < knobs[i]->getDimension(); ++j) {
             knobs[i]->resetToDefaultValue(j);
         }
@@ -3001,14 +3049,6 @@ Settings::setCheckUpdatesEnabled(bool enabled)
     _checkForUpdates->setValue(enabled);
     saveSetting( _checkForUpdates.get() );
 }
-
-#ifdef NATRON_USE_BREAKPAD
-bool
-Settings::isCrashReportingEnabled() const
-{
-    return _enableCrashReports->getValue();
-}
-#endif
 
 int
 Settings::getMaxPanelsOpened() const
@@ -3267,21 +3307,13 @@ Settings::isAutoFixRelativeFilePathEnabled() const
 int
 Settings::getNumberOfParallelRenders() const
 {
-#ifndef NATRON_PLAYBACK_USES_THREAD_POOL
-
     return _numberOfParallelRenders->getValue();
-#else
-
-    return 1;
-#endif
 }
 
 void
 Settings::setNumberOfParallelRenders(int nb)
 {
-#ifndef NATRON_PLAYBACK_USES_THREAD_POOL
     _numberOfParallelRenders->setValue(nb);
-#endif
 }
 
 bool

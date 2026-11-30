@@ -210,6 +210,7 @@ public Q_SLOTS:
 
     ///this is a big hack: the html parser builtin QGraphicsTextItem should do this for us...but it doesn't seem to take care
     ///of the font size.
+    ///The size and the family that the label's font tag doesn't give (e.g. a label set from Python) are left as they are in *f.
     static void parseFont(const QString & s, QFont* f, QColor* color);
     static void findReplaceColorName(QString& text, const QColor& color);
     static QString makeFontTag(const QString& family, int fontSize, const QColor& color);
@@ -242,6 +243,9 @@ private:
     void mergeFormat(const QTextCharFormat & fmt);
 
     void restoreTextInfoFromString();
+
+    // Sets the Bold and Italic flags and buttons from the tags that the editor adds around the label text
+    void syncBoldItalicWithText(const QString& text);
 
 
     QString addHtmlTags(QString text) const;

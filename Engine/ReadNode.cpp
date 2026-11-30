@@ -35,8 +35,6 @@ GCC_DIAG_UNUSED_LOCAL_TYPEDEFS_OFF
 // clang-format off
 GCC_DIAG_OFF(unused-parameter)
 // /opt/local/include/boost/serialization/smart_cast.hpp:254:25: warning: unused parameter 'u' [-Wunused-parameter]
-#include <boost/archive/xml_iarchive.hpp>
-#include <boost/archive/xml_oarchive.hpp>
 // /usr/local/include/boost/serialization/shared_ptr.hpp:112:5: warning: unused typedef 'boost_static_assert_typedef_112' [-Wunused-local-typedef]
 #include <boost/serialization/split_member.hpp>
 #include <boost/serialization/version.hpp>
@@ -230,6 +228,7 @@ public:
     //Thiese are knobs owned by the ReadNode and not the Reader
     KnobChoiceWPtr pluginSelectorKnob;
     KnobStringWPtr pluginIDStringKnob;
+    KnobIntWPtr pluginVersionKnob;
     KnobSeparatorWPtr separatorKnob;
     KnobButtonWPtr fileInfosKnob;
     std::list<KnobIWPtr> readNodeKnobs;
@@ -253,6 +252,7 @@ public:
     , inputFileKnob()
     , pluginSelectorKnob()
     , pluginIDStringKnob()
+    , pluginVersionKnob()
     , separatorKnob()
     , fileInfosKnob()
     , readNodeKnobs()
@@ -276,9 +276,23 @@ public:
 
     void destroyReadNode();
 
+    // syncPluginVersionKnob() for the decoder
+    void syncVersionKnob();
+
+    /**
+     * @brief A copy of the serializations of the generic knobs that destroyReadNode() keeps, and that differ from
+     * their default, for cloneGenericKnobs() (as WriteNodePrivate::modifiedGenericKnobs()).
+     **/
+    std::list<KnobSerializationPtr> modifiedGenericKnobs() const;
+
     void cloneGenericKnobs();
 
+    // Refreshes the decoders offered for the file's format. It doesn't change the plug-in ID: after a
+    // load, the ID of a decoder that isn't installed is kept, with its version (#1825).
     void refreshPluginSelectorKnob();
+
+    // The user chose another file: the plug-in ID becomes the default decoder of its format.
+    void setDefaultPluginIDForFile();
 
     void refreshFileInfoVisibility(const std::string& pluginID);
 
@@ -448,6 +462,26 @@ ReadNodePrivate::cloneGenericKnobs()
     }
 }
 
+std::list<KnobSerializationPtr>
+ReadNodePrivate::modifiedGenericKnobs() const
+{
+    std::list<KnobSerializationPtr> serialized;
+    const KnobsVec& knobs = _publicInterface->getKnobs();
+
+    for (KnobsVec::const_iterator it = knobs.begin(); it != knobs.end(); ++it) {
+        bool mustSerializeKnob = false;
+        // not ParamExistingInstance, which createDefaultReadNode() sets on the placeholder decoder: the first decoder
+        // must guess its parameters (components, premultiplication, colorspace) from its file, also from a file that
+        // doesn't exist yet, the next time the file changes (see GenericReaderPlugin::changedFilename() in openfx-io)
+        if ( (*it)->isDeclaredByPlugin() && ( (*it)->getName() != kParamExistingInstance ) &&
+             isGenericKnob( (*it)->getName(), &mustSerializeKnob ) && mustSerializeKnob && (*it)->hasModifications() ) {
+            serialized.push_back( std::make_shared<KnobSerialization>(*it) );
+        }
+    }
+
+    return copyKnobSerializations(serialized);
+}
+
 void
 ReadNodePrivate::destroyReadNode()
 {
@@ -457,105 +491,60 @@ ReadNodePrivate::destroyReadNode()
     }
     KnobsVec knobs = _publicInterface->getKnobs();
 
-    genericKnobsSerialization.clear();
+    // the parameters of the decoder that this node keeps for the next one (see copyKnobSerializations())
+    std::list<KnobSerializationPtr> serialized;
+    for (KnobsVec::iterator it = knobs.begin(); it != knobs.end(); ++it) {
+        // The internal node still holds a shared ptr to the knob.
+        // Since we want to keep some knobs around, ensure they do not get deleted in the destructor of the embedded node
+        embeddedPlugin->getEffectInstance()->removeKnobFromList(it->get());
 
-    std::string serializationString;
-    try {
-        std::ostringstream ss;
-        {   // see http://boost.2283326.n4.nabble.com/the-boost-xml-serialization-to-a-stringstream-does-not-have-an-end-tag-td2580772.html
-            // xml_oarchive must be destroyed before obtaining ss.str(), or the </boost_serialization> tag is missing,
-            // which throws an exception in boost 1.66.0, due to the following change:
-            // https://fossies.org/diffs/boost/1_65_1_vs_1_66_0/libs/serialization/src/basic_xml_grammar.ipp-diff.html
-            // see also https://svn.boost.org/trac10/ticket/13400
-            // see also https://svn.boost.org/trac10/ticket/13354
-            
-            boost::archive::xml_oarchive oArchive(ss);
-            std::list<KnobSerializationPtr> serialized;
-            
-            
-            for (KnobsVec::iterator it = knobs.begin(); it != knobs.end(); ++it) {
-                
-                // The internal node still holds a shared ptr to the knob.
-                // Since we want to keep some knobs around, ensure they do not get deleted in the destructor of the embedded node
-                embeddedPlugin->getEffectInstance()->removeKnobFromList(it->get());
-                
-                if ( !(*it)->isDeclaredByPlugin() ) {
-                    continue;
-                }
-                
-                //If it is a knob of this ReadNode, do not destroy it
-                bool isReadNodeKnob = false;
-                for (std::list<KnobIWPtr>::iterator it2 = readNodeKnobs.begin(); it2 != readNodeKnobs.end(); ++it2) {
-                    if (it2->lock() == *it) {
-                        isReadNodeKnob = true;
-                        break;
-                    }
-                }
-                if (isReadNodeKnob) {
-                    continue;
-                }
-                
-                //Keep pages around they will be re-used
-                KnobPage* isPage = dynamic_cast<KnobPage*>( it->get() );
-                if (isPage) {
-                    continue;
-                }
-                
-                //This is a knob of the Reader plug-in
-                
-                //Serialize generic knobs and keep them around until we create a new Reader plug-in
-                bool mustSerializeKnob;
-                bool isGeneric = isGenericKnob( (*it)->getName(), &mustSerializeKnob );
-                if (!isGeneric || mustSerializeKnob) {
-                    
-                    /* if (!isGeneric && !(*it)->getDefaultIsSecret()) {
-                     // Don't save the secret state otherwise some knobs could be invisible when cloning the serialization even if we change format
-                     (*it)->setSecret(false);
-                     }*/
-                    
-                    KnobSerializationPtr s = std::make_shared<KnobSerialization>(*it);
-                    serialized.push_back(s);
-                }
-                if (!isGeneric) {
-                    try {
-                        _publicInterface->deleteKnob(it->get(), false);
-                    } catch (...) {
-                        
-                    }
-                }
-            }
-            
-            int n = (int)serialized.size();
-            oArchive << boost::serialization::make_nvp("numItems", n);
-            for (std::list<KnobSerializationPtr>::const_iterator it = serialized.begin(); it!= serialized.end(); ++it) {
-                oArchive << boost::serialization::make_nvp("item", **it);
-                
+        if ( !(*it)->isDeclaredByPlugin() ) {
+            continue;
+        }
+
+        //If it is a knob of this ReadNode, do not destroy it
+        bool isReadNodeKnob = false;
+        for (std::list<KnobIWPtr>::iterator it2 = readNodeKnobs.begin(); it2 != readNodeKnobs.end(); ++it2) {
+            if (it2->lock() == *it) {
+                isReadNodeKnob = true;
+                break;
             }
         }
-        serializationString = ss.str();
-    } catch (...) {
-        assert(false);
-    }
-
-    try {
-        std::stringstream ss(serializationString);
-        boost::archive::xml_iarchive iArchive(ss);
-        int n ;
-        iArchive >> boost::serialization::make_nvp("numItems", n);
-        for (int i = 0; i < n; ++i) {
-            KnobSerializationPtr s = std::make_shared<KnobSerialization>();
-            iArchive >> boost::serialization::make_nvp("item", *s);
-            genericKnobsSerialization.push_back(s);
-
+        if (isReadNodeKnob) {
+            continue;
         }
-    } catch (const std::exception& e) {
-        qDebug() << e.what();
-        assert(false);
-    } catch (...) {
-        assert(false);
-    }
 
-    
+        //Keep pages around they will be re-used
+        KnobPage* isPage = dynamic_cast<KnobPage*>( it->get() );
+        if (isPage) {
+            continue;
+        }
+
+        //This is a knob of the Reader plug-in
+
+        //Serialize generic knobs and keep them around until we create a new Reader plug-in
+        bool mustSerializeKnob;
+        bool isGeneric = isGenericKnob( (*it)->getName(), &mustSerializeKnob );
+        if (!isGeneric || mustSerializeKnob) {
+
+            /* if (!isGeneric && !(*it)->getDefaultIsSecret()) {
+             // Don't save the secret state otherwise some knobs could be invisible when cloning the serialization even if we change format
+             (*it)->setSecret(false);
+             }*/
+
+            KnobSerializationPtr s = std::make_shared<KnobSerialization>(*it);
+            serialized.push_back(s);
+        }
+        if (!isGeneric) {
+            try {
+                _publicInterface->deleteKnob(it->get(), false);
+            } catch (...) {
+
+            }
+        }
+    }
+    genericKnobsSerialization = copyKnobSerializations(serialized);
+
     //This will remove the GUI of non generic parameters
     _publicInterface->recreateKnobs(true);
 //#pragma message WARN("TODO: if Gui, refresh pluginID, version, help tooltip in DockablePanel to reflect embedded node change")
@@ -649,6 +638,66 @@ getFileNameFromSerialization(const std::list<KnobSerializationPtr>& serializatio
 }
 
 void
+setPluginVersionKnob(const KnobIntPtr& versionKnob,
+                     int major,
+                     int minor)
+{
+    if (!versionKnob) {
+        return;
+    }
+    versionKnob->blockValueChanges();
+    versionKnob->setValue(major, ViewSpec(0), 0);
+    versionKnob->setValue(minor, ViewSpec(0), 1);
+    versionKnob->unblockValueChanges();
+}
+
+void
+syncPluginVersionKnob(const KnobIntPtr& versionKnob,
+                      const NodePtr& embedded,
+                      const std::string& pluginID)
+{
+    const Plugin* plugin = embedded ? embedded->getPlugin() : 0;
+
+    if ( plugin && (embedded->getPluginID() == pluginID) ) {
+        setPluginVersionKnob( versionKnob, plugin->getMajorVersion(), plugin->getMinorVersion() );
+    }
+}
+
+void
+setPluginVersionCreateArgs(const KnobIntPtr& versionKnob,
+                           bool userEdited,
+                           const NodeSerializationPtr& serialization,
+                           CreateNodeArgs* args)
+{
+    if (userEdited || !versionKnob) {
+        return;
+    }
+    if (versionKnob->getValue(0) >= 0) {
+        args->setProperty<int>(kCreateNodeArgsPropPluginVersion, versionKnob->getValue(0), 0);
+        args->setProperty<int>(kCreateNodeArgsPropPluginVersion, versionKnob->getValue(1), 1);
+    } else if ( serialization && !serialization->hasKnob( versionKnob->getName() ) ) {
+        args->setProperty<int>(kCreateNodeArgsPropPluginVersion, 0, 0);
+        args->setProperty<int>(kCreateNodeArgsPropPluginVersion, 0, 1);
+    }
+}
+
+void
+ReadNodePrivate::syncVersionKnob()
+{
+    KnobStringPtr pluginIDKnob = pluginIDStringKnob.lock();
+
+    if (!pluginIDKnob) {
+        return;
+    }
+    NodePtr decoder;
+    {
+        QMutexLocker k(&embeddedPluginMutex);
+        decoder = embeddedPlugin;
+    }
+    syncPluginVersionKnob( pluginVersionKnob.lock(), decoder, pluginIDKnob->getValue() );
+}
+
+void
 ReadNodePrivate::createReadNode(bool throwErrors,
                                 const std::string& filename,
                                 const NodeSerializationPtr& serialization,
@@ -692,6 +741,16 @@ ReadNodePrivate::createReadNode(bool throwErrors,
 
         return;
     }
+    // As in WriteNodePrivate::createWriteNode() (#1574): without a decoder (the node has no file name yet), the
+    // generic knobs are those that the placeholder decoder left (see createDefaultReadNode()), and their values may
+    // have been set since, e.g. a missing frame mode set from Python before the file name (#1784): the new decoder
+    // resets them to its defaults, keep those values.
+    const bool keepPlaceholderKnobs = !embeddedPlugin && !serialization;
+    std::list<KnobSerializationPtr> placeholderKnobs;
+    if (keepPlaceholderKnobs) {
+        placeholderKnobs = modifiedGenericKnobs();
+    }
+
     //Destroy any previous reader
     //This will store the serialization of the generic knobs
     destroyReadNode();
@@ -719,6 +778,11 @@ ReadNodePrivate::createReadNode(bool throwErrors,
 
 
     NodePtr node;
+    if (userEdited) {
+        // the new decoder is the newest, and the version is unknown if there is none (#1681)
+        setPluginVersionKnob(pluginVersionKnob.lock(), -1, -1);
+    }
+
     //Find the appropriate reader
     if (readerPluginID.empty() && !serialization) {
         //Couldn't find any reader
@@ -743,6 +807,7 @@ ReadNodePrivate::createReadNode(bool throwErrors,
         args.setProperty<NodePtr>(kCreateNodeArgsPropMetaNodeContainer, _publicInterface->getNode());
         args.setProperty<NodeSerializationPtr>(kCreateNodeArgsPropNodeSerialization, serialization);
         args.setProperty<bool>(kCreateNodeArgsPropAllowNonUserCreatablePlugins, true);
+        setPluginVersionCreateArgs(pluginVersionKnob.lock(), userEdited, serialization, &args);
 
         if (serialization || wasCreatedAsHiddenNode) {
             args.setProperty<bool>(kCreateNodeArgsPropSilent, true);
@@ -779,6 +844,7 @@ ReadNodePrivate::createReadNode(bool throwErrors,
         if (pluginIDKnob) {
             pluginIDKnob->setValue(readerPluginID);
         }
+        syncVersionKnob();
         placeReadNodeKnobsInPage();
 
         //We need to explcitly refresh the Python knobs since we attached the embedded node knobs into this node.
@@ -796,8 +862,22 @@ ReadNodePrivate::createReadNode(bool throwErrors,
     }
 
 
-    // Clone the old values of the generic knobs if we created the same decoder than before
-    if (lastPluginIDCreated == readerPluginID) {
+    if (keepPlaceholderKnobs) {
+        // also after the default fallback (createDefaultReadNode() reset the knobs), for the next file name
+        genericKnobsSerialization = placeholderKnobs;
+        cloneGenericKnobs();
+        if (node) {
+            // the decoder did not see these values (e.g. it enables Frame Rate for a custom frame rate)
+            for (std::list<KnobSerializationPtr>::const_iterator it = placeholderKnobs.begin(); it != placeholderKnobs.end(); ++it) {
+                KnobIPtr knob = _publicInterface->getKnobByName( (*it)->getName() );
+                if (knob) {
+                    node->getEffectInstance()->onKnobValueChanged_public(knob.get(), eValueChangedReasonNatronInternalEdited, _publicInterface->getCurrentTime(), ViewSpec(0), true);
+                }
+            }
+        }
+    } else if (lastPluginIDCreated == readerPluginID) {
+        // Clone the old values of the generic knobs if we created the same decoder as before. With another decoder,
+        // they get its defaults (a4f90a61a).
         cloneGenericKnobs();
     }
     lastPluginIDCreated = readerPluginID;
@@ -863,9 +943,7 @@ ReadNodePrivate::refreshPluginSelectorKnob()
 
     QString qpattern = QString::fromUtf8( filePattern.c_str() );
     std::string ext = QtCompat::removeFileExtension(qpattern).toLower().toStdString();
-    std::string pluginID;
     if ( !ext.empty() ) {
-        pluginID = appPTR->getReaderPluginIDForFileType(ext);
         IOPluginSetForFormat readersForFormat;
         appPTR->getReadersForFormat(ext, &readersForFormat);
 
@@ -892,14 +970,29 @@ ReadNodePrivate::refreshPluginSelectorKnob()
         pluginChoice->setSecret(false);
     }
 
+    refreshFileInfoVisibility( pluginIDStringKnob.lock()->getValue() );
+} // ReadNodePrivate::refreshPluginSelectorKnob
+
+void
+ReadNodePrivate::setDefaultPluginIDForFile()
+{
+    KnobFilePtr fileKnob = inputFileKnob.lock();
+
+    assert(fileKnob);
+    QString qpattern = QString::fromUtf8( fileKnob->getValue().c_str() );
+    std::string ext = QtCompat::removeFileExtension(qpattern).toLower().toStdString();
+    std::string pluginID;
+    if ( !ext.empty() ) {
+        pluginID = appPTR->getReaderPluginIDForFileType(ext);
+    }
+
     KnobStringPtr pluginIDKnob = pluginIDStringKnob.lock();
     pluginIDKnob->blockValueChanges();
     pluginIDKnob->setValue(pluginID);
     pluginIDKnob->unblockValueChanges();
-
+    syncVersionKnob();
     refreshFileInfoVisibility(pluginID);
-
-} // ReadNodePrivate::refreshPluginSelectorKnob
+}
 
 bool
 ReadNode::isReader() const
@@ -1084,7 +1177,8 @@ ReadNode::addAcceptedComponents(int inputNb,
                                 std::list<ImagePlaneDesc>* comps)
 {
     NodePtr p = getEmbeddedReader();
-    if (p) {
+    // The input of this node is input 0 of the decoder, which a reader doesn't have to define (#1826)
+    if ( p && ( inputNb < p->getEffectInstance()->getNInputs() ) ) {
         p->getEffectInstance()->addAcceptedComponents(inputNb, comps);
     } else {
         comps->push_back( ImagePlaneDesc::getRGBAComponents() );
@@ -1106,7 +1200,8 @@ void
 ReadNode::onInputChanged(int inputNo)
 {
     NodePtr p = getEmbeddedReader();
-    if (p) {
+    // as in addAcceptedComponents()
+    if ( p && ( inputNo < p->getEffectInstance()->getNInputs() ) ) {
         p->getEffectInstance()->onInputChanged(inputNo);
     }
 }
@@ -1174,6 +1269,16 @@ ReadNode::initializeKnobs()
     controlpage->addKnob(pluginID);
     _imp->pluginIDStringKnob = pluginID;
     _imp->readNodeKnobs.push_back(pluginID);
+
+    KnobIntPtr pluginVersion = AppManager::createKnob<KnobInt>( this, tr("Plugin Version"), 2 );
+    pluginVersion->setAnimationEnabled(false);
+    pluginVersion->setName(kNatronReadNodeParamDecodingPluginVersion);
+    pluginVersion->setDefaultValue(-1, 0);
+    pluginVersion->setDefaultValue(-1, 1);
+    pluginVersion->setSecretByDefault(true);
+    controlpage->addKnob(pluginVersion);
+    _imp->pluginVersionKnob = pluginVersion;
+    _imp->readNodeKnobs.push_back(pluginVersion);
 }
 
 void
@@ -1190,6 +1295,7 @@ ReadNode::onEffectCreated(bool mayCreateFileDialog,
         if (pluginIDKnob) {
             pluginIDKnob->setValue(p->getPluginID());
         }
+        _imp->syncVersionKnob();
         return;
     }
 
@@ -1238,13 +1344,24 @@ ReadNode::onKnobsAboutToBeLoaded(const NodeSerializationPtr& serialization)
     assert(serialization);
     NodePtr node = getNode();
 
-    //Load the pluginID to create first.
+    //Load the pluginID and its version to create first.
     node->loadKnob( _imp->pluginIDStringKnob.lock(), *serialization );
+    node->loadKnob( _imp->pluginVersionKnob.lock(), *serialization );
 
     std::string filename = getFileNameFromSerialization( serialization->getKnobsValues() );
     //Create the Reader with the serialization
     _imp->createReadNode(false, filename, serialization);
     _imp->refreshPluginSelectorKnob();
+}
+
+// Node::loadKnobs() does not call knobChanged(): e.g. the project values loaded on a Read that a
+// PyPlug script created must not change the version, which is the one of the decoder (#1681)
+void
+ReadNode::onKnobsLoaded()
+{
+    if ( getEmbeddedReader() ) {
+        _imp->syncVersionKnob();
+    }
 }
 
 bool
@@ -1273,6 +1390,7 @@ ReadNode::knobChanged(KnobI* k,
         }
         try {
             _imp->refreshPluginSelectorKnob();
+            _imp->setDefaultPluginIDForFile();
         } catch (const std::exception& e) {
             setPersistentMessage( eMessageTypeError, e.what() );
         }
@@ -1315,6 +1433,13 @@ ReadNode::knobChanged(KnobI* k,
         
 
         _imp->refreshFileInfoVisibility(entry);
+    } else if ( k == _imp->pluginVersionKnob.lock().get() ) {
+        // e.g. set by a PyPlug script after the decoder was created: the version is always the one
+        // of the decoder (#1681). Without the decoder of the plug-in ID (it could not be created), the
+        // value is kept, and the next load asks for that version.
+        if ( !_imp->creatingReadNode && getEmbeddedReader() ) {
+            _imp->syncVersionKnob();
+        }
     } else if ( k == _imp->fileInfosKnob.lock().get() ) {
         NodePtr p = getEmbeddedReader();
         if (!p) {
@@ -1392,7 +1517,7 @@ ReadNode::getFrameRange(double *first,
     }
 }
 
-void
+EffectInstance::ComponentsNeededStatusEnum
 ReadNode::getComponentsNeededAndProduced(double time,
                                          ViewIdx view,
                                          EffectInstance::ComponentsNeededMap* comps,
@@ -1402,8 +1527,10 @@ ReadNode::getComponentsNeededAndProduced(double time,
 {
     NodePtr p = getEmbeddedReader();
     if (p) {
-        p->getEffectInstance()->getComponentsNeededAndProduced(time, view, comps, passThroughTime, passThroughView, passThroughInput);
+        return p->getEffectInstance()->getComponentsNeededAndProduced(time, view, comps, passThroughTime, passThroughView, passThroughInput);
     }
+
+    return eComponentsNeededStatusOK;
 }
 
 StatusEnum
@@ -1417,7 +1544,7 @@ ReadNode::beginSequenceRender(double first,
                               bool draftMode,
                               ViewIdx view,
                               bool isOpenGLRender,
-                              const EffectInstance::OpenGLContextEffectDataPtr& glContextData)
+                              void* glContextData)
 {
     NodePtr p = getEmbeddedReader();
     if (p) {
@@ -1438,7 +1565,7 @@ ReadNode::endSequenceRender(double first,
                             bool draftMode,
                             ViewIdx view,
                             bool isOpenGLRender,
-                            const EffectInstance::OpenGLContextEffectDataPtr& glContextData)
+                            void* glContextData)
 {
     NodePtr p = getEmbeddedReader();
     if (p) {

@@ -45,7 +45,6 @@
 #include "Engine/Image.h"
 #include "Engine/TLSHolder.h"
 #include "Engine/NodeMetadata.h"
-#include "Engine/OSGLContext.h"
 #include "Engine/ViewIdx.h"
 #include "Engine/EngineFwd.h"
 
@@ -230,13 +229,6 @@ public:
 
     // set during interact actions on main-thread
     OverlaySupport* overlaysViewport;
-    mutable QRecursiveMutex attachedContextsMutex;
-
-    // A list of context that are currently attached (i.e attachOpenGLContext() has been called on them but not yet dettachOpenGLContext).
-    // If a plug-in returns false to supportsConcurrentOpenGLRenders() then whenever trying to attach a context, we take a lock in attachOpenGLContext
-    // that is released in dettachOpenGLContext so that there can only be a single attached OpenGL context at any time.
-    EffectInstance::OpenGLContextEffectsMap attachedContexts;
-
     // Render clones are very small copies holding just pointers to Knobs that are used to render plug-ins that are only
     // eRenderSafetyInstanceSafe or lower
     EffectInstance* mainInstance; // pointer to the main-instance if this instance is a clone
@@ -336,6 +328,27 @@ public:
                          const EffectTLSDataPtr& otherThreadData);
 
         ~ScopedRenderArgs();
+    };
+
+    /**
+     * @brief Sets the render args of a frame on the thread-local storage of the effect for its lifetime, as
+     * ParallelRenderArgsSetter does for each node of the tree of a render: renderRoI() sets its own if it is called
+     * without them (#1846).
+     **/
+    class ScopedFrameArgs
+    {
+public:
+        ScopedFrameArgs(const EffectTLSDataPtr& tlsData,
+                        const ParallelRenderArgsPtr& frameArgs);
+
+        ScopedFrameArgs(const ScopedFrameArgs&) = delete;
+        ScopedFrameArgs& operator=(const ScopedFrameArgs&) = delete;
+
+        ~ScopedFrameArgs();
+
+private:
+        const EffectTLSDataPtr _tlsData;
+        const ParallelRenderArgsPtr _frameArgs;
     };
 
     void addInputImageTempPointer(int inputNb, const ImagePtr & img);

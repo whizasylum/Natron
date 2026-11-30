@@ -274,18 +274,26 @@ TrackerContext::generateUniqueTrackName(const std::string& baseName)
 TrackMarkerPtr
 TrackerContext::createMarker()
 {
+#ifdef NATRON_TRACKER_ENABLE_TRACKER_PM
+    return createMarker( isTrackerPMEnabled() );
+#else
+    return createMarker(false);
+#endif
+}
+
+TrackMarkerPtr
+TrackerContext::createMarker(bool usePatternMatching)
+{
     TrackMarkerPtr track;
 
-#ifdef NATRON_TRACKER_ENABLE_TRACKER_PM
-    bool usePM = isTrackerPMEnabled();
-    if (!usePM) {
+    if (!usePatternMatching) {
         track = TrackMarker::create( shared_from_this() );
     } else {
         track = TrackMarkerPM::create( shared_from_this() );
     }
-#else
-    track = TrackMarker::create( shared_from_this() );
-#endif
+
+    // before it is added: the knobs of a TrackMarkerPM throw if its tracker plug-in is missing (as in load())
+    track->initializeKnobsPublic();
 
     int index;
     {
@@ -293,8 +301,7 @@ TrackerContext::createMarker()
         index  = _imp->markers.size();
         _imp->markers.push_back(track);
     }
-    
-    track->initializeKnobsPublic();
+
     std::string name = generateUniqueTrackName(kTrackBaseName);
 
     track->setScriptName(name);
@@ -788,25 +795,6 @@ TrackerContext::endSelection(TrackSelectionReason reason)
     --_imp->selectionRecursion;
 }
 
-#if 0
-static
-KnobDoublePtr
-getCornerPinPoint(Node* node,
-                  bool isFrom,
-                  int index)
-{
-    assert(0 <= index && index < 4);
-    QString name = isFrom ? QString::fromUtf8("from%1").arg(index + 1) : QString::fromUtf8("to%1").arg(index + 1);
-    KnobIPtr knob = node->getKnobByName( name.toStdString() );
-    assert(knob);
-    KnobDoublePtr  ret = std::dynamic_pointer_cast<KnobDouble>(knob);
-    assert(ret);
-
-    return ret;
-}
-
-#endif
-
 static
 KnobDoublePtr
 getCornerPinPoint(Node* node,
@@ -867,12 +855,14 @@ TrackerContext::exportTrackDataFromExportOptions()
         return;
     }
 
-    // Move the new node
-    double thisNodePos[2];
-    double thisNodeSize[2];
-    thisNode->getPosition(&thisNodePos[0], &thisNodePos[1]);
-    thisNode->getSize(&thisNodeSize[0], &thisNodeSize[1]);
-    createdNode->setPosition(thisNodePos[0] + thisNodeSize[0] * 2., thisNodePos[1]);
+    // Move the new node (without a GUI, the nodes have no position, see Node::setPosition())
+    if ( thisNode->hasGuiData() ) {
+        double thisNodePos[2];
+        double thisNodeSize[2];
+        thisNode->getPosition(&thisNodePos[0], &thisNodePos[1]);
+        thisNode->getSize(&thisNodeSize[0], &thisNodeSize[1]);
+        createdNode->setPosition(thisNodePos[0] + thisNodeSize[0] * 2., thisNodePos[1]);
+    }
 
     int timeForFromPoints = getTransformReferenceFrame();
 
@@ -2006,9 +1996,6 @@ TrackScheduler::threadLoopOnce(const GenericThreadStartArgsPtr& inArgs)
         } // while (cur != end) {
     } // IsTrackingFlagSetter_RAII
     TrackerContext* isContext = dynamic_cast<TrackerContext*>(_imp->paramsProvider);
-    if (isContext) {
-        isContext->solveTransformParams();
-    }
 
     appPTR->getAppTLS()->cleanupTLSForThread();
 
@@ -2038,6 +2025,20 @@ TrackScheduler::threadLoopOnce(const GenericThreadStartArgsPtr& inArgs)
     if ( _imp->paramsProvider && _imp->paramsProvider->getUpdateViewer() ) {
         //Refresh all viewers to the current frame
         timeline->seekFrame(lastValidFrame, true, 0, eTimelineChangeReasonOtherSeek);
+    }
+
+    if (isContext) {
+        // Solve on the main thread, as the other solves, once the tracks' knobs are slaved again: the solve sets
+        // parameters, whose change handlers must run on the main thread, and in background mode it no longer
+        // runs in the thread pool (#1256). It is queued before this thread stops working, so a script that sees
+        // that the tracking is finished gets it with the next processing of the events. The context is the
+        // receiver, so the call is dropped if the context is deleted first.
+        QMetaObject::invokeMethod(isContext, [isContext]() {
+            // the node may have been deleted since, if something else keeps the context alive
+            if ( isContext->getNode() ) {
+                isContext->solveTransformParams();
+            }
+        }, Qt::QueuedConnection);
     }
 
     return state;

@@ -78,13 +78,6 @@ public:
     bool noDialogs;
     bool isEmpty;
     mutable QString imageFilename;
-#ifdef NATRON_USE_BREAKPAD
-    QString breakpadPipeFilePath;
-    QString breakpadComPipeFilePath;
-    int breakpadPipeClientID;
-    QString breakpadProcessFilePath;
-    qint64 breakpadProcessPID;
-#endif
     QString exportDocsPath;
     QString testScript;
 
@@ -109,13 +102,6 @@ public:
         , noDialogs(false)
         , isEmpty(true)
         , imageFilename()
-#ifdef NATRON_USE_BREAKPAD
-        , breakpadPipeFilePath()
-        , breakpadComPipeFilePath()
-        , breakpadPipeClientID(-1)
-        , breakpadProcessFilePath()
-        , breakpadProcessPID(-1)
-#endif
         , exportDocsPath()
         , testScript()
     {
@@ -348,10 +334,10 @@ CLArgs::printUsage(const std::string& programName)
         "    a quoted string, as in: --setting enableOpenGLRendering=\\\"enabled\\\"\n"
         "  --opengl <choice>\n"
         "    Select whether to activate OpenGL rendering or not. If disabled, even\n"
-        "    though a Project enable GPU rendering, it will not be activated.\n"
-        "    Choice can be one of \"enabled\" (enables OpenGL rendering if available)\n"
+        "    though a project enables GPU rendering, it will not be activated.\n"
+        "    Choice can be one of \"enabled\" (enables OpenGL rendering if available),\n"
         "    \"disabled\" and \"foreground\" (uses OpenGL only\n"
-        "    if not using %1Renderer and rendering is running in the foreground)\"\n"
+        "    if not using %1Renderer and rendering is running in the foreground)\n"
         "  --test <Python script path>\n"
         "    Run a GUI test script (see the Developers Guide, \"Testing Natron's GUI\n"
         "    from scripts\"), then quit.\n"
@@ -382,7 +368,7 @@ CLArgs::printUsage(const std::string& programName)
         "    You may only specify absolute file paths to the writer optional filename.\n"
         "  -i [ --reader ] <reader node script name> <filename>\n"
         "     Specify the input file/sequence/video to load for the given Reader node.\n"
-        "     If the specified reader node cannot be found, the process will abort."
+        "     If the specified reader node cannot be found, the process will abort.\n"
         "     You may only specify absolute file paths to the reader filename.\n"
         "  -l [ --onload ] <python script file path>\n"
         "    Specify a Python script to be executed after a project is created or\n"
@@ -391,14 +377,14 @@ CLArgs::printUsage(const std::string& programName)
         "    executing the callbacks onProjectLoaded and onProjectCreated.\n"
         "    The rules on the execution of Python scripts (see below) also apply to\n"
         "    this script.\n"
-        "  -s [ --render-stats]\n"
+        "  -s [ --render-stats ]\n"
         "     Enable render statistics that will be produced for\n"
         "     each frame in form of a file located next to the image produced by\n"
         "     the Writer node, with the same name and a -stats.txt extension. The\n"
         "     breakdown contains information about each nodes, render times etc...\n"
         "     This option is useful for debugging purposes or to control that a render\n"
         "     is working correctly.\n"
-        "     **Please note** that it does not work when writing video files."
+        "     **Please note** that it does not work when writing video files.\n"
         "  <frameRanges>\n"
         "      One or more frame ranges, separated by commas.\n"
         "      Each frame range must be one of the following:\n"
@@ -602,38 +588,6 @@ CLArgs::isPythonScript() const
     return _imp->isPythonScript;
 }
 
-#ifdef NATRON_USE_BREAKPAD
-const QString&
-CLArgs::getBreakpadProcessExecutableFilePath() const
-{
-    return _imp->breakpadProcessFilePath;
-}
-
-qint64
-CLArgs::getBreakpadProcessPID() const
-{
-    return _imp->breakpadProcessPID;
-}
-
-int
-CLArgs::getBreakpadClientFD() const
-{
-    return _imp->breakpadPipeClientID;
-}
-
-const QString&
-CLArgs::getBreakpadPipeFilePath() const
-{
-    return _imp->breakpadPipeFilePath;
-}
-
-const QString&
-CLArgs::getBreakpadComPipeFilePath() const
-{
-    return _imp->breakpadComPipeFilePath;
-}
-#endif // NATRON_USE_BREAKPAD
-
 const QString &
 CLArgs::getExportDocsPath() const
 {
@@ -827,7 +781,10 @@ CLArgsPrivate::parse()
 
             QString msg = tr("%1 version %2 at commit %3 on branch %4").arg( QString::fromUtf8(NATRON_APPLICATION_NAME) ).arg( QString::fromUtf8(NATRON_VERSION_STRING) ).arg( QString::fromUtf8(GIT_COMMIT) ).arg( QString::fromUtf8(GIT_BRANCH) );
 #         if defined(NATRON_CONFIG_SNAPSHOT) || defined(DEBUG)
+            // The build date is wanted in snapshot and debug builds (-Wdate-time guards the others).
+            GCC_DIAG_OFF(date-time)
             msg += tr(" built on %1").arg( QString::fromUtf8(__DATE__) );
+            GCC_DIAG_ON(date-time)
 #         endif
             std::cout << msg.toStdString() << std::endl;
             error = 0;
@@ -913,86 +870,6 @@ CLArgsPrivate::parse()
             enableRenderStats = true;
         }
     }
-
-#ifdef NATRON_USE_BREAKPAD
-    {
-        QStringList::iterator it = hasToken( QString::fromUtf8(NATRON_BREAKPAD_PROCESS_PID), QString() );
-        if ( it != args.end() ) {
-            it = args.erase(it);
-
-            if ( it == args.end() ) {
-                std::cout << tr("You must specify the breakpad process executable file path").toStdString() << std::endl;
-                error = 1;
-
-                return;
-            }
-            breakpadProcessPID = it->toLongLong();
-            it = args.erase(it);
-        }
-    }
-
-    {
-        QStringList::iterator it = hasToken( QString::fromUtf8(NATRON_BREAKPAD_PROCESS_EXEC), QString() );
-        if ( it != args.end() ) {
-            it = args.erase(it);
-            if ( it == args.end() || it->startsWith( QChar::fromLatin1('-') ) ) {
-                std::cout << tr("You must specify the breakpad process executable file path").toStdString() << std::endl;
-                error = 1;
-
-                return;
-            }
-            breakpadProcessFilePath = *it;
-            it = args.erase(it);
-        }
-    }
-
-    {
-        QStringList::iterator it = hasToken( QString::fromUtf8(NATRON_BREAKPAD_CLIENT_FD_ARG), QString() );
-        if ( it != args.end() ) {
-            it = args.erase(it);
-
-            if ( it == args.end() || it->startsWith( QChar::fromLatin1('-') ) ) {
-                std::cout << tr("You must specify the breakpad pipe client FD").toStdString() << std::endl;
-                error = 1;
-
-                return;
-            }
-            breakpadPipeClientID = it->toInt();
-            it = args.erase(it);
-        }
-    }
-
-    {
-        QStringList::iterator it = hasToken( QString::fromUtf8(NATRON_BREAKPAD_PIPE_ARG), QString() );
-        if ( it != args.end() ) {
-            it = args.erase(it);
-
-            if ( it == args.end() || it->startsWith( QChar::fromLatin1('-') ) ) {
-                std::cout << tr("You must specify the breakpad pipe path").toStdString() << std::endl;
-                error = 1;
-
-                return;
-            }
-            breakpadPipeFilePath = *it;
-            args.erase(it);
-        }
-    }
-
-    {
-        QStringList::iterator it = hasToken( QString::fromUtf8(NATRON_BREAKPAD_COM_PIPE_ARG), QString() );
-        if ( it != args.end() ) {
-            it = args.erase(it);
-            if ( it == args.end() || it->startsWith( QChar::fromLatin1('-') ) ) {
-                std::cout << tr("You must specify the breakpad communication pipe path").toStdString() << std::endl;
-                error = 1;
-
-                return;
-            }
-            breakpadComPipeFilePath = *it;
-            it = args.erase(it);
-        }
-    }
-#endif // NATRON_USE_BREAKPAD
 
     {
         QStringList::iterator it = hasToken( QString::fromUtf8("export-docs"), QString() );
@@ -1350,7 +1227,7 @@ CLArgsPrivate::parse()
     {
         QStringList::iterator it = findFileNameWithExtension( QString::fromUtf8(NATRON_PROJECT_FILE_EXT) );
         if ( it == args.end() ) {
-            it = findFileNameWithExtension( QString::fromUtf8("py") );
+            it = findFileNameWithExtension( QString::fromUtf8(NATRON_PYTHON_FILE_EXT) );
             if (it != args.end()) {
                 isPythonScript = true;
             } else if (!isInterpreterMode && isBackground) {
@@ -1392,13 +1269,6 @@ CLArgsPrivate::parse()
     qDebug() << "isInterpreterMode:" << isInterpreterMode;
     qDebug() << "enableRenderStats:" << enableRenderStats;
     qDebug() << "noDialogs:" << noDialogs;
-#ifdef NATRON_USE_BREAKPAD
-    qDebug() << "breakpadProcessPID:" << breakpadProcessPID;
-    qDebug() << "breakpadProcessFilePath:" << breakpadProcessFilePath;
-    qDebug() << "breakpadPipeClientID:" << breakpadPipeClientID;
-    qDebug() << "breakpadPipeFilePath:" << breakpadPipeFilePath;
-    qDebug() << "breakpadComPipeFilePath:" << breakpadComPipeFilePath;
-#endif
     qDebug() << "exportDocsPath:" << exportDocsPath;
     qDebug() << "ipcPipe:" << ipcPipe;
     qDebug() << "defaultOnProjectLoadedScript:" << defaultOnProjectLoadedScript;

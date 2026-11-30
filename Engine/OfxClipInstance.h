@@ -238,7 +238,8 @@ public:
      * @brief While an InputRoDFailureScope exists, failed() tells whether the plug-in asked, on this thread, for the
      * RoD of an input clip whose RoD failed (e.g. a Read node whose file is missing). The plug-in gets an empty RoD for
      * that clip, and may then ignore the input: the action that asked for it should fail too, as
-     * EffectInstance::getRegionOfDefinition() does for the inputs of the built-in effects (#1602). Scopes may be nested
+     * EffectInstance::getRegionOfDefinition() does for the inputs of the built-in effects (#1602), or, for the identity
+     * and regions of interest actions, make the request pass visit the input (#1656). Scopes may be nested
      * (the RoD of an input may run the RoD action of the input).
      **/
     class InputRoDFailureScope
@@ -330,9 +331,9 @@ private:
     void getRegionOfDefinitionInternal(OfxTime time, ViewIdx view, unsigned int mipmapLevel, EffectInstance* associatedNode,
                                        OfxRectD* rod) const;
 
-    bool getInputImageInternal(const OfxTime time, const ViewSpec view, const OfxRectD *optionalBounds, const std::string* ofxPlane, const ImageBitDepthEnum* textureDepth, OFX::Host::ImageEffect::Image** image, OFX::Host::ImageEffect::Texture** texture);
-    bool getOutputImageInternal(const std::string* ofxPlane, const ImageBitDepthEnum* textureDepth, OFX::Host::ImageEffect::Image** image, OFX::Host::ImageEffect::Texture** texture);
-    bool getImagePlaneInternal(OfxTime time, ViewSpec view, const OfxRectD *optionalBounds, const std::string* ofxPlane, const ImageBitDepthEnum* textureDepth, OFX::Host::ImageEffect::Image** image, OFX::Host::ImageEffect::Texture** texture);
+    bool getInputImageInternal(const OfxTime time, const ViewSpec view, const OfxRectD *optionalBounds, const std::string* ofxPlane, OFX::Host::ImageEffect::Image** image);
+    bool getOutputImageInternal(const std::string* ofxPlane, OFX::Host::ImageEffect::Image** image);
+    bool getImagePlaneInternal(OfxTime time, ViewSpec view, const OfxRectD *optionalBounds, const std::string* ofxPlane, OFX::Host::ImageEffect::Image** image);
 
 private:
     friend struct OfxClipInstancePrivate;
@@ -343,10 +344,23 @@ struct OfxImageCommonPrivate;
 class OfxImageCommon
 {
 public:
+    // How the plug-in gets the pixels of internalImage
+    enum AccessEnum
+    {
+        // an output image: the plug-in writes into internalImage, locked for writing while this object lives
+        eAccessWrite,
+        // a source image: the plug-in reads internalImage, locked for reading while this object lives
+        eAccessRead,
+        // a source image: the plug-in reads a copy of internalImage, which is not locked once this object is
+        // constructed (GL textures are always locked, as with eAccessRead), so that a plug-in that waits in its render
+        // action for other frames doesn't hold a lock that those frames may need (#248)
+        eAccessReadCopy,
+    };
+
     explicit OfxImageCommon(OFX::Host::ImageEffect::ImageBase* ofxImageBase,
                             const OfxClipInstance::RenderActionDataPtr& renderData,
                             const NATRON_NAMESPACE::ImagePtr& internalImage,
-                            bool isSrcImage,
+                            AccessEnum accessMode,
                             const RectI& renderWindow,
                             const Transform::Matrix3x3Ptr& mat,
                             const std::string& components,
@@ -370,33 +384,14 @@ class OfxImage
 public:
     explicit OfxImage( const OfxClipInstance::RenderActionDataPtr& renderData,
                        const NATRON_NAMESPACE::ImagePtr& internalImage,
-                       bool isSrcImage,
+                       OfxImageCommon::AccessEnum accessMode,
                        const RectI& renderWindow,
                        const Transform::Matrix3x3Ptr& mat,
                        const std::string& components,
                        int nComps,
                       double par)
         : OFX::Host::ImageEffect::Image()
-        , OfxImageCommon(this, renderData, internalImage, isSrcImage, renderWindow, mat, components, nComps, par)
-    {
-    }
-};
-
-class OfxTexture
-    : public OFX::Host::ImageEffect::Texture
-      , public OfxImageCommon
-{
-public:
-    explicit OfxTexture( const OfxClipInstance::RenderActionDataPtr& renderData,
-                         const NATRON_NAMESPACE::ImagePtr& internalImage,
-                         bool isSrcImage,
-                         const RectI& renderWindow,
-                         const Transform::Matrix3x3Ptr& mat,
-                         const std::string& components,
-                         int nComps,
-                        double par)
-        : OFX::Host::ImageEffect::Texture()
-        , OfxImageCommon(this, renderData, internalImage, isSrcImage, renderWindow, mat, components, nComps, par)
+        , OfxImageCommon(this, renderData, internalImage, accessMode, renderWindow, mat, components, nComps, par)
     {
     }
 };

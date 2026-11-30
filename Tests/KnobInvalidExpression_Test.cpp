@@ -45,41 +45,9 @@ NATRON_NAMESPACE_USING
 
 namespace {
 class KnobInvalidExpressionTest
-    : public ::testing::Test
+    : public NatronTestPlugin::ParamsNodeTest
 {
 protected:
-    NodePtr _node;
-
-    virtual void SetUp() OVERRIDE
-    {
-        if ( !NatronTestPlugin::isAvailable(kNatronTestPluginParams) ) {
-            return;
-        }
-        AppInstancePtr app = appPTR->getTopLevelInstance();
-        CreateNodeArgs args( kNatronTestPluginParams, app->getProject() );
-        args.setProperty<bool>(kCreateNodeArgsPropAddUndoRedoCommand, false);
-        _node = app->createNode(args);
-    }
-
-    virtual void TearDown() OVERRIDE
-    {
-        if (_node) {
-            _node->destroyNode(true /*blockingDestroy*/, false /*autoReconnect*/);
-            _node.reset();
-        }
-    }
-
-    bool skipped()
-    {
-        if (!_node) {
-            NatronTestPlugin::reportSkipped(kNatronTestPluginParams);
-
-            return true;
-        }
-
-        return false;
-    }
-
     KnobIPtr knob(const std::string& name) const
     {
         return _node->getKnobByName(name);
@@ -132,4 +100,71 @@ TEST_F(KnobInvalidExpressionTest, EveryInvalidKnobIsListed)
     b->setExpressionInvalid(0, true, std::string());
     EXPECT_FALSE( isListed(a) );
     EXPECT_FALSE( isListed(b) );
+}
+
+// A knob whose expression becomes invalid while recheckInvalidExpressions() runs stays listed (#1542):
+// re-checking doubleTo evaluates the expression of doubleFrom, which fails then and lists doubleFrom.
+TEST_F(KnobInvalidExpressionTest, KnobInvalidatedDuringRecheckStaysListed)
+{
+    if ( skipped() ) {
+        return;
+    }
+    KnobIPtr from = knob("doubleFrom");
+    KnobIPtr to = knob("doubleTo");
+    ASSERT_TRUE(from && to);
+
+    std::string error;
+    ASSERT_TRUE( NATRON_NAMESPACE::NATRON_PYTHON_NAMESPACE::interpretPythonScript("natronTestBroken = False\nnatronTestFrame = 1\n", &error, 0) ) << error;
+    from->setExpression(0, "natronTestMissing if natronTestBroken else 1.", false, false);
+    EXPECT_TRUE( from->isExpressionValid(0, 0) );
+    // always invalid (NameError), after reading doubleFrom at a frame that is not in its cache yet
+    to->setExpression(0, "thisNode.doubleFrom.getValueAtTime(natronTestFrame) + natronTestMissing", false, false);
+    EXPECT_TRUE( isListed(to) );
+    EXPECT_FALSE( isListed(from) );
+
+    ASSERT_TRUE( NATRON_NAMESPACE::NATRON_PYTHON_NAMESPACE::interpretPythonScript("natronTestBroken = True\nnatronTestFrame = 2\n", &error, 0) ) << error;
+    _node->getApp()->recheckInvalidExpressions();
+    EXPECT_TRUE( isListed(to) );
+    EXPECT_TRUE( isListed(from) ) << "the knob listed during the re-check was dropped";
+
+    NATRON_NAMESPACE::NATRON_PYTHON_NAMESPACE::interpretPythonScript("del natronTestBroken, natronTestFrame\n", &error, 0);
+}
+
+// An expression that fails when it is evaluated, in a background session (NatronRenderer, and the Tests program:
+// sys.stderr is not captured), is invalid, with the Python error as message (#1789). It was listed, but with an
+// empty message, which means valid: isExpressionValid() returned true, and the next re-check dropped it.
+TEST_F(KnobInvalidExpressionTest, FailedEvaluationIsInvalidWithMessage)
+{
+    if ( skipped() ) {
+        return;
+    }
+    ASSERT_TRUE( appPTR->isBackground() );
+    KnobDoublePtr from = std::dynamic_pointer_cast<KnobDouble>( knob("doubleFrom") );
+    ASSERT_TRUE( bool(from) );
+
+    std::string error;
+    ASSERT_TRUE( NATRON_NAMESPACE::NATRON_PYTHON_NAMESPACE::interpretPythonScript("natronTestBroken = False\n", &error, 0) ) << error;
+    from->setExpression(0, "natronTestMissing if natronTestBroken else 1.", false, false);
+    EXPECT_TRUE( from->isExpressionValid(0, &error) ) << error;
+    EXPECT_FALSE( isListed(from) );
+
+    ASSERT_TRUE( NATRON_NAMESPACE::NATRON_PYTHON_NAMESPACE::interpretPythonScript("natronTestBroken = True\n", &error, 0) ) << error;
+    testing::internal::CaptureStderr();
+    const double failedValue = from->getValueAtTime(2.); // a frame that is not in the expression cache
+    Q_UNUSED(failedValue);
+    const std::string errOutput = testing::internal::GetCapturedStderr();
+    EXPECT_FALSE( from->isExpressionValid(0, &error) );
+    EXPECT_NE( std::string::npos, error.find("natronTestMissing") ) << error;
+    EXPECT_TRUE( isListed(from) );
+    // still printed on the standard error, as before
+    EXPECT_NE( std::string::npos, errOutput.find("natronTestMissing") ) << errOutput;
+
+    // valid again once it evaluates
+    ASSERT_TRUE( NATRON_NAMESPACE::NATRON_PYTHON_NAMESPACE::interpretPythonScript("natronTestBroken = False\n", &error, 0) ) << error;
+    EXPECT_EQ( 1., from->getValueAtTime(3.) );
+    EXPECT_TRUE( from->isExpressionValid(0, &error) ) << error;
+    EXPECT_FALSE( isListed(from) );
+
+    from->clearExpression(0, true);
+    NATRON_NAMESPACE::NATRON_PYTHON_NAMESPACE::interpretPythonScript("del natronTestBroken\n", &error, 0);
 }

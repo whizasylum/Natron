@@ -26,6 +26,7 @@
 
 #include "AppInstance.h"
 
+#include <algorithm> // std::max
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -65,12 +66,14 @@ CLANG_DIAG_ON(unknown-pragmas)
 #include "Engine/CreateNodeArgs.h"
 #include "Engine/FileDownloader.h"
 #include "Engine/GroupOutput.h"
+#include "Engine/KnobTypes.h"
 #include "Engine/DiskCacheNode.h"
 #include "Engine/DocumentationGroups.h"
 #include "Engine/ProjectSerialization.h"
 #include "Engine/Node.h"
 #include "Engine/OutputEffectInstance.h"
 #include "Engine/OutputSchedulerThread.h"
+#include "Engine/NodeGroupSerialization.h"
 #include "Engine/NodeSerialization.h"
 #include "Engine/Plugin.h"
 #include "Engine/Project.h"
@@ -170,6 +173,9 @@ public:
 
     //When a node tree is created
     int _creatingTree;
+    // The nodes whose inputs changed while the node tree was created: their hashes are computed at the end
+    // (see Node::computeHashAfterInputChange()). Protected by creatingGroupMutex.
+    std::vector<NodeWPtr> nodesToHashAfterTreeCreation;
     mutable QMutex renderQueueMutex;
     std::list<RenderQueueItem> renderQueue, activeRenders;
     mutable QMutex invalidExprKnobsMutex;
@@ -194,6 +200,7 @@ public:
         , quitPending(false)
         , _creatingNodeQueue()
         , _creatingTree(0)
+        , nodesToHashAfterTreeCreation()
         , renderQueueMutex()
         , renderQueue()
         , activeRenders()
@@ -214,6 +221,13 @@ public:
                                int* firstFrame,
                                int* lastFrame,
                                int* frameStep);
+
+    // Says why the render of writer cannot start. In background mode, the exit status becomes 1, as for a
+    // render that fails (#817).
+    static void reportRenderNotStarted(const OutputEffectInstance* writer, const QString& reason);
+
+    // A Write node whose input is not connected: its render would write black frames (#817)
+    static bool hasNoInput(const OutputEffectInstance* writer);
 
     void getSequenceNameFromWriter(const OutputEffectInstance* writer, QString* sequenceName);
 
@@ -299,17 +313,57 @@ AppInstance::isCreatingNodeTree() const
 void
 AppInstance::setIsCreatingNodeTree(bool b)
 {
-    QMutexLocker k(&_imp->creatingGroupMutex);
+    std::vector<NodeWPtr> nodesToHash;
+    {
+        QMutexLocker k(&_imp->creatingGroupMutex);
 
-    if (b) {
-        ++_imp->_creatingTree;
-    } else {
-        if (_imp->_creatingTree >= 1) {
-            --_imp->_creatingTree;
+        if (b) {
+            ++_imp->_creatingTree;
         } else {
-            _imp->_creatingTree = 0;
+            if (_imp->_creatingTree >= 1) {
+                --_imp->_creatingTree;
+            } else {
+                _imp->_creatingTree = 0;
+            }
+            if (_imp->_creatingTree == 0) {
+                nodesToHash.swap(_imp->nodesToHashAfterTreeCreation);
+            }
         }
     }
+    // The tree is complete: compute the hashes, in the order of the connections, without the lock (the hashes of the
+    // nodes downstream are computed too, and a node whose hash doesn't change stops the propagation, so that a tree
+    // connected from its top is walked once)
+    for (std::vector<NodeWPtr>::const_iterator it = nodesToHash.begin(); it != nodesToHash.end(); ++it) {
+        const NodePtr node = it->lock();
+        if (node) {
+            // The actions run while the tree was created (e.g. a RoD asked by a PyPlug's createInstance()) cached their
+            // results under the hash the node had before its inputs changed, which it gets again if they are
+            // disconnected: forget them, as the project load does (Node::refreshAllInputRelatedData())
+            const EffectInstancePtr effect = node->getEffectInstance();
+            if (effect) {
+                effect->clearActionsCache();
+            }
+            node->computeHashAfterInputChange();
+        }
+    }
+}
+
+bool
+AppInstance::computeHashAfterNodeTreeCreation(const NodePtr& node)
+{
+    // On project load, the hashes are computed from the saved knobs ages when the input-related data are refreshed
+    // (Node::refreshAllInputRelatedData())
+    const bool loadingProject = getProject()->isLoadingProject();
+    QMutexLocker k(&_imp->creatingGroupMutex);
+
+    if (_imp->_creatingTree <= 0) {
+        return false;
+    }
+    if (!loadingProject) {
+        _imp->nodesToHashAfterTreeCreation.push_back(node);
+    }
+
+    return true;
 }
 
 void
@@ -658,12 +712,12 @@ AppInstance::loadInternal(const CLArgs& cl,
         std::list<AppInstance::RenderWork> writersWork;
 
 
-        if ( info.suffix() == QString::fromUtf8(NATRON_PROJECT_FILE_EXT) ) {
-            ///Load the project
+        if ( Project::isProjectFile( info.absoluteFilePath() ) ) {
+            ///Load the project (a .ntp file, or a project saved as a Python script)
             if ( !_imp->_currentProject->loadProject( info.path(), info.fileName() ) ) {
                 throw std::invalid_argument( tr("Project file loading failed.").toStdString() );
             }
-        } else if ( info.suffix() == QString::fromUtf8("py") ) {
+        } else if ( Project::hasPythonFileExtension( info.fileName() ) ) {
             ///Load the python script
             // A Python error stops the run, so that the exit status is not 0 (#1276)
             if ( !loadPythonScript(info) ) {
@@ -732,12 +786,12 @@ AppInstance::loadInternal(const CLArgs& cl,
         appPTR->registerCloseProjectsAtPythonExit();
         QFileInfo info( cl.getScriptFilename() );
         if ( info.exists() ) {
-            if ( info.suffix() == QString::fromUtf8("py") ) {
-                loadPythonScript(info);
-            } else if ( info.suffix() == QString::fromUtf8(NATRON_PROJECT_FILE_EXT) ) {
+            if ( Project::isProjectFile( info.absoluteFilePath() ) ) {
                 if ( !_imp->_currentProject->loadProject( info.path(), info.fileName() ) ) {
                     throw std::invalid_argument( tr("Project file loading failed.").toStdString() );
                 }
+            } else if ( Project::hasPythonFileExtension( info.fileName() ) ) {
+                loadPythonScript(info);
             }
         }
 
@@ -831,69 +885,148 @@ AppInstance::loadPythonScript(const QFileInfo& file)
         {
             // Declared before createNodeTree, so that the previews are refreshed once the tree is created.
             RefreshPreviewsOfCreatedNodes_RAII refreshPreviews( shared_from_this(), getProject() );
-            std::string output;
-            FlagIncrementer flag(&_imp->_creatingGroup, &_imp->creatingGroupMutex);
-            CreatingNodeTreeFlag_RAII createNodeTree( shared_from_this() );
-            if ( !NATRON_PYTHON_NAMESPACE::interpretPythonScript(ss.str(), &err, &output) ) {
-                if ( !err.empty() ) {
-                    Dialogs::errorDialog(tr("Python").toStdString(), err);
-                }
+            {
+                std::string output;
+                FlagIncrementer flag(&_imp->_creatingGroup, &_imp->creatingGroupMutex);
+                CreatingNodeTreeFlag_RAII createNodeTree( shared_from_this() );
+                if ( !NATRON_PYTHON_NAMESPACE::interpretPythonScript(ss.str(), &err, &output) ) {
+                    if ( !err.empty() ) {
+                        Dialogs::errorDialog(tr("Python").toStdString(), err);
+                    }
 
-                return false;
-            } else {
-                if ( !output.empty() ) {
-                    if ( appPTR->isBackground() ) {
-                        std::cout << output << std::endl;
-                    } else {
-                        appendToScriptEditor(output);
+                    return false;
+                } else {
+                    if ( !output.empty() ) {
+                        if ( appPTR->isBackground() ) {
+                            std::cout << output << std::endl;
+                        } else {
+                            appendToScriptEditor(output);
+                        }
                     }
                 }
-            }
+            } // CreatingNodeTreeFlag_RAII createNodeTree: the hashes of the new nodes are computed
 
+            // after the tree creation, which skips the refresh of every node (Node::refreshInputRelatedDataRecursiveInternal())
             getProject()->forceComputeInputDependentDataOnAllTrees();
-        } // CreatingNodeTreeFlag_RAII createNodeTree, RefreshPreviewsOfCreatedNodes_RAII refreshPreviews
+        } // RefreshPreviewsOfCreatedNodes_RAII refreshPreviews
     } else {
-        PythonGILLocker pgl;
-
-        // -1 if the script raised an exception (Python printed it)
-        const bool scriptFailed = PyRun_SimpleString( content.toStdString().c_str() ) != 0;
-
-        PyObject* mainModule = NATRON_PYTHON_NAMESPACE::getMainModule();
+        // Its failure is given by its result, not by what it or other code wrote to sys.stderr; its output
+        // goes to the Script Editor (#1489)
         std::string error;
-        ///Gui session, do stdout, stderr redirection
-        PyObject *errCatcher = 0;
-
-        if ( PyObject_HasAttrString(mainModule, "catchErr") ) {
-            errCatcher = PyObject_GetAttrString(mainModule, "catchErr"); //get our catchOutErr created above, new ref
-        }
-
-        PyErr_Print(); //make python print any errors
-
-        PyObject *errorObj = 0;
-        if (errCatcher) {
-            errorObj = PyObject_GetAttrString(errCatcher, "value"); //get the  stderr from our catchErr object, new ref
-            assert(errorObj);
-            error = NATRON_PYTHON_NAMESPACE::PyStringToStdString(errorObj);
-            PyObject* unicode = PyUnicode_FromString("");
-            PyObject_SetAttrString(errCatcher, "value", unicode);
-            Py_DECREF(errorObj);
-            Py_DECREF(errCatcher);
-        }
-
-        if ( !error.empty() ) {
+        if ( !NATRON_PYTHON_NAMESPACE::runPythonScriptFile(content.toStdString(), &error, 0) ) {
             QString message( QString::fromUtf8("Failed to load ") );
             message.append( file.absoluteFilePath() );
             message.append( QString::fromUtf8(": ") );
             message.append( QString::fromUtf8( error.c_str() ) );
-            appendToScriptEditor( message.toStdString() );
-        }
-        if (scriptFailed) {
+            if ( appPTR->isBackground() ) {
+                // sys.stderr is not captured: on stderr, where PyErr_Print() printed the traceback before #1489
+                std::cerr << message.toStdString() << std::endl;
+            } else {
+                appendToScriptEditor( message.toStdString() );
+            }
+
             return false;
         }
     }
 
     return true;
 } // AppInstance::loadPythonScript
+
+bool
+AppInstance::runPythonProjectScript(const QString& filePath,
+                                    std::string* error)
+{
+    QFile file(filePath);
+
+    if ( !file.open(QIODevice::ReadOnly) ) {
+        *error = tr("Cannot open %1: %2").arg( filePath, file.errorString() ).toStdString();
+
+        return false;
+    }
+    const std::string script = file.readAll().toStdString();
+
+    // The script calls createProject(app) (see Project::exportToPython()): "app" is this app while it runs, then
+    // what it was (e.g. app1 in NatronRenderer, when a Precomp loads its project in another app). One variable
+    // per app, for a project loaded while another one is (a Precomp).
+    const std::string savedApp = "_natronAppBeforeProject_" + getAppIDString();
+    if ( !NATRON_PYTHON_NAMESPACE::interpretPythonScript(savedApp + " = globals().get(\"app\")\napp = " + getAppIDString() + "\n", error, 0) ) {
+        return false;
+    }
+
+    std::string output;
+    bool ok;
+    {
+        // As for a PyPlug in loadPythonScript().
+        // Declared before createNodeTree, so that the previews are refreshed once the tree is created.
+        RefreshPreviewsOfCreatedNodes_RAII refreshPreviews( shared_from_this(), getProject() );
+        FlagIncrementer flag(&_imp->_creatingGroup, &_imp->creatingGroupMutex);
+        CreatingNodeTreeFlag_RAII createNodeTree( shared_from_this() );
+        ok = NATRON_PYTHON_NAMESPACE::interpretPythonScript(script, error, &output);
+    }
+    std::string restoreError;
+    NATRON_PYTHON_NAMESPACE::interpretPythonScript("app = " + savedApp + "\ndel " + savedApp + "\n", &restoreError, 0);
+    if (ok) {
+        // While the script ran, the plug-ins handled no parameter change, as for a PyPlug (see
+        // EffectInstance::onKnobValueChanged()): the decoder of a Read didn't read its file (its layers...),
+        // which it does when it is created from an .ntp file. Let it read it, as a change made by the plug-in
+        // (kOfxChangePluginEdited, as after loading an .ntp file, see OfxEffectInstance.cpp): not a user edit,
+        // after which the plug-in would set the parameters (colorspace...) from the file. Reading it extends the project frame range
+        // (Node::onFileNameParameterChanged()), which the .ntp loader doesn't: keep the one the script set.
+        // Call the action of the decoder itself, as ReadNodePrivate::createReadNode() does for a kept decoder: the file
+        // knob belongs to the Read node (see OfxParamToKnob::getKnobHolder()), whose knobChanged() takes a change of
+        // the file for a new file, and replaced a decoder that isn't the default one of the extension with the
+        // default one, which also reset its parameters (#1783).
+        double savedFirst = 0.;
+        double savedLast = 0.;
+        getProject()->getFrameRange(&savedFirst, &savedLast);
+        NodesList nodes;
+        getProject()->getNodes_recursive(nodes, true);
+        for (NodesList::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
+            ReadNode* isRead = dynamic_cast<ReadNode*>( (*it)->getEffectInstance().get() );
+            NodePtr decoder = isRead ? isRead->getEmbeddedReader() : NodePtr();
+            KnobIPtr fileKnob = decoder ? decoder->getKnobByName(kOfxImageEffectFileParamName) : KnobIPtr();
+            if (fileKnob) {
+                // In a begin/end block of the Read node, which holds the knobs of its decoder, as for the actions
+                // that KnobHolder::endChanges() calls: the parameters that the plug-in sets in the action are
+                // evaluated (getClipPreferences, getClipComponents...) once it has returned. ReadOIIO sets its
+                // layer under a lock that its getClipComponents takes: evaluated at once, it deadlocked (#2099).
+                isRead->beginChanges();
+                decoder->getEffectInstance()->onKnobValueChanged_public(fileKnob.get(), eValueChangedReasonPluginEdited, getTimeLine()->currentFrame(), ViewSpec(0), true);
+                isRead->endChanges();
+            }
+        }
+        // The OCIO plug-ins (openfx-io) show their colorspace parameters, strings, as menus that are not saved, which
+        // they set from the strings when they are created (from an .ntp file: with the saved strings) or when a
+        // string changes: let them set the menus from the strings that the script set (not as a user edit, after
+        // which a Read would no longer take its colorspace from its file name, see ocioInputSpaceSet).
+        for (NodesList::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
+            const EffectInstancePtr effect = (*it)->getEffectInstance();
+            ReadNode* isRead = dynamic_cast<ReadNode*>( effect.get() );
+            WriteNode* isWrite = dynamic_cast<WriteNode*>( effect.get() );
+            const NodePtr ocioNode = isRead ? isRead->getEmbeddedReader() : ( isWrite ? isWrite->getEmbeddedWriter() : *it );
+            if (!ocioNode) {
+                continue;
+            }
+            for (const char* name : { "ocioInputSpace", "ocioOutputSpace" }) {
+                const KnobIPtr colorspace = ocioNode->getKnobByName(name);
+                if ( colorspace && colorspace->getIsPersistent() ) {
+                    colorspace->evaluateValueChange(0, getTimeLine()->currentFrame(), ViewSpec::all(), eValueChangedReasonPluginEdited);
+                }
+            }
+        }
+        getProject()->setFrameRange( static_cast<int>(savedFirst), static_cast<int>(savedLast) );
+        getProject()->forceComputeInputDependentDataOnAllTrees();
+    }
+    if ( !output.empty() ) {
+        if ( appPTR->isBackground() ) {
+            std::cout << output << std::endl;
+        } else {
+            appendToScriptEditor(output);
+        }
+    }
+
+    return ok;
+} // AppInstance::runPythonProjectScript
 
 class AddCreateNode_RAII
 {
@@ -982,14 +1115,16 @@ AppInstance::createNodeFromPythonModule(Plugin* plugin,
             setGroupLabelIDAndVersion(containerNode, modulePath, moduleName);
         }
 
-        int appID = getAppID() + 1;
+        // The variable on which the container node was declared: "app" in background mode, which a script
+        // may have rebound to another App object than app1 (#1525).
+        const std::string appID = getAppIDString();
         std::stringstream ss;
         ss << moduleName.toStdString();
-        ss << ".createInstance(app" << appID;
+        ss << ".createInstance(" << appID;
         if (istoolsetScript) {
             ss << ",\"\"";
         } else {
-            ss << ", app" << appID << "." << containerFullySpecifiedName;
+            ss << ", " << appID << "." << containerFullySpecifiedName;
         }
         ss << ")\n";
         std::string err;
@@ -1219,6 +1354,11 @@ AppInstance::createNodeInternal(CreateNodeArgs& args)
 
     bool isSilentCreation = args.getProperty<bool>(kCreateNodeArgsPropSilent);
 
+    if ( findId == QString::fromUtf8(PLUGINID_NATRON_VIEWER) ) {
+        // a Viewer is GUI data (see Project::fileHasGuiData()), even in background mode, which has none
+        getProject()->onGuiDataSet();
+    }
+
 
 #ifdef NATRON_ENABLE_IO_META_NODES
     NodePtr argsIOContainer = args.getProperty<NodePtr>(kCreateNodeArgsPropMetaNodeContainer);
@@ -1226,9 +1366,19 @@ AppInstance::createNodeInternal(CreateNodeArgs& args)
     if (!argsIOContainer) {
         if ( ReadNode::isBundledReader( argsPluginID.toStdString(), wasProjectCreatedWithLowerCaseIDs() ) ) {
             args.addParamDefaultValue(kNatronReadNodeParamDecodingPluginID, argsPluginID.toStdString());
+            if (versionMajor != -1) {
+                // the version is that of the decoder, not of the Read node (#1681)
+                args.addParamDefaultValueN<int>( kNatronReadNodeParamDecodingPluginVersion, std::vector<int>{versionMajor, versionMinor} );
+                versionMajor = versionMinor = -1;
+            }
             findId = QString::fromUtf8(PLUGINID_NATRON_READ);
         } else if ( WriteNode::isBundledWriter( argsPluginID.toStdString(), wasProjectCreatedWithLowerCaseIDs() ) ) {
             args.addParamDefaultValue(kNatronWriteNodeParamEncodingPluginID, argsPluginID.toStdString());
+            if (versionMajor != -1) {
+                // the version is that of the encoder, not of the Write node (#1681)
+                args.addParamDefaultValueN<int>( kNatronWriteNodeParamEncodingPluginVersion, std::vector<int>{versionMajor, versionMinor} );
+                versionMajor = versionMinor = -1;
+            }
             findId = QString::fromUtf8(PLUGINID_NATRON_WRITE);
         }
     }
@@ -1438,13 +1588,23 @@ AppInstance::createNodeInternal(CreateNodeArgs& args)
         bool createInitialNodes = !args.getProperty<bool>(kCreateNodeArgsPropNodeGroupDisableCreateInitialNodes);
         if (serialization) {
             if ( serialization && !serialization->getPythonModule().empty() ) {
-                QString pythonModulePath = QString::fromUtf8( ( serialization->getPythonModule().c_str() ) );
+                // the script found as when the project is loaded (#1920), so that the node gets the directory of its
+                // PyPlug (its resources, the export dialog), even if the project saved only a file name or a path of
+                // another machine
+                QString pythonModulePath = NodeCollectionSerialization::findPyPlugScript( serialization->getPythonModule() );
+                if ( pythonModulePath.isEmpty() ) {
+                    pythonModulePath = QString::fromUtf8( serialization->getPythonModule().c_str() );
+                }
                 QString moduleName;
                 QString modulePath;
-                int foundLastSlash = pythonModulePath.lastIndexOf( QChar::fromLatin1('/') );
+                // a path saved on Windows may use backslashes
+                int foundLastSlash = std::max( pythonModulePath.lastIndexOf( QChar::fromLatin1('/') ), pythonModulePath.lastIndexOf( QChar::fromLatin1('\\') ) );
                 if (foundLastSlash != -1) {
                     modulePath = pythonModulePath.mid(0, foundLastSlash + 1);
                     moduleName = pythonModulePath.remove(0, foundLastSlash + 1);
+                } else {
+                    // a file name alone, which was not found: the module is imported by its name
+                    moduleName = pythonModulePath;
                 }
                 QtCompat::removeFileExtension(moduleName);
                 setGroupLabelIDAndVersion(node, modulePath, moduleName);
@@ -1477,10 +1637,13 @@ AppInstance::createNodeInternal(CreateNodeArgs& args)
             if ( input && output && !output->getInput(0) ) {
                 output->connectInput(input, 0);
 
-                double x, y;
-                output->getPosition(&x, &y);
-                y -= 100;
-                input->setPosition(x, y);
+                // without a GUI, the nodes have no position (see Node::setPosition())
+                if ( output->hasGuiData() ) {
+                    double x, y;
+                    output->getPosition(&x, &y);
+                    y -= 100;
+                    input->setPosition(x, y);
+                }
             }
             onGroupCreationFinished(node, serialization, autoConnect);
 
@@ -1826,12 +1989,19 @@ AppInstance::startWritersRenderingFromNames(bool enableRenderStats,
         //start rendering for all writers found in the project
         std::list<OutputEffectInstance*> writers;
         getProject()->getWriters(&writers);
+        // skipped with one warning, as the disabled ones are skipped: a stray Write node does not fail the render
+        // of the others (#817)
+        QStringList writersWithNoInput;
 
         for (std::list<OutputEffectInstance*>::const_iterator it2 = writers.begin(); it2 != writers.end(); ++it2) {
             assert(*it2);
             if (*it2) {
 
                 if ((*it2)->getNode()->isNodeDisabled() || !(*it2)->getNode()->isActivated()) {
+                    continue;
+                }
+                if ( AppInstancePrivate::hasNoInput(*it2) ) {
+                    writersWithNoInput.push_back( QString::fromUtf8( (*it2)->getNode()->getFullyQualifiedName().c_str() ) );
                     continue;
                 }
 
@@ -1845,6 +2015,14 @@ AppInstance::startWritersRenderingFromNames(bool enableRenderStats,
                     renderers.push_back(r);
                 }
             }
+        }
+        if ( !writersWithNoInput.isEmpty() ) {
+            const std::string message = tr("These Write nodes have no input and are not rendered: %1").arg( writersWithNoInput.join( QString::fromUtf8(", ") ) ).toStdString();
+            if ( renderers.empty() ) {
+                // not "missing a writer node"
+                throw std::invalid_argument(message);
+            }
+            Dialogs::warningDialog(tr("Render").toStdString(), message);
         }
     }
 
@@ -1878,7 +2056,13 @@ AppInstance::startWritersRendering(bool doBlockingRender,
 
     std::list<RenderQueueItem> itemsToQueue;
     for (std::list<RenderWork>::const_iterator it = writers.begin(); it != writers.end(); ++it) {
-        if (it->writer->getNode()->isNodeDisabled() || !it->writer->getNode()->isActivated()) {
+        const NodePtr writerNode = it->writer->getNode();
+        if ( writerNode->isNodeDisabled() || !writerNode->isActivated() ) {
+            AppInstancePrivate::reportRenderNotStarted( it->writer, tr("This node is disabled: it cannot render anything.") );
+            continue;
+        }
+        if ( AppInstancePrivate::hasNoInput(it->writer) ) {
+            AppInstancePrivate::reportRenderNotStarted( it->writer, tr("This node has no input: it cannot render anything.") );
             continue;
         }
         RenderQueueItem item;
@@ -1985,17 +2169,18 @@ AppInstancePrivate::validateRenderOptions(const AppInstance::RenderWork& w,
             _publicInterface->getFrameRange(&firstFrameD, &lastFrameD);
         }
 
-        if (firstFrameD > lastFrameD) {
-            Dialogs::errorDialog(w.writer->getNode()->getLabel_mt_safe(),
-                                 tr("First frame index in the sequence is greater than the last frame index.").toStdString(), false );
-
-            return false;
-        }
         *firstFrame = (int)firstFrameD;
         *lastFrame = (int)lastFrameD;
     } else {
         *firstFrame = w.firstFrame;
         *lastFrame = w.lastFrame;
+    }
+    // also for a range given to app.render() or on the command line ("-w Write1 3-1"), whose render never
+    // finished (#817)
+    if (*firstFrame > *lastFrame) {
+        reportRenderNotStarted( w.writer, tr("First frame index in the sequence is greater than the last frame index.") );
+
+        return false;
     }
 
     if ( (w.frameStep == std::numeric_limits<int>::max()) || (w.frameStep == std::numeric_limits<int>::min()) ) {
@@ -2006,6 +2191,24 @@ AppInstancePrivate::validateRenderOptions(const AppInstance::RenderWork& w,
     }
 
     return true;
+}
+
+void
+AppInstancePrivate::reportRenderNotStarted(const OutputEffectInstance* writer,
+                                           const QString& reason)
+{
+    Dialogs::errorDialog(writer->getNode()->getLabel_mt_safe(), reason.toStdString(), false);
+    if ( appPTR->isBackground() ) {
+        appPTR->setBackgroundRenderFailed();
+    }
+}
+
+bool
+AppInstancePrivate::hasNoInput(const OutputEffectInstance* writer)
+{
+    const NodePtr node = writer->getNode();
+
+    return writer->isWriter() && (node->getNInputs() > 0) && !node->getInput(0);
 }
 
 void
@@ -2499,12 +2702,7 @@ AppInstance::execOnProjectCreatedCallback()
         return;
     }
     std::string appID = getAppIDString();
-    std::string script;
-    // In background mode, "app" stays app1, also for a Precomp's instance (see getAppIDString()).
-    if ( (appID != "app") && !appPTR->isBackground() ) {
-        script = script + "app = " + appID;
-    }
-    script = script + "\n" + cb + "(" + appID + ")\n";
+    const std::string script = getAppVariableAssignment() + cb + "(" + appID + ")\n";
     std::string err;
     std::string output;
     if ( !NATRON_PYTHON_NAMESPACE::interpretPythonScript(script, &err, &output) ) {
@@ -2515,6 +2713,12 @@ AppInstance::execOnProjectCreatedCallback()
         }
     }
 } // AppInstance::execOnProjectCreatedCallback
+
+std::string
+AppInstance::getAppVariableAssignment() const
+{
+    return appPTR->isBackground() ? std::string() : "app = " + getAppIDString() + '\n';
+}
 
 std::string
 AppInstance::getAppIDString() const
@@ -2703,16 +2907,25 @@ AppInstance::recheckInvalidExpressions()
             }
         }
     }
-    std::list<KnobIWPtr> newInvalidKnobs;
+    std::set<KnobIPtr> validKnobs;
 
     for (std::list<KnobIPtr>::iterator it = knobs.begin(); it != knobs.end(); ++it) {
-        if ( !(*it)->checkInvalidExpressions() ) {
-            newInvalidKnobs.push_back(*it);
+        if ( (*it)->checkInvalidExpressions() ) {
+            validKnobs.insert(*it);
         }
     }
     {
+        // Remove only the knobs that became valid (and the deleted ones): a knob may have been added
+        // while the expressions were re-checked, e.g. by an expression that failed meanwhile (#1542)
         QMutexLocker k(&_imp->invalidExprKnobsMutex);
-        _imp->invalidExprKnobs = newInvalidKnobs;
+        for (std::list<KnobIWPtr>::iterator it = _imp->invalidExprKnobs.begin(); it != _imp->invalidExprKnobs.end();) {
+            KnobIPtr knob = it->lock();
+            if ( !knob || validKnobs.count(knob) ) {
+                it = _imp->invalidExprKnobs.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 }
 

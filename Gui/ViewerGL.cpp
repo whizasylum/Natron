@@ -507,15 +507,24 @@ ViewerGL::paintGL()
                 RectI texRect(r.x1, r.y1, r.x2, r.y2);
                 const double par = r.par;
                 const RectD canonicalTexRect = texRect.toCanonical_noClipping(_imp->partialUpdateTextures[i].mipmapLevel, par);
+                // as in drawRenderingVAO(): a float texture is linear, and the shader applies the viewer's
+                // gain, gamma and display LUT; a byte texture was converted by the CPU (#1452)
+                const bool useShader = _imp->partialUpdateTextures[i].texture->type() != Texture::eDataTypeByte;
 
                 glActiveTexture(GL_TEXTURE0);
                 glBindTexture( GL_TEXTURE_2D, _imp->partialUpdateTextures[i].texture->getTexID() );
+                if (useShader) {
+                    _imp->activateShaderRGB(_imp->partialUpdateTextures[i]);
+                }
                 glBegin(GL_POLYGON);
                 glTexCoord2d(0, 0); glVertex2d(canonicalTexRect.x1, canonicalTexRect.y1);
                 glTexCoord2d(0, 1); glVertex2d(canonicalTexRect.x1, canonicalTexRect.y2);
                 glTexCoord2d(1, 1); glVertex2d(canonicalTexRect.x2, canonicalTexRect.y2);
                 glTexCoord2d(1, 0); glVertex2d(canonicalTexRect.x2, canonicalTexRect.y1);
                 glEnd();
+                if (useShader) {
+                    _imp->shaderRGB->release();
+                }
                 glBindTexture(GL_TEXTURE_2D, 0);
 
                 glCheckError();
@@ -1254,9 +1263,10 @@ ViewerGL::initializeGL()
     if ( !appPTR->isOpenGLLoaded() ) {
         throw std::runtime_error("OpenGL was not loaded");
     }
-    // QOpenGLWidget destroys its context and creates a new one when it moves to another top-level
-    // window, e.g. when the viewer is dragged into a floating window (#536), and then calls
-    // initializeGL() again. The OpenGL objects of the old context must be released with it.
+    // With Qt::AA_ShareOpenGLContexts, QOpenGLWidget keeps its context when it moves to another
+    // top-level window (when the viewer is dragged into a floating window, #536). If the
+    // context is replaced anyway, initializeGL() runs again in the new one: the OpenGL objects
+    // of the old context must be released with it.
     QObject::connect( context(), &QOpenGLContext::aboutToBeDestroyed, this, &ViewerGL::onContextAboutToBeDestroyed );
     _imp->initializeGL();
     _imp->updateDitherAmplitude();
@@ -1824,6 +1834,9 @@ ViewerGL::setGain(double d)
     assert( qApp && qApp->thread() == QThread::currentThread() );
     _imp->displayTextures[0].gain = d;
     _imp->displayTextures[1].gain = d;
+    for (std::size_t i = 0; i < _imp->partialUpdateTextures.size(); ++i) {
+        _imp->partialUpdateTextures[i].gain = d;
+    }
 }
 
 void
@@ -1833,6 +1846,9 @@ ViewerGL::setGamma(double g)
     assert( qApp && qApp->thread() == QThread::currentThread() );
     _imp->displayTextures[0].gamma = g;
     _imp->displayTextures[1].gamma = g;
+    for (std::size_t i = 0; i < _imp->partialUpdateTextures.size(); ++i) {
+        _imp->partialUpdateTextures[i].gamma = g;
+    }
 }
 
 void
@@ -1964,8 +1980,19 @@ ViewerGL::mousePressEvent(QMouseEvent* e)
         mustRedraw = true;
     }
 
+    // A color picker armed in a settings panel gets the picking clicks, and the left click that turns it
+    // off after a pick, before the overlays: an overlay that uses the same clicks (the RotoPaint paint
+    // tools paint on any click) would prevent picking (#206).
+    const bool pickColorClick = isMouseShortcut(kShortcutGroupViewer, kShortcutIDMousePickColor, modifiers, button);
+    const bool pickInputColorClick = isMouseShortcut(kShortcutGroupViewer, kShortcutIDMousePickInputColor, modifiers, button);
+    const bool rectanglePickClick = isMouseShortcut(kShortcutGroupViewer, kShortcutIDMouseRectanglePick, modifiers, button);
+    const bool pickerTakesClick = hasPickers && displayingImage() &&
+                                  ( pickColorClick || pickInputColorClick || rectanglePickClick ||
+                                    ( (_imp->pickerState != ePickerStateInactive) && buttonDownIsLeft(e) ) );
+
     // process plugin overlays
     if (!overlaysCaught &&
+        !pickerTakesClick &&
         (_imp->ms == eMouseStateUndefined) &&
         _imp->overlay) {
         overlaysCaught = _imp->viewerTab->notifyOverlaysPenDown(RenderScale::fromMipmapLevel(getCurrentMipmapLevel()), _imp->pointerTypeOnPress, QMouseEventLocalPos(e), zoomPos, _imp->pressureOnPress, currentTimeForEvent(e), QtEnumConvert::fromQtModifiers( e->modifiers() ));
@@ -1975,9 +2002,7 @@ ViewerGL::mousePressEvent(QMouseEvent* e)
         updateOverlayCursor();
     }
 
-    if ( !overlaysCaught &&
-        isMouseShortcut(kShortcutGroupViewer, kShortcutIDMousePickColor, modifiers, button) &&
-        displayingImage() ) {
+    if ( !overlaysCaught && pickColorClick && displayingImage() ) {
         // picker with single-point selection
         _imp->pickerState = ePickerStatePoint;
         if ( pickColor( e->x(), e->y(), false ) ) {
@@ -1987,9 +2012,7 @@ ViewerGL::mousePressEvent(QMouseEvent* e)
         }
     }
 
-    if ( !overlaysCaught &&
-        isMouseShortcut(kShortcutGroupViewer, kShortcutIDMousePickInputColor, modifiers, button) &&
-        displayingImage() ) {
+    if ( !overlaysCaught && pickInputColorClick && displayingImage() ) {
         // picker with single-point selection
         _imp->pickerState = ePickerStatePoint;
         if ( pickColor( e->x(), e->y(), true ) ) {
@@ -1999,9 +2022,7 @@ ViewerGL::mousePressEvent(QMouseEvent* e)
         }
     }
 
-    if ( !overlaysCaught &&
-         isMouseShortcut(kShortcutGroupViewer, kShortcutIDMouseRectanglePick, modifiers, button) &&
-         displayingImage() ) {
+    if ( !overlaysCaught && rectanglePickClick && displayingImage() ) {
         // start picker with rectangle selection (picked color is the average over the rectangle)
         _imp->pickerState = ePickerStateRectangle;
         _imp->pickerRect.setTopLeft(zoomPos);
@@ -3318,6 +3339,26 @@ ViewerGL::getBitDepth() const
     return appPTR->getCurrentSettings()->getViewersBitDepth();
 }
 
+bool
+ViewerGL::isDisplayingByteTexture() const
+{
+    // always running in the main thread
+    assert( qApp && qApp->thread() == QThread::currentThread() );
+    for (int i = 0; i < 2; ++i) {
+        const TextureInfo& info = _imp->displayTextures[i];
+        if ( info.isVisible && info.texture && (info.texture->type() == Texture::eDataTypeByte) ) {
+            return true;
+        }
+    }
+    for (std::size_t i = 0; i < _imp->partialUpdateTextures.size(); ++i) {
+        if (_imp->partialUpdateTextures[i].texture->type() == Texture::eDataTypeByte) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 void
 ViewerGL::populateMenu()
 {
@@ -3865,33 +3906,24 @@ int
 ViewerGL::getWidgetFontHeight() const
 {
     // in widget pixels, for the font that renderText() draws with
-    if ( !_imp->_textFont || !(_imp->_screenPixelRatio > 0.) ) {
-        return fontMetrics().height();
-    }
-
-    return (int)std::floor(QFontMetrics(*_imp->_textFont).height() / _imp->_screenPixelRatio + 0.5);
+    return TextRenderer::widgetFontMetric( _imp->_textFont.get(), _imp->_screenPixelRatio, fontMetrics(),
+                                           [](const QFontMetrics& m) { return m.height(); } );
 }
 
 int
 ViewerGL::getWidgetFontAscent() const
 {
     // in widget pixels, for the font that renderText() draws with
-    if ( !_imp->_textFont || !(_imp->_screenPixelRatio > 0.) ) {
-        return fontMetrics().ascent();
-    }
-
-    return (int)std::floor(QFontMetrics(*_imp->_textFont).ascent() / _imp->_screenPixelRatio + 0.5);
+    return TextRenderer::widgetFontMetric( _imp->_textFont.get(), _imp->_screenPixelRatio, fontMetrics(),
+                                           [](const QFontMetrics& m) { return m.ascent(); } );
 }
 
 int
 ViewerGL::getWidgetFontDescent() const
 {
     // in widget pixels, for the font that renderText() draws with
-    if ( !_imp->_textFont || !(_imp->_screenPixelRatio > 0.) ) {
-        return fontMetrics().descent();
-    }
-
-    return (int)std::floor(QFontMetrics(*_imp->_textFont).descent() / _imp->_screenPixelRatio + 0.5);
+    return TextRenderer::widgetFontMetric( _imp->_textFont.get(), _imp->_screenPixelRatio, fontMetrics(),
+                                           [](const QFontMetrics& m) { return m.descent(); } );
 }
 
 /**
@@ -3902,11 +3934,9 @@ ViewerGL::getStringWidthForCurrentFont(const std::string& string) const
 {
     // the width that renderText() draws, in widget pixels
     const QString text = QString::fromUtf8( string.c_str() );
-    if ( !_imp->_textFont || !(_imp->_screenPixelRatio > 0.) ) {
-        return TextRenderer::textWidth(fontMetrics(), text);
-    }
 
-    return (int)std::floor(TextRenderer::textWidth(QFontMetrics(*_imp->_textFont), text) / _imp->_screenPixelRatio + 0.5);
+    return TextRenderer::widgetFontMetric( _imp->_textFont.get(), _imp->_screenPixelRatio, fontMetrics(),
+                                           [&text](const QFontMetrics& m) { return TextRenderer::textWidth(m, text); } );
 }
 
 void

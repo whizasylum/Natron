@@ -49,6 +49,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QObject>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QTemporaryDir>
@@ -82,6 +83,8 @@ GCC_DIAG_UNUSED_LOCAL_TYPEDEFS_ON
 #include "Engine/ProjectSerialization.h"
 #include "Engine/Settings.h"
 
+#include "TestUtils.h"
+
 NATRON_NAMESPACE_USING
 
 namespace {
@@ -103,26 +106,14 @@ toHex(const std::string& s)
     return ret;
 }
 
-QByteArray
-readFile(const QString& path)
-{
-    QFile f(path);
+using NatronTest::readFile;
 
-    if ( !f.open(QIODevice::ReadOnly) ) {
-        return QByteArray();
-    }
-
-    return f.readAll();
-}
-
+// NatronTest::writeFile(), a test failure if the file could not be written
 void
-writeFile(const QString& path,
-          const QByteArray& data)
+writeFileOrFail(const QString& path,
+                const QByteArray& data)
 {
-    QFile f(path);
-
-    ASSERT_TRUE( f.open(QIODevice::WriteOnly | QIODevice::Truncate) );
-    ASSERT_EQ( (qint64)data.size(), f.write(data) );
+    ASSERT_TRUE( NatronTest::writeFile(path, data) ) << "writing " << path.toStdString();
 }
 
 // Saves the project to dir/name in the given format, without changing the project (as saveTemp()):
@@ -134,16 +125,6 @@ saveCopy(const ProjectPtr& project,
          ProjectFileFormatEnum format)
 {
     return project->saveProject_imp(dir, name, false /*autoSave*/, false /*updateProjectProperties*/, 0, 0, format);
-}
-
-// The bundled google-test predates GTEST_SKIP(): say clearly that the test did not run.
-// TODO: Convert to GTEST_SKIP() when gtest updated.
-void
-reportSkipped(const char* reason)
-{
-    const testing::TestInfo* info = testing::UnitTest::GetInstance()->current_test_info();
-
-    std::cerr << "[  SKIPPED ] " << info->test_case_name() << '.' << info->name() << ": " << reason << std::endl;
 }
 
 // The directory of the committed project files (Tests/data), or an empty string if it isn't there
@@ -370,6 +351,34 @@ TEST(ProjectFileFormat, Detection)
     EXPECT_EQ( eProjectFileFormatNone, Project::detectFileFormat( QString::fromUtf8("/nonexistent/project.ntp") ) );
 }
 
+// The command line, the macOS file-open event and drops all use Project::isProjectFile(): a
+// .ntp file, or a .py file that starts with NATRON_PROJECT_PYTHON_MAGIC; suffixes are case-insensitive.
+TEST(ProjectFileFormat, IsProjectFile)
+{
+    QTemporaryDir tmpDir;
+
+    ASSERT_TRUE( tmpDir.isValid() );
+    const auto write = [&tmpDir](const char* name, const char* contents) {
+        const QString path = tmpDir.path() + QLatin1Char('/') + QString::fromUtf8(name);
+        QFile f(path);
+        EXPECT_TRUE( f.open(QIODevice::WriteOnly) );
+        f.write(contents);
+
+        return path;
+    };
+    const char* const pythonProject = "# -*- coding: utf-8 -*-\n" NATRON_PROJECT_PYTHON_MAGIC "\n";
+    const char* const script = "# -*- coding: utf-8 -*-\nprint(1)\n";
+
+    EXPECT_TRUE( Project::isProjectFile( write("a.ntp", "") ) );
+    EXPECT_TRUE( Project::isProjectFile( write("b.NTP", "") ) );
+    EXPECT_TRUE( Project::isProjectFile( write("c.py", pythonProject) ) );
+    EXPECT_TRUE( Project::isProjectFile( write("d.PY", pythonProject) ) );
+    EXPECT_FALSE( Project::isProjectFile( write("e.py", script) ) );
+    EXPECT_FALSE( Project::isProjectFile( write("f.txt", pythonProject) ) );
+    EXPECT_TRUE( Project::hasPythonFileExtension( QString::fromUtf8("/x/d.PY") ) );
+    EXPECT_FALSE( Project::hasPythonFileExtension( QString::fromUtf8("/x/c.py.binautosave") ) );
+}
+
 // Text -> binary -> text: the binary file goes through the same serialize() functions (and class
 // versions) as the text one, so the project saved again as text after loading the binary file is
 // identical to the original text file. Each project also keeps the format of its file.
@@ -508,6 +517,17 @@ TEST(ProjectFileFormat, AutoSaveNames)
         EXPECT_EQ( name.indexOf( QString::fromUtf8(".ntp") ), Project::findAutoSaveSuffix(name, &suffixSize) ) << n;
         EXPECT_EQ( 9, suffixSize ) << n;
     }
+    // the auto-save of a Python project (eProjectFileFormatPython), always binary
+    {
+        const QString name = QString::fromUtf8("foo.py.binautosave");
+        int suffixSize = 0;
+        int projectNameSize = 0;
+        EXPECT_EQ( 3, Project::findAutoSaveSuffix(name, &suffixSize, &projectNameSize) );
+        EXPECT_EQ( 12, suffixSize );
+        EXPECT_EQ( 6, projectNameSize ); // "foo.py"
+        EXPECT_EQ( -1, Project::findAutoSaveSuffix( QString::fromUtf8("foo.py.autosave") ) );
+        EXPECT_EQ( -1, Project::findAutoSaveSuffix( QString::fromUtf8("foo.py") ) );
+    }
     EXPECT_EQ( -1, Project::findAutoSaveSuffix( QString::fromUtf8("foo.ntp") ) );
     EXPECT_EQ( -1, Project::findAutoSaveSuffix( QString::fromUtf8("foo.ntp.~1~") ) );
     // the temporary files of a save (QSaveFile: <name>.XXXXXX), e.g. left by a crash, are not auto-saves (#1590)
@@ -521,10 +541,10 @@ TEST(ProjectFileFormat, AutoSaveNames)
     ASSERT_TRUE( tmpDir.isValid() );
     const QString dir = tmpDir.path() + QLatin1Char('/');
     ProjectPtr project = appPTR->getTopLevelInstance()->getProject();
-    writeFile( dir + QString::fromUtf8("a.ntp"), QByteArray("<?xml") );
-    writeFile( dir + QString::fromUtf8("a.ntp.binautosave"), QByteArray("x") );
-    writeFile( dir + QString::fromUtf8("b.ntp"), QByteArray("<?xml") );
-    writeFile( dir + QString::fromUtf8("b.ntp.autosave"), QByteArray("x") );
+    writeFileOrFail( dir + QString::fromUtf8("a.ntp"), QByteArray("<?xml") );
+    writeFileOrFail( dir + QString::fromUtf8("a.ntp.binautosave"), QByteArray("x") );
+    writeFileOrFail( dir + QString::fromUtf8("b.ntp"), QByteArray("<?xml") );
+    writeFileOrFail( dir + QString::fromUtf8("b.ntp.autosave"), QByteArray("x") );
     QString found;
     EXPECT_TRUE( project->findAutoSaveForProject( dir, QString::fromUtf8("a.ntp"), &found ) );
     EXPECT_EQ( QString::fromUtf8("a.ntp.binautosave"), found );
@@ -537,9 +557,9 @@ TEST(ProjectFileFormat, AutoSaveNames)
         QFile f(path);
         return f.open(QIODevice::ReadWrite) && f.setFileTime(t, QFileDevice::FileModificationTime);
     };
-    writeFile( dir + QString::fromUtf8("c.ntp"), QByteArray("<?xml") );
-    writeFile( dir + QString::fromUtf8("c.ntp.autosave"), QByteArray("x") );
-    writeFile( dir + QString::fromUtf8("c.ntp.binautosave"), QByteArray("x") );
+    writeFileOrFail( dir + QString::fromUtf8("c.ntp"), QByteArray("<?xml") );
+    writeFileOrFail( dir + QString::fromUtf8("c.ntp.autosave"), QByteArray("x") );
+    writeFileOrFail( dir + QString::fromUtf8("c.ntp.binautosave"), QByteArray("x") );
     ASSERT_TRUE( setTime(dir + QString::fromUtf8("c.ntp"), now.addSecs(-100)) );
     ASSERT_TRUE( setTime(dir + QString::fromUtf8("c.ntp.binautosave"), now.addSecs(-50)) );
     ASSERT_TRUE( setTime(dir + QString::fromUtf8("c.ntp.autosave"), now.addSecs(-10)) ); // by 2.5, after 2.6 crashed
@@ -577,7 +597,7 @@ TEST(ProjectFileFormat, AutoSaveNames)
 TEST(ProjectFileFormat, RestoreNatron25AutoSave)
 {
     if ( dataDir().isEmpty() ) {
-        reportSkipped("Tests/data not found");
+        NatronTest::skip("Tests/data not found");
 
         return;
     }
@@ -613,17 +633,37 @@ TEST(ProjectFileFormat, DamagedFiles)
     const QByteArray binary = readFile( dir + QString::fromUtf8("binary.ntp") );
     std::string output;
 
-    writeFile( dir + QString::fromUtf8("damaged-text.ntp"), text.left(text.size() / 2) );
+    writeFileOrFail( dir + QString::fromUtf8("damaged-text.ntp"), text.left(text.size() / 2) );
     EXPECT_FALSE( loadAndCaptureOutput(project, dir, QString::fromUtf8("damaged-text.ntp"), &output) );
     EXPECT_NE( std::string::npos, output.find("Unrecognized or damaged text (XML) project file") ) << output;
 
-    writeFile( dir + QString::fromUtf8("damaged-binary.ntp"), binary.left(binary.size() / 2) );
+    writeFileOrFail( dir + QString::fromUtf8("damaged-binary.ntp"), binary.left(binary.size() / 2) );
     EXPECT_FALSE( loadAndCaptureOutput(project, dir, QString::fromUtf8("damaged-binary.ntp"), &output) );
     EXPECT_NE( std::string::npos, output.find("Unrecognized or damaged binary project file") ) << output;
 
-    writeFile( dir + QString::fromUtf8("garbage.ntp"), QByteArray("this is not a project") );
+    writeFileOrFail( dir + QString::fromUtf8("garbage.ntp"), QByteArray("this is not a project") );
     EXPECT_FALSE( loadAndCaptureOutput(project, dir, QString::fromUtf8("garbage.ntp"), &output) );
     EXPECT_NE( std::string::npos, output.find("it is neither a text (XML) nor a binary project") ) << output;
+
+#ifndef Q_OS_WIN
+    // a file that can't be opened (#1956): the load fails and says why (Windows has no unreadable files)
+    {
+        const QString unreadable = dir + QString::fromUtf8("unreadable.ntp");
+        writeFileOrFail(unreadable, binary);
+        ASSERT_TRUE( QFile::setPermissions(unreadable, QFileDevice::WriteOwner | QFileDevice::WriteUser) );
+        QFile probe(unreadable);
+        if ( probe.open(QIODevice::ReadOnly) ) {
+            probe.close();
+            NatronTest::skipPart("the unreadable file is readable (root?)");
+        } else {
+            EXPECT_FALSE( loadAndCaptureOutput(project, dir, QString::fromUtf8("unreadable.ntp"), &output) );
+            EXPECT_NE( std::string::npos, output.find("Failed to open") ) << output;
+        }
+        ASSERT_TRUE( QFile::setPermissions(unreadable, QFileDevice::ReadOwner | QFileDevice::WriteOwner) );
+    }
+#else
+    NatronTest::skipPart("unreadable project file: Windows has no unreadable files");
+#endif
 
     // What Natron 2.5 and earlier do when they open a binary project: their xml_iarchive fails on
     // the first byte. They report "Unrecognized or damaged project file: " followed by this message.
@@ -795,9 +835,9 @@ TEST(ProjectFileFormat, InvalidKnobData)
     EXPECT_EQ( getKnob(project, "Group1", "myInt"), myInt2->getMaster(0).second );
 
     // A curve on a knob that can't animate is read, and ignored with a warning.
-    writeFile( dir + QString::fromUtf8("button-curve.ntp"),
-               replaceAfter( text, { QByteArray("<Name>myButton</Name>") }, QByteArray("<HasAnimation>0</HasAnimation>"),
-                             QByteArray("<HasAnimation>1</HasAnimation>\n") + xmlCurveAfterTheFirst() ) );
+    writeFileOrFail( dir + QString::fromUtf8("button-curve.ntp"),
+                     replaceAfter( text, { QByteArray("<Name>myButton</Name>") }, QByteArray("<HasAnimation>0</HasAnimation>"),
+                                   QByteArray("<HasAnimation>1</HasAnimation>\n") + xmlCurveAfterTheFirst() ) );
     EXPECT_TRUE( loadAndCaptureOutput(project, dir, QString::fromUtf8("button-curve.ntp"), &output) ) << output;
     EXPECT_EQ( 1, countOccurrences(output, "myButton: Warning: animation saved for a parameter that can't be animated, ignoring it") ) << output;
     KnobIPtr button = getKnob(project, "Group1", "myButton");
@@ -821,17 +861,17 @@ TEST(ProjectFileFormat, InvalidKnobData)
     };
     for (const Damage& d : damages) {
         SCOPED_TRACE(d.after);
-        writeFile( dir + QString::fromUtf8("damaged.ntp"),
-                   replaceAfter( text, { QByteArray("<Plugin_script_name>") + d.node + "</Plugin_script_name>", QByteArray("<Name>") + d.knob + "</Name>" },
-                                 d.before, d.after ) );
+        writeFileOrFail( dir + QString::fromUtf8("damaged.ntp"),
+                         replaceAfter( text, { QByteArray("<Plugin_script_name>") + d.node + "</Plugin_script_name>", QByteArray("<Name>") + d.knob + "</Name>" },
+                                       d.before, d.after ) );
         EXPECT_FALSE( loadAndCaptureOutput(project, dir, QString::fromUtf8("damaged.ntp"), &output) );
         EXPECT_NE( std::string::npos, output.find(std::string("Unrecognized or damaged text (XML) project file: node \"") + d.node + "\": parameter \"" +
                                                   d.knob + "\": " + d.error) ) << output;
     }
 
     // A master dimension that the master knob doesn't have: the link isn't restored, and the error says why.
-    writeFile( dir + QString::fromUtf8("link-7.ntp"), replaceAfter( text, { QByteArray("<Name>myInt2</Name>") }, QByteArray("<MasterDimension>0</MasterDimension>"),
-                                                                    QByteArray("<MasterDimension>7</MasterDimension>") ) );
+    writeFileOrFail( dir + QString::fromUtf8("link-7.ntp"), replaceAfter( text, { QByteArray("<Name>myInt2</Name>") }, QByteArray("<MasterDimension>0</MasterDimension>"),
+                                                                          QByteArray("<MasterDimension>7</MasterDimension>") ) );
     EXPECT_FALSE( loadAndCaptureOutput(project, dir, QString::fromUtf8("link-7.ntp"), &output) );
     EXPECT_NE( std::string::npos, output.find("KnobI::restoreLinks(): Could not restore the link of dimension 0 of Group1/myInt2 (1 dimension(s)) to dimension "
                                               "7 of node/knob/track Group1/myInt/ (1 dimension(s))") ) << output;
@@ -858,6 +898,15 @@ TEST(ProjectFileFormat, InvalidKnobData)
         appPTR->getErrorLog_mt_safe(&log);
         EXPECT_EQ( 1, std::count_if( log.begin(), log.end(), [](const LogEntry& e) {
             return e.context == QString::fromUtf8("myInt2") && e.message.contains( QString::fromUtf8("Could not restore the link of dimension 1") );
+        } ) );
+        // a master that doesn't exist is in the error log too (only the dimension errors were)
+        appPTR->clearErrorLog_mt_safe();
+        myInt2->storeLink(0, "Group1", "Group1", "", "noSuchKnob", 0);
+        EXPECT_NO_THROW( myInt2->restoreLinks(allNodes, noRenames, false) );
+        log.clear();
+        appPTR->getErrorLog_mt_safe(&log);
+        EXPECT_EQ( 1, std::count_if( log.begin(), log.end(), [](const LogEntry& e) {
+            return e.context == QString::fromUtf8("myInt2") && e.message.contains( QString::fromUtf8("Could not restore the link of Group1/myInt2 to node/knob/track Group1/noSuchKnob/") );
         } ) );
         // with throwOnFailure, the valid links after a bad one are still restored, then it throws
         myInt2->storeLink(0, "Group1", "Group1", "", "myInt", 1 /*master dimension*/);
@@ -906,7 +955,7 @@ TEST(PortableBinaryArchive, DamagedSizes)
 TEST(ProjectFileFormat, Natron25Project)
 {
     if ( dataDir().isEmpty() ) {
-        reportSkipped("Tests/data not found");
+        NatronTest::skip("Tests/data not found");
 
         return;
     }
@@ -945,7 +994,7 @@ TEST(ProjectFileFormat, Natron25Project)
 TEST(ProjectFileFormat, CommittedBinaryProject)
 {
     if ( dataDir().isEmpty() ) {
-        reportSkipped("Tests/data not found");
+        NatronTest::skip("Tests/data not found");
 
         return;
     }
@@ -968,7 +1017,7 @@ TEST(ProjectFileFormat, CommittedBinaryProject)
     project->resetProject();
 }
 
-// The Python API: app.saveProject(), saveProjectAs() and saveTempProject() take an optional format,
+// The Python API: app.saveProject(), saveProjectAs() and saveProjectCopy() take an optional format,
 // and app.getProjectFormat()/setProjectFormat() give the format of the project.
 TEST(ProjectFileFormat, PythonAPI)
 {
@@ -997,13 +1046,43 @@ TEST(ProjectFileFormat, PythonAPI)
         "assert a.getProjectFormat() == F.eProjectFileFormatText\n"
         "assert a.saveProject('')\n"
         "assert fmt('" + dir + "text.ntp') == 'text'\n"
-        // a temporary copy in another format doesn't change the format of the project
-        "assert a.saveTempProject('" + dir + "temp.ntp', F.eProjectFileFormatBinary)\n"
-        "assert fmt('" + dir + "temp.ntp') == 'binary'\n"
+        // a copy in another format doesn't change the format of the project
+        "assert a.saveProjectCopy('" + dir + "copy.ntp', F.eProjectFileFormatBinary)\n"
+        "assert fmt('" + dir + "copy.ntp') == 'binary'\n"
         "assert a.getProjectFormat() == F.eProjectFileFormatText\n"
         "a.setProjectFormat(F.eProjectFileFormatBinary)\n"
         "assert a.saveProject('')\n"
         "assert fmt('" + dir + "text.ntp') == 'binary'\n";
+    std::string error, output;
+    EXPECT_TRUE( ::Natron::Python::interpretPythonScript(script, &error, &output) ) << error << output;
+    app->getProject()->resetProject();
+}
+
+// app.saveProjectCopy() and its old name, app.saveTempProject() (Natron 2.5 Python API), write a copy of the
+// project and leave the project's file name and path unchanged (#1747).
+TEST(ProjectFileFormat, PythonSaveProjectCopy)
+{
+    QTemporaryDir tmpDir;
+    ASSERT_TRUE( tmpDir.isValid() );
+    const std::string dir = ( tmpDir.path() + QLatin1Char('/') ).toStdString();
+    AppInstancePtr app = appPTR->getTopLevelInstance();
+    app->getProject()->resetProject();
+    const std::string a = app->getAppIDString();
+    std::string script =
+        "import os\n"
+        "a = " + a + "\n"
+        "a.createNode('fr.inria.built-in.Dot')\n"
+        "assert a.saveProjectAs('" + dir + "main.ntp')\n"
+        "def names():\n"
+        "    return (a.getProjectParam('projectName').getValue(), a.getProjectParam('projectPath').getValue())\n"
+        "before = names()\n"
+        "assert before[0] == 'main.ntp', before\n"
+        // in another folder, so that a changed project path is noticed
+        "os.mkdir('" + dir + "sub')\n"
+        "for save, f in ((a.saveProjectCopy, 'sub/copy.ntp'), (a.saveTempProject, 'sub/temp.ntp')):\n"
+        "    assert save('" + dir + "' + f), f\n"
+        "    assert os.path.getsize('" + dir + "' + f) > 0, f\n"
+        "    assert names() == before, (f, names(), before)\n";
     std::string error, output;
     EXPECT_TRUE( ::Natron::Python::interpretPythonScript(script, &error, &output) ) << error << output;
     app->getProject()->resetProject();
@@ -1243,7 +1322,7 @@ TEST(ProjectSave, FailedSaveKeepsThePreviousFile)
     const QFileDevice::Permissions permissions = QFile::permissions(path);
     ASSERT_TRUE( QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::ReadUser | QFileDevice::ReadGroup | QFileDevice::ReadOther) );
     if ( canWriteReadOnly(path) ) {
-        reportSkipped("the read-only file is writable (root?)");
+        NatronTest::skipPart("the read-only file is writable (root?)");
     } else {
         failedSave("read-only file");
     }
@@ -1254,7 +1333,7 @@ TEST(ProjectSave, FailedSaveKeepsThePreviousFile)
     const QFileDevice::Permissions dirPermissions = QFile::permissions(tmpDir.path());
     ASSERT_TRUE( QFile::setPermissions(tmpDir.path(), QFileDevice::ReadOwner | QFileDevice::ExeOwner | QFileDevice::ReadUser | QFileDevice::ExeUser) );
     if ( canWriteReadOnly( tmpDir.path() ) ) {
-        reportSkipped("the read-only directory is writable (root?)");
+        NatronTest::skipPart("the read-only directory is writable (root?)");
     } else {
         failedSave("read-only directory");
     }
@@ -1354,7 +1433,7 @@ TEST(ProjectSave, FailedRollbackSaysWhereThePreviousVersionIs)
         const bool rootCanWrite = canWriteReadOnly( scratch.path() );
         ASSERT_TRUE( QFile::setPermissions(scratch.path(), scratchPermissions) );
         if (rootCanWrite) {
-            reportSkipped("a read-only directory is writable (root?)");
+            NatronTest::skip("a read-only directory is writable (root?)");
             project->resetProject();
 
             return;
@@ -1591,7 +1670,7 @@ TEST(ProjectFileFormat, LargeProject)
 {
     const char* largeProject = std::getenv("NATRON_TEST_LARGE_PROJECT");
     if (!largeProject) {
-        reportSkipped("NATRON_TEST_LARGE_PROJECT is not set");
+        NatronTest::skip("NATRON_TEST_LARGE_PROJECT is not set");
 
         return;
     }
@@ -1686,5 +1765,43 @@ TEST(ProjectFileFormat, LargeProject)
               << "save (best of " << n << "): text " << saveText / 1000. << " ms, binary " << saveBinary / 1000. << " ms\n"
               << "parse (best of " << n << "): text " << parseText / 1000. << " ms, binary " << parseBinary / 1000. << " ms\n"
               << "load (parse and create the nodes): text " << loadText / 1000. << " ms, binary " << loadBinary / 1000. << " ms" << std::endl;
+    project->resetProject();
+}
+
+// The end of a project load (Project::finishLoad()) processes the events, at the level of the main event loop
+// when File > Open runs after startup. A quit (natron.quit(), a termination signal) that comes then must wait
+// until the load returns, else it deletes the project under the loading code (#1786): these events run in a
+// declared nested event loop, which AppManager::mustDeferQuit() checks.
+TEST(ProjectFileFormat, LoadEventsDeferQuit)
+{
+    QTemporaryDir tmpDir;
+    ASSERT_TRUE( tmpDir.isValid() );
+    const QString dir = tmpDir.path() + QLatin1Char('/');
+    const QString name = QString::fromUtf8("LoadEventsDeferQuit.ntp");
+    ProjectPtr project = appPTR->getTopLevelInstance()->getProject();
+    project->resetProject();
+    ASSERT_TRUE( saveCopy(project, dir, name, eProjectFileFormatBinary) );
+
+    // projectNameChanged() is emitted with the loaded file just before finishLoad(): an event posted then runs in
+    // its processEvents()
+    std::vector<int> nestedLoopsInEvents;
+    QObject context; // cancels the posted calls that did not run when the test returns
+    QMetaObject::Connection connection =
+        QObject::connect( project.get(), &Project::projectNameChanged, &context, [&](const QString& file, bool) {
+        if (file != dir + name) {
+            return;
+        }
+        QMetaObject::invokeMethod( &context, [&]() {
+            nestedLoopsInEvents.push_back( appPTR->getNestedEventLoopsCount() );
+        }, Qt::QueuedConnection );
+    } );
+    ASSERT_TRUE( project->loadProject(dir, name) );
+    QObject::disconnect(connection);
+
+    ASSERT_FALSE( nestedLoopsInEvents.empty() ) << "no event was processed during the load";
+    for (std::size_t i = 0; i < nestedLoopsInEvents.size(); ++i) {
+        EXPECT_GT( nestedLoopsInEvents[i], 0 ) << "a quit there would not have been deferred";
+    }
+    EXPECT_EQ( 0, appPTR->getNestedEventLoopsCount() );
     project->resetProject();
 }

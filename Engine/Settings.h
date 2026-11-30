@@ -175,7 +175,12 @@ public:
 
     void setRenderQueuingEnabled(bool enabled);
 
+    // Resets the settings to their default value, in memory only: the settings file keeps the saved values
+    // until removeSettingsFile() or a save (#1808)
     void restoreDefault();
+
+    // Removes the settings file, unless saving the settings is off (#1728)
+    void removeSettingsFile();
 
     int getMaximumUndoRedoNodeGraph() const;
 
@@ -192,10 +197,6 @@ public:
     bool isCheckForUpdatesEnabled() const;
 
     void setCheckUpdatesEnabled(bool enabled);
-
-#ifdef NATRON_USE_BREAKPAD
-    bool isCrashReportingEnabled() const;
-#endif
 
     int getMaxPanelsOpened() const;
 
@@ -386,9 +387,15 @@ public:
 
     bool isAutoScrollEnabled() const;
 
-    GLRendererID getActiveOpenGLRendererID() const;
+    /// the Preferences of the OpenGL renderers (GPUContextPool::renderers()), at startup before the settings are restored
+    void populateOpenGLRenderers(const std::vector<OpenGLRendererInfo>& renderers);
 
-    void populateOpenGLRenderers(const std::list<OpenGLRendererInfo>& renderers);
+    /// hides the viewer's texture bit depth setting if the viewer's OpenGL has no float textures
+    void refreshTexturesModeVisibility();
+
+    /// the OpenGL devices from openGLDevices (and from Natron 2.5's chooseOpenGLRenderer), applied to the GPUContextPool
+    /// (called by restoreSettings()); warns about the stored devices that are gone
+    void restoreOpenGLDevices();
 
     bool isOpenGLRenderingEnabled() const;
 
@@ -440,10 +447,6 @@ private:
     // General
     KnobPagePtr _generalTab;
     KnobBoolPtr _checkForUpdates;
-#ifdef NATRON_USE_BREAKPAD
-    KnobBoolPtr _enableCrashReports;
-    KnobButtonPtr _testCrashReportButton;
-#endif
     KnobBoolPtr _autoSaveUnSavedProjects;
     KnobIntPtr _autoSaveDelay;
     KnobIntPtr _saveVersions;
@@ -473,6 +476,14 @@ private:
     KnobChoicePtr _availableOpenGLRenderers;
     KnobIntPtr _nOpenGLContexts;
     KnobChoicePtr _enableOpenGL;
+    // the enabled OpenGL devices: their OpenGLRendererInfo::key(), one per line (empty: the default device)
+    KnobStringPtr _openGLDevices;
+    // one checkbox per renderer (not saved: _openGLDevices is), in the order of AppManager::getOpenGLRenderers()
+    std::vector<KnobBoolPtr> _openGLDeviceKnobs;
+    bool _updatingOpenGLDevices = false;
+
+    /// the enabled devices (indices in AppManager::getOpenGLRenderers()) to the checkboxes and to the GPUContextPool
+    void applyOpenGLDevices(const std::vector<int>& enabled);
 
 
 

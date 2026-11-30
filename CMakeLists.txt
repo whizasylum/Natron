@@ -194,14 +194,19 @@ elseif(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
 else()
     set(_natron_openmp_default OFF)
 endif()
-# An explicit -DNATRON_USE_OPENMP=ON fails if OpenMP is missing; the default only warns.
-if(DEFINED NATRON_USE_OPENMP)
-    set(_natron_openmp_explicit ON)
-else()
-    set(_natron_openmp_explicit OFF)
+# An explicit -DNATRON_USE_OPENMP=ON fails if OpenMP is missing; the default only warns. Whether it
+# was explicit is known only when the option isn't in the cache yet: later, it is there anyway (in a
+# build directory configured before this entry existed, the option counts as explicit: to go back
+# to the default, cmake -U NATRON_USE_OPENMP, which also re-records whether it is explicit).
+if(NOT DEFINED CACHE{NATRON_USE_OPENMP} OR NOT DEFINED CACHE{_NATRON_OPENMP_EXPLICIT})
+    if(DEFINED NATRON_USE_OPENMP)
+        set(_NATRON_OPENMP_EXPLICIT ON CACHE INTERNAL "NATRON_USE_OPENMP was given when it entered the cache")
+    else()
+        set(_NATRON_OPENMP_EXPLICIT OFF CACHE INTERNAL "NATRON_USE_OPENMP was given when it entered the cache")
+    endif()
 endif()
 option(NATRON_USE_OPENMP
-    "use OpenMP in the bundled ceres and openMVG (tracker); with Apple clang, needs libomp (MacPorts: found automatically, else set OpenMP_ROOT)"
+    "use OpenMP in the bundled openMVG (tracker; the bundled Ceres uses C++ threads); with Apple clang, needs libomp (MacPorts: found automatically, else set OpenMP_ROOT)"
     ${_natron_openmp_default})
 option(NATRON_NO_ASSERTIONS
     "define NDEBUG, QT_NO_DEBUG, QT_NO_DEBUG_OUTPUT and QT_NO_WARNING_OUTPUT in every configuration, as the installers do"
@@ -213,17 +218,19 @@ set(NATRON_SANITIZE "" CACHE STRING
     "sanitizers passed to -fsanitize=, comma-separated (e.g. address, thread, undefined, or address,undefined); use with a Debug or RelWithDebInfo build")
 option(NATRON_COVERAGE "instrument for code coverage with --coverage (GCC/Clang); use with a Debug build" OFF)
 
+# DEBUG in the Debug configuration, QT_NO_DEBUG_OUTPUT in the others. Generator expressions, so that
+# multi-configuration generators (Xcode, Ninja Multi-Config) follow the configuration being built,
+# which CMAKE_BUILD_TYPE doesn't give them (#1638).
+add_compile_definitions($<$<CONFIG:Debug>:DEBUG> $<$<NOT:$<CONFIG:Debug>>:QT_NO_DEBUG_OUTPUT>)
+if(WIN32)
+    # Debug builds need minimal optimizations to avoid excessive link times and link errors related to Eigen.
+    add_compile_options($<$<CONFIG:Debug>:-O>)
+endif()
+# Only for the Windows settings below, which need it at configure time: Natron is built on Windows
+# with MSYS2 (Makefiles or Ninja), single-configuration generators that set CMAKE_BUILD_TYPE.
 set(IS_DEBUG_BUILD OFF)
 if(CMAKE_BUILD_TYPE MATCHES "^(debug|Debug|DEBUG)$")
     set(IS_DEBUG_BUILD ON)
-    add_definitions(-DDEBUG)
-
-    if(WIN32)
-        # Debug builds need minimal optimizations to avoid excessive link times and link errors related to Eigen.
-        add_compile_options(-O)
-    endif()
-else()
-    add_definitions(-DQT_NO_DEBUG_OUTPUT)
 endif()
 
 if(NOT DEFINED CMAKE_BUILD_TYPE OR CMAKE_BUILD_TYPE STREQUAL "")
@@ -354,7 +361,7 @@ if(IS_DEBUG_BUILD AND WIN32)
     # Remove NDEBUG from Shiboken INTERFACE_COMPILE_DEFINITIONS so it is not inherited in debug builds.
     get_property(SHIBOKEN_DEFS TARGET ${SHIBOKEN_LIB} PROPERTY INTERFACE_COMPILE_DEFINITIONS)
     list(REMOVE_ITEM SHIBOKEN_DEFS NDEBUG)
-    set_property(TARGET ${SHIBOKEN_LIB} PROPERTY INTERFACE_COMPILE_DEFINITIONS SHIBOKEN_DEFS)
+    set_property(TARGET ${SHIBOKEN_LIB} PROPERTY INTERFACE_COMPILE_DEFINITIONS ${SHIBOKEN_DEFS})
 endif()
 
 # shiboken6 is built with FORCE_LIMITED_API by default, and its imported
@@ -382,7 +389,8 @@ if (MSVC)
 else()
     SET(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wmissing-prototypes" )
     add_compile_options(-Wall -Wextra -Wmissing-declarations -Wno-multichar -Winit-self -Wno-long-long
-                        -Wvla -Wdate-time -Wno-format-overflow -Wno-deprecated-copy)
+                        -Wvla -Wdate-time -Wno-format-overflow
+                        $<$<COMPILE_LANGUAGE:CXX>:-Wno-deprecated-copy>)
     if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         add_compile_options(-Wshift-overflow=2 -Wduplicated-cond -Wno-stringop-overflow)
     endif()
@@ -428,16 +436,16 @@ if(NATRON_USE_OPENMP)
         set(OpenMP_ROOT "/opt/local/include/libomp;/opt/local/lib/libomp")
     endif()
     find_package(OpenMP COMPONENTS CXX)
-    if(NOT OpenMP_CXX_FOUND AND _natron_openmp_explicit)
+    if(NOT OpenMP_CXX_FOUND AND _NATRON_OPENMP_EXPLICIT)
         message(FATAL_ERROR "NATRON_USE_OPENMP is ON but OpenMP was not found. "
             "Install libomp (or your compiler's OpenMP runtime) and set OpenMP_ROOT to its prefix, or configure with -DNATRON_USE_OPENMP=OFF.")
     elseif(NOT OpenMP_CXX_FOUND)
-        message(WARNING "OpenMP was not found: building ceres and openMVG without it (NATRON_USE_OPENMP=OFF)")
+        message(WARNING "OpenMP was not found: building openMVG without it (NATRON_USE_OPENMP=OFF)")
         set(NATRON_USE_OPENMP OFF CACHE BOOL "" FORCE)
     endif()
 endif()
 
-# Bundled third-party code (libs/*, Tests/google-test, Tests/google-mock) is
+# Bundled third-party code (libs/*) is
 # compiled without warnings: they are not ours to fix, and they hid Natron's
 # own warnings. Use as a PRIVATE target option or a per-source COMPILE_OPTIONS.
 # The bundled include directories are also SYSTEM, so that their headers don't
@@ -458,15 +466,14 @@ if (NOT MSVC)
 endif()
 
 if(NATRON_SYSTEM_LIBS)
-    find_package(glog)
+    # An installed Ceres brings its glog (or miniglog) with its CMake target.
     find_package(Ceres)
 endif()
 
 if(UNIX AND NOT APPLE)
-    find_package(ECM NO_MODULE)
-    set(CMAKE_MODULE_PATH ${ECM_MODULE_PATH} ${CMAKE_MODULE_PATH})
+    # XInitThreads() (AppManager); the OpenGL contexts are openfx HostSupport's, which loads EGL, libGL and
+    # libX11 at run time
     find_package(X11 REQUIRED)
-    find_package(Wayland COMPONENTS Client Egl)
 elseif(APPLE)
     enable_language(OBJCXX)
 elseif(WIN32)
@@ -536,12 +543,17 @@ set(OFX_SUPPORTS_OPENGLRENDER ON)
 set(OFX_SUPPORTS_MULTITHREAD ON)
 set(OFX_SUPPORTS_DIALOG ON)
 set(OFX_SUPPORTS_PARAMETRIC ON)
+# openfx::HostSupportOpenGL (target OfxHostOpenGL, libs/OpenFX/HostSupport/src/opengl): offscreen
+# OpenGL contexts (CGL, WGL, EGL, GLX), textures and renders (#1984). EGL, libGL and libX11 are
+# loaded at run time; HostSupport/HostSupport.pro builds the same sources.
+set(OFX_HOSTSUPPORT_OPENGL ON)
 # openfx's HostSupport Python bindings (HostSupport/python, which needs nanobind): not used by Natron
 set(OFX_PYTHON_BINDINGS OFF)
 add_subdirectory(libs/OpenFX EXCLUDE_FROM_ALL)
 target_sources(OfxHost PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/libs/OpenFX_extensions/ofxhParametricParam.cpp)
 target_include_directories(OfxHost PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/libs/OpenFX_extensions>)
 add_library(HostSupport ALIAS OfxHost)
+add_library(HostSupportOpenGL ALIAS OfxHostOpenGL)
 
 # Release flavour, read by Global/Macros.h. Set after the bundled libs and
 # HostSupport so that changing the build number does not rebuild them.

@@ -79,7 +79,8 @@ mode), and ``restoreCaches()`` reads it at startup. When
 ``NATRON_CACHE_VERSION`` (``Global/GlobalDefines.h``) differs from the version
 stored in the settings, or when Natron is started with ``--clear-cache``, the
 disk caches are wiped instead. Bump ``NATRON_CACHE_VERSION``
-whenever you change the layout of a cache entry on disk.
+whenever you change the layout of a cache entry on disk, and also when the
+contents cached by earlier builds could be wrong (e.g. #2143).
 
 The ``Cache`` template
 ----------------------
@@ -144,6 +145,25 @@ hash changes with it. This is how invalidation stays correct without explicit
 dirty-tracking. A consequence: undoing a change does not bring back the old
 hash, so the old image is not reused.
 
+``Node::computeHash`` propagates a change downstream depth-first, in a fixed
+order (``Node::computeHashDownstream``, iterative since #1611): each node's
+outputs in turn, then the nodes of its RotoPaint tree. A node is visited once,
+when the first path reaches it, and it stops the propagation if its hash
+didn't change. When two paths from the changed node meet at a node (a merge
+of two branches), that node's hash is computed with the old hash of the
+other branch, which is visited later, and the merge node is not recomputed
+when the second path reaches it. Any other order would give other hashes, so
+it must be kept.
+
+A change of the inputs of a node computes the hashes through
+``Node::computeHashAfterInputChange``. While a node tree is created
+(``CreatingNodeTreeFlag_RAII``: a paste, a clone, a PyPlug instance, a Python
+project), the nodes are connected one by one, and the hashes are computed once
+the outermost tree creation ends, in the order of the connections
+(``AppInstance::setIsCreatingNodeTree``, #1847). On project load, they are
+computed from the saved knobs ages when the input-related data are refreshed,
+upstream first (``Node::refreshAllInputRelatedData``).
+
 The knobs age is saved in the project file, together with a per-node cache
 ID, so that the disk caches still match after the project is reopened. After a
 load, the first change replaces the age with a random 64-bit value
@@ -195,8 +215,6 @@ same pixels again (``markImageAsBeingRendered``,
 Known problems
 --------------
 
-- `#192 <https://github.com/NatronGitHub/Natron/issues/192>`_: Natron does not
-  respect the disk cache size limits and crashes when the disk is full.
 - `#248 <https://github.com/NatronGitHub/Natron/issues/248>`_: rendering can
   stall after a number of frames; the wait for pixels "being rendered
   elsewhere" is a suspect (see :ref:`maint-issue-triage`).

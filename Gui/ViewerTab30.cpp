@@ -269,7 +269,9 @@ ViewerTab::getChannelsString(DisplayChannelsEnum c)
     case eDisplayChannelsY:
 
         return "Luminance";
-        break;
+    case eDisplayChannelsMatte:
+
+        return "Matte";
     default:
 
         return "";
@@ -287,11 +289,15 @@ ViewerTab::getChannelsString() const
 void
 ViewerTab::setChannels(const std::string & channelsStr)
 {
-    int index = _imp->viewerChannels->itemIndex( QString::fromUtf8( channelsStr.c_str() ) );
+    // The names of getChannelsString(), which the projects save, not the tr() labels of the combo box items
+    // ("Red", "Alpha"...): looking the name up among those failed for all but RGB and Luminance (#1550).
+    for (int index = 0; index < ViewerTabPrivate::channelsComboItemCount(); ++index) {
+        if ( channelsStr == getChannelsString( ViewerTabPrivate::channelsForComboIndex(index) ) ) {
+            _imp->viewerChannels->setCurrentIndex_no_emit(index);
+            setDisplayChannels(index, true);
 
-    if (index != -1) {
-        _imp->viewerChannels->setCurrentIndex_no_emit(index);
-        setDisplayChannels(index, true);
+            return;
+        }
     }
 }
 

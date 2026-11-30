@@ -49,14 +49,6 @@
 #include <QTemporaryDir>
 
 
-#if defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
-#include "Engine/OSGLContext_wayland.h"
-#include "Engine/OSGLContext_x11.h"
-#elif defined(Q_OS_WIN32)
-#include "Engine/OSGLContext_win.h"
-#elif defined(Q_OS_DARWIN)
-#include "Engine/OSGLContext_mac.h"
-#endif
 
 #include "Engine/AppManager.h"
 #include "Engine/Cache.h"
@@ -65,21 +57,6 @@
 #include "Engine/GPUContextPool.h"
 #include "Engine/GenericSchedulerThreadWatcher.h"
 #include "Engine/TLSHolder.h"
-
-// include breakpad after Engine, because it includes /usr/include/AssertMacros.h on OS X which defines a check(x) macro, which conflicts with boost
-#ifdef NATRON_USE_BREAKPAD
-#if defined(Q_OS_DARWIN)
-GCC_DIAG_OFF(deprecated)
-#include "client/mac/handler/exception_handler.h"
-GCC_DIAG_ON(deprecated)
-#elif defined(Q_OS_LINUX)
-#include <fcntl.h>
-#include "client/linux/handler/exception_handler.h"
-#include "client/linux/crash_generation/crash_generation_server.h"
-#elif defined(Q_OS_WIN32)
-#include "client/windows/handler/exception_handler.h"
-#endif
-#endif
 
 #include "Engine/EngineFwd.h"
 #include "Global/FloatingPointExceptions.h"
@@ -121,6 +98,11 @@ public:
     ImageCachePtr _nodeCache; //< Images cache
     ImageCachePtr _diskCache; //< Images disk cache (used by DiskCache nodes)
     FrameEntryCachePtr _viewerCache; //< Viewer textures cache
+    // The cache IDs of the live nodes of all the projects, and those of the destroyed nodes that no node may get,
+    // protected by cacheIDsMutex (see AppManager::reserveCacheID())
+    QMutex cacheIDsMutex;
+    std::set<std::string> liveCacheIDs;
+    std::set<std::string> retiredCacheIDs;
     mutable QMutex diskCachesLocationMutex;
     QString diskCachesLocation;
     // The file that tells the other Natron processes that this one uses the disk caches in diskCachesLocation
@@ -173,9 +155,6 @@ public:
     // Another method could be to analyse all cores running, but this is way more expensive and would impair performances.
     QAtomicInt runningThreadsCount;
 
-    //To by-pass a bug introduced in RC2 / RC3 with the serialization of bezier curves
-    bool lastProjectLoadedCreatedDuringRC2Or3;
-
     // ~AppManager runs: it does what AppManager::cleanUpAtPythonExit() would do itself, in its own order (#1557)
     bool destroying;
 
@@ -198,17 +177,6 @@ public:
 
     PyObject* mainModule;
     PyThreadState* mainThreadState;
-
-#ifdef NATRON_USE_BREAKPAD
-    QString breakpadProcessExecutableFilePath;
-    Q_PID breakpadProcessPID;
-    std::shared_ptr<google_breakpad::ExceptionHandler> breakpadHandler;
-    ExistenceCheckerThreadPtr breakpadAliveThread;
-#endif
-
-#ifdef USE_NATRON_GIL
-    QMutex natronPythonGIL;
-#endif
 
 #ifdef Q_OS_WIN32
     //On Windows only, track the UNC path we came across because the WIN32 API does not provide any function to map
@@ -237,19 +205,10 @@ public:
     bool hasInitializedOpenGLFunctions;
     mutable QMutex openGLFunctionsMutex;
 
-    bool onWayland;
-
-#ifdef Q_OS_WIN32
-    std::unique_ptr<OSGLContext_wgl_data> wglInfo;
-#endif
-#if defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
-    std::unique_ptr<OSGLContext_egl_data> eglInfo;
-
-    std::unique_ptr<OSGLContext_glx_data> glxInfo;
-#endif
+    AppManager::OpenGLFunctionLoader openGLFunctionLoader;
+    AppManager::OpenGLContextSaver openGLContextSaver;
 
     std::unique_ptr<GPUContextPool> renderingContextPool;
-    std::list<OpenGLRendererInfo> openGLRenderers;
     std::unique_ptr<QCoreApplication> _qApp;
 
 public:
@@ -280,18 +239,11 @@ public:
 
     void declareSettingsToPython();
 
-#ifdef NATRON_USE_BREAKPAD
-    void initBreakpad(const QString& breakpadPipePath, const QString& breakpadComPipePath, int breakpad_client_fd);
+    /// loads glad from the current context (the viewer's OpenGL), and checks the viewer's requirements
+    void initGl();
 
-    void createBreakpadHandler(const QString& breakpadPipePath, int breakpad_client_fd);
-#endif
-
-    void initGl(bool checkRenderingReq);
-
-    void initGLAPISpecific();
-
-    // If the Wayland/EGL off-screen context failed, switch to X11/GLX. Returns false if not possible.
-    bool fallBackToGLX(const char* reason);
+    /// lists the OpenGL renderers and checks the rendering requirements (once, at startup, before the plug-in scan)
+    void probeOpenGLRendering();
 
     void tearDownGL();
 

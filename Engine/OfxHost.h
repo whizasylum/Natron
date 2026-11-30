@@ -36,6 +36,7 @@
 CLANG_DIAG_OFF(deprecated)
 CLANG_DIAG_OFF(uninitialized)
 #include <QCoreApplication>
+#include <QStringList>
 CLANG_DIAG_ON(deprecated)
 CLANG_DIAG_ON(uninitialized)
 
@@ -52,8 +53,6 @@ CLANG_DIAG_ON(unknown-pragmas)
 #include "Engine/EngineFwd.h"
 #include "Engine/Plugin.h"
 
-
-//#define MULTI_THREAD_SUITE_USES_THREAD_SAFE_MUTEX_ALLOCATION
 
 NATRON_NAMESPACE_ENTER
 
@@ -227,6 +226,18 @@ public:
     void loadOFXPlugins(IOPluginsMap* readersMap,
                         IOPluginsMap* writersMap);
 
+    /// The PyPlugs directories of the OFX plug-in bundles that loadOFXPlugins() loaded, from the scan or from the
+    /// plug-in cache: <bundle>/Contents/Resources/PyPlugs, if it exists, once per bundle, in the order of the OFX
+    /// plug-in search path. Empty before loadOFXPlugins(), which writes it on the main thread before the PyPlugs
+    /// are loaded; read-only afterwards.
+    const QStringList& getBundlesPyPlugsPaths() const;
+
+    /// The PyPlugs directories of these bundles (absolute paths, as HostSupport gives them), as
+    /// getBundlesPyPlugsPaths() returns them: those that exist, without duplicates, ordered by the first entry of
+    /// pluginSearchPath that contains the bundle, then by their order in bundlePaths. Public for the tests.
+    static QStringList makeBundlesPyPlugsPaths(const std::list<std::string>& pluginSearchPath,
+                                               const std::list<std::string>& bundlePaths);
+
     void clearPluginsLoadedCache();
 
     /// Unloads the OFX plug-ins, as the destructor does: deletes the plug-in cache, so that each loaded plug-in
@@ -289,6 +300,10 @@ private:
     /*Writes all plugins loaded and their descriptors to
        the OFX plugin cache. (called by the destructor) */
     void writeOFXCache();
+
+    /// the effect whose action runs on this thread has a plug-in that needs OpenGL upstream in its frame
+    /// (ParallelRenderArgs::upstreamNeedsOpenGL): multiThread() runs one thread function, on this thread (#1927, #2131)
+    bool callerUpstreamNeedsOpenGL() const;
 
     // get the virtuals for viewport size, pixel scale, background colour
     const std::string &getStringProperty(const std::string &name, int n) const OFX_EXCEPTION_SPEC OVERRIDE;

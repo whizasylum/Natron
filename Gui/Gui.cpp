@@ -80,26 +80,11 @@ get_icon(const std::string &name)
 
 Gui::Gui(const GuiAppInstancePtr& app,
          QWidget* parent)
-#ifndef __NATRON_WIN32__
     : QMainWindow(parent)
-#else
-    : DocumentWindow(parent)
-#endif
     , SerializableWindow()
     , _imp( new GuiPrivate(app, this) )
 
 {
-#ifdef __NATRON_WIN32
-    //Register file types
-    registerFileType(NATRON_PROJECT_FILE_MIME_TYPE, "Natron Project file", "." NATRON_PROJECT_FILE_EXT, 0, true);
-    std::map<std::string, std::string> formats;
-    appPTR->getCurrentSettings()->getFileFormatsForReadingAndReader(&formats);
-    for (std::map<std::string, std::string>::iterator it = formats.begin(); it != formats.end(); ++it) {
-        registerFileType(QString("image/") + QString( it->first.c_str() ), it->first.c_str(), QString(".") + QString( it->first.c_str() ), 0, true);
-    }
-    enableShellOpen();
-#endif
-
     QObject::connect( this, SIGNAL(doDialog(int,QString,QString,bool,StandardButtons,int)), this,
                       SLOT(onDoDialog(int,QString,QString,bool,StandardButtons,int)) );
     QObject::connect( this, SIGNAL(doDialogWithStopAskingCheckbox(int,QString,QString,bool,StandardButtons,int)), this,
@@ -289,10 +274,7 @@ Gui::abortProject(bool quitApp,
     }
     _imp->saveGuiGeometry();
 
-    _imp->setUndoRedoActions(0, 0);
-    ///Reset current undo/reso actions
-    _imp->_currentUndoAction = 0;
-    _imp->_currentRedoAction = 0;
+    _imp->setUndoRedoActions(0, 0); // also resets the current undo/redo actions
     if (quitApp) {
         if (app) {
             // quits once the event loop is back: this window is still alive after this call
@@ -825,7 +807,7 @@ Gui::openHelpDocumentation()
 {
     int serverPort = appPTR->getDocumentationServerPort();
 
-    QString localUrl = QString::fromUtf8("http://localhost:") + QString::number(serverPort);
+    QString localUrl = QString::fromUtf8("http://127.0.0.1:") + QString::number(serverPort);
 #ifdef NATRON_DOCUMENTATION_ONLINE
     int docSource = appPTR->getCurrentSettings()->getDocumentationSource();
     QString remoteUrl = QString::fromUtf8(NATRON_DOCUMENTATION_ONLINE);

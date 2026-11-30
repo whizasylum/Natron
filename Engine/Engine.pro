@@ -80,11 +80,11 @@ SOURCES += \
     DefaultShaders.cpp \
     DiskCacheNode.cpp \
     DocumentationGroups.cpp \
+    DocumentationServer.cpp \
     Dot.cpp \
     EffectInstance.cpp \
     EffectInstancePrivate.cpp \
     EffectInstanceRenderRoI.cpp \
-    ExistenceCheckThread.cpp \
     FileDownloader.cpp \
     FileSystemModel.cpp \
     FitCurve.cpp \
@@ -123,6 +123,7 @@ SOURCES += \
     MemoryInfo.cpp \
     NoOpBase.cpp \
     Node.cpp \
+    NodeBackdropSerialization.cpp \
     NodeDocumentation.cpp \
     NodeGroup.cpp \
     NodeGroupSerialization.cpp \
@@ -135,11 +136,6 @@ SOURCES += \
     Noise.cpp \
     NonKeyParams.cpp \
     NonKeyParamsSerialization.cpp \
-    OSGLContext.cpp \
-    OSGLContext_mac.cpp \
-    OSGLContext_wayland.cpp \
-    OSGLContext_win.cpp \
-    OSGLContext_x11.cpp \
     OfxClipInstance.cpp \
     OfxDrawSuiteGL.cpp \
     OfxEffectInstance.cpp \
@@ -238,12 +234,12 @@ HEADERS += \
     DefaultShaders.h \
     DiskCacheNode.h \
     DocumentationGroups.h \
+    DocumentationServer.h \
     DockablePanelI.h \
     Dot.h \
     EffectInstance.h \
     EffectInstancePrivate.h \
     EngineFwd.h \
-    ExistenceCheckThread.h \
     FeatherPoint.h \
     FileDownloader.h \
     FileSystemModel.h \
@@ -295,8 +291,10 @@ HEADERS += \
     Node.h \
     NodeGraphI.h \
     NodeGroup.h \
+    NodeBackdropSerialization.h \
     NodeGroupSerialization.h \
     NodeGuiI.h \
+    NodeGuiSerialization.h \
     NodeMetadata.h \
     NodePrivate.h \
     NodeSerialization.h \
@@ -304,10 +302,6 @@ HEADERS += \
     NoiseTables.h \
     NonKeyParams.h \
     NonKeyParamsSerialization.h \
-    OSGLContext.h \
-    OSGLContext_mac.h \
-    OSGLContext_win.h \
-    OSGLContext_x11.h \
     OfxClipInstance.h \
     OfxDrawSuiteGL.h \
     OfxEffectInstance.h \
@@ -329,6 +323,7 @@ HEADERS += \
     PrecompNode.h \
     ProcessHandler.h \
     Project.h \
+    ProjectGuiSerialization.h \
     ProjectPrivate.h \
     ProjectSerialization.h \
     PyAppInstance.h \
@@ -392,7 +387,6 @@ HEADERS += \
     UpdateViewerParams.h \
     Utils.h \
     Variant.h \
-    VariantSerialization.h \
     ViewIdx.h \
     ViewerInstance.h \
     ViewerInstancePrivate.h \
@@ -480,6 +474,7 @@ ENGINE_GENERATED_SOURCES = \
     stringnodecreationproperty_wrapper \
     stringparam_wrapper \
     stringparambase_wrapper \
+    strokeitem_wrapper \
     track_wrapper \
     tracker_wrapper \
     undogroup_wrapper \

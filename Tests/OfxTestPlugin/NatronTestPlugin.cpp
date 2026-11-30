@@ -42,14 +42,21 @@
 //     choosing a preset sets "presetA", "presetB" and "presetC" in a paramEditBegin/paramEditEnd block,
 //     and sets "preset" back to 0;
 //   - "uiOnly" has kOfxParamPropEvaluateOnChange=0, "noUndo" has kOfxParamPropCanUndo=0;
-//   - "double2DRanged" has a range (kOfxParamPropMin/Max 0 to 1) but no display range
-//     (Tests/OfxParamRange_Test.cpp).
+//   - "double2DRanged" sets a range (kOfxParamPropMin/Max 0 to 1) but no display range, which the range resets
+//     (Tests/OfxParamRange_Test.cpp);
+//   - "intRect", "intRect2", "doubleRect" and "doubleRect2" are Natron rectangles (kNatronOfxParamPropTypeRectangle):
+//     each one's "_position" and "_size" parameters are one 4-dimensional knob;
+//   - "matrix_row1", "matrix_row2" and "matrix_row3" are the rows of a Natron 3x3 matrix
+//     (kNatronOfxParamPropDoubleTypeMatrix3x3), one 9-dimensional knob "matrix" (Tests/OfxParamRange_Test.cpp).
 // - net.natron.test.Generator: a generator that fills its output with 0.5, with the pixel aspect ratio of
 //   its "par" parameter (it supports multiple clip PARs, so that it may set its output PAR, and "par" is a
 //   clip preferences slave parameter). If its "fps" parameter (also a slave parameter) is positive, it sets
 //   the output frame rate to it in getClipPreferences (kOfxImageEffectPropSetableFrameRate). If its "fail"
 //   parameter is true, kOfxImageEffectActionGetRegionOfDefinition and kOfxImageEffectActionRender return
 //   kOfxStatFailed, as a Read node whose file is missing does with "On missing frame: Error" (#1602).
+//   It counts its kOfxImageEffectActionGetRegionOfDefinition actions ("Generator.regionOfDefinition"), and that
+//   action also fails while the counter "Generator.failRoD" is set: a file that goes missing and comes back,
+//   without a parameter change (so the hashes stay the same).
 // - net.natron.test.MultiPAR: two inputs, Source and B, and kOfxImageEffectPropSupportsMultipleClipPARs.
 //   It records the pixel aspect ratio of each input clip and image, times 1000, in render.
 // - net.natron.test.ClipGetImage: asks for a small region of Source in getRegionsOfInterest; in render,
@@ -65,14 +72,31 @@
 // - net.natron.test.GPURenderFailed: supports OpenGL render, returns kOfxStatGPURenderFailed from the
 //   OpenGL render, and renders on the CPU otherwise. net.natron.test.GPUOnlyRenderFailed does the same,
 //   but sets kOfxImageEffectPropCPURenderSupported to "false".
-// - net.natron.test.Question: the "ask" and "askFromThread" push buttons post a kOfxMessageQuestion from
-//   kOfxActionInstanceChanged, on the calling thread or on a thread of the plug-in, and count the replies.
+// - net.natron.test.GLErrMemory and net.natron.test.GLOnlyErrMemory (#1945): the same, but return
+//   kOfxStatErrMemory from the OpenGL render.
+// - net.natron.test.GLTextureFailed and net.natron.test.GLOnlyTextureFailed (#1945): the same, with a region
+//   of definition of (0, 0, 8, 8), but they ask for the region (0, 0, kWideWidth, 1) of Source, more than
+//   any GL_MAX_TEXTURE_SIZE, so that an input that large can't be loaded into a texture; their OpenGL render
+//   loads the Source texture, ignores a failure, writes nothing and returns kOfxStatOK (a black frame).
+//   net.natron.test.GLTextureFailedInRender asks for an empty region of Source and loads that large region in
+//   the OpenGL render (with the bounds argument of clipLoadTexture), which Natron renders then. They count the
+//   clipLoadTexture calls that returned kOfxStatOK, kOfxStatErrMemory and kOfxStatFailed ("<id>.textureOK",
+//   "<id>.textureErrMemory", "<id>.textureFailed").
+//   The CPU renders of these plug-ins fill the output with 1.
+// - net.natron.test.Generator: its "wide" parameter sets its region of definition to (0, 0, kWideWidth, 1).
+// - net.natron.test.Question: the "ask", "askFromThread" and "askHost" push buttons post a kOfxMessageQuestion
+//   from kOfxActionInstanceChanged, on the calling thread, on a thread of the plug-in, or on the host (a NULL
+//   handle), and count the replies.
 //
-// The binary exports OfxSetHost (OFX 1.5), and counts its calls ("Binary.setHost"), whether it came
+// The binary counts the calls of OfxGetNumberOfPlugins and OfxGetPlugin ("Binary.getNumberOfPlugins",
+// "Binary.getPlugin"). It exports OfxSetHost (OFX 1.5), and counts its calls ("Binary.setHost"), whether it came
 // before OfxGetNumberOfPlugins ("Binary.setHostBeforeGetNumberOfPlugins") and the kOfxPropAPIVersion
 // of the host it gets ("Binary.setHostAPIVersion0", "Binary.setHostAPIVersion1"). ParamInteract
 // calls clipGetHandle() in kOfxImageEffectActionDescribeInContext, where it is not valid, and records
 // the status and whether the clip was set to NULL ("ParamInteract.describeClipGetHandle*").
+//
+// The plug-ins above count kOfxActionDialog ("<id>.dialog"), and those sent to a destroyed instance
+// ("<id>.dialogDead").
 //
 // The plug-ins above count kOfxActionLoad and kOfxActionUnload ("<id>.load", "<id>.unload"). If the
 // environment variable NATRON_TEST_PLUGIN_ACTION_LOG is set, they also append the lines "load <id>" and
@@ -93,9 +117,11 @@
 
 #include <ofxCore.h>
 #include <ofxImageEffect.h>
+#include <ofxDialog.h> // after ofxImageEffect.h, which declares OfxImageEffectHandle
 #include <ofxGPURender.h>
 #include <ofxInteract.h>
 #include <ofxMessage.h>
+#include <ofxNatron.h> // kNatronOfxParamPropTypeRectangle
 #include <ofxParam.h>
 #include <ofxParametricParam.h>
 #include <ofxProperty.h>
@@ -115,9 +141,17 @@
 #define kTimeBlurPluginIdentifier "net.natron.test.TimeBlur"
 #define kGPURenderFailedPluginIdentifier "net.natron.test.GPURenderFailed"
 #define kGPUOnlyRenderFailedPluginIdentifier "net.natron.test.GPUOnlyRenderFailed"
+#define kGLErrMemoryPluginIdentifier "net.natron.test.GLErrMemory"
+#define kGLOnlyErrMemoryPluginIdentifier "net.natron.test.GLOnlyErrMemory"
+#define kGLTextureFailedPluginIdentifier "net.natron.test.GLTextureFailed"
+#define kGLOnlyTextureFailedPluginIdentifier "net.natron.test.GLOnlyTextureFailed"
+#define kGLTextureFailedInRenderPluginIdentifier "net.natron.test.GLTextureFailedInRender"
 #define kQuestionPluginIdentifier "net.natron.test.Question"
 
 namespace {
+// wider than the GL_MAX_TEXTURE_SIZE of any OpenGL implementation (at most 32768 today)
+const int kWideWidth = 1 << 17;
+
 OfxHost* gHost = 0;
 const OfxPropertySuiteV1* gPropSuite = 0;
 const OfxImageEffectSuiteV1* gEffectSuite = 0;
@@ -294,6 +328,21 @@ commonAction(const char* action,
     if (std::strcmp(action, kOfxImageEffectActionRender) == 0) {
         // the tests don't look at the images
         incrementCounter(id + ".render");
+
+        return kOfxStatOK;
+    }
+    if (std::strcmp(action, kOfxImageEffectActionGetTimeDomain) == 0) {
+        // the default time domain: counted, to check that the host caches it
+        incrementCounter(id + ".getTimeDomain");
+
+        return kOfxStatReplyDefault;
+    }
+    if (std::strcmp(action, kOfxActionDialog) == 0) {
+        std::lock_guard<std::mutex> l(gMutex);
+        ++gCounters[id + ".dialog"];
+        if ( !gLiveEffects.count(effect) ) {
+            ++gCounters[id + ".dialogDead"];
+        }
 
         return kOfxStatOK;
     }
@@ -652,13 +701,32 @@ paramsDescribeInContext(OfxImageEffectHandle effect)
         return kOfxStatFailed;
     }
     gPropSuite->propSetInt(props, kOfxParamPropCanUndo, 0, 0);
-    // a range without a display range: the display range keeps its default, -DBL_MAX to DBL_MAX
+    // a range without a display range: setting the range resets the display range to it (ofxParam.h)
     if (paramsDefine(paramSet, kOfxParamTypeDouble2D, "double2DRanged", &props) != kOfxStatOK) {
         return kOfxStatFailed;
     }
     for (int i = 0; i < 2; ++i) {
         gPropSuite->propSetDouble(props, kOfxParamPropMin, i, 0.);
         gPropSuite->propSetDouble(props, kOfxParamPropMax, i, 1.);
+    }
+    const char* const rectTypes[][2] = {
+        { kOfxParamTypeInteger2D, "intRect" }, { kOfxParamTypeInteger2D, "intRect2" },
+        { kOfxParamTypeDouble2D, "doubleRect" }, { kOfxParamTypeDouble2D, "doubleRect2" }
+    };
+    for (const auto& rect : rectTypes) {
+        const char* const parts[] = { "_position", "_size" };
+        for (int i = 0; i < 2; ++i) {
+            if (paramsDefine(paramSet, rect[0], std::string(rect[1]) + parts[i], &props) != kOfxStatOK) {
+                return kOfxStatFailed;
+            }
+            gPropSuite->propSetInt(props, kNatronOfxParamPropTypeRectangle, 0, i + 1);
+        }
+    }
+    for (int i = 1; i <= 3; ++i) {
+        if (paramsDefine(paramSet, kOfxParamTypeDouble3D, "matrix_row" + std::to_string(i), &props) != kOfxStatOK) {
+            return kOfxStatFailed;
+        }
+        gPropSuite->propSetInt(props, kNatronOfxParamPropDoubleTypeMatrix3x3, 0, i);
     }
 
     return kOfxStatOK;
@@ -985,8 +1053,22 @@ generatorPluginMain(const char* action,
         if (gParamSuite->paramDefine(paramSet, kOfxParamTypeBoolean, "fail", &props) != kOfxStatOK) {
             return kOfxStatFailed;
         }
+        if (gParamSuite->paramDefine(paramSet, kOfxParamTypeBoolean, "wide", &props) != kOfxStatOK) {
+            return kOfxStatFailed;
+        }
 
         return kOfxStatOK;
+    }
+    if (std::strcmp(action, kOfxImageEffectActionGetRegionOfDefinition) == 0) {
+        bool failRoD;
+        {
+            std::lock_guard<std::mutex> l(gMutex);
+            ++gCounters["Generator.regionOfDefinition"];
+            failRoD = gCounters["Generator.failRoD"] != 0;
+        }
+        if (failRoD) {
+            return kOfxStatFailed;
+        }
     }
     if ( (std::strcmp(action, kOfxImageEffectActionGetRegionOfDefinition) == 0) ||
          (std::strcmp(action, kOfxImageEffectActionRender) == 0) ) {
@@ -997,6 +1079,19 @@ generatorPluginMain(const char* action,
         }
         if (fail) {
             return kOfxStatFailed;
+        }
+    }
+    if (std::strcmp(action, kOfxImageEffectActionGetRegionOfDefinition) == 0) {
+        int wide = 0;
+        OfxParamHandle param = getParam(effect, "wide");
+        if (param) {
+            gParamSuite->paramGetValue(param, &wide);
+        }
+        if (wide) {
+            const OfxRectD rod = { 0., 0., (double)kWideWidth, 1. };
+            gPropSuite->propSetDoubleN(outArgs, kOfxImageEffectPropRegionOfDefinition, 4, &rod.x1);
+
+            return kOfxStatOK;
         }
     }
     if (std::strcmp(action, kOfxImageEffectActionGetClipPreferences) == 0) {
@@ -1410,15 +1505,28 @@ timeBlurPluginMain(const char* action,
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-// net.natron.test.GPURenderFailed
+// net.natron.test.GPURenderFailed and the other OpenGL render failures
+
+enum GLFailureEnum
+{
+    eGLFailureGPURenderFailed, // the OpenGL render returns kOfxStatGPURenderFailed
+    eGLFailureErrMemory, // the OpenGL render returns kOfxStatErrMemory
+    eGLFailureTexture, // the Source texture (asked for in getRegionsOfInterest) is too large
+    eGLFailureTextureInRender, // the Source texture (asked for in the OpenGL render) is too large
+};
 
 OfxStatus
 gpuRenderFailedMain(const char* action,
                     OfxImageEffectHandle effect,
                     OfxPropertySetHandle inArgs,
+                    OfxPropertySetHandle outArgs,
                     const std::string& id,
-                    bool cpuRenderSupported)
+                    bool cpuRenderSupported,
+                    GLFailureEnum failure)
 {
+    const bool textureFailure = (failure == eGLFailureTexture) || (failure == eGLFailureTextureInRender);
+    const OfxRectD wideRegion = { 0., 0., (double)kWideWidth, 1. };
+
     if (std::strcmp(action, kOfxActionDescribe) == 0) {
         OfxStatus stat = describe(effect, (id + "Test").c_str(), kOfxImageEffectRenderFullySafe, false);
         if (stat != kOfxStatOK) {
@@ -1434,14 +1542,61 @@ gpuRenderFailedMain(const char* action,
     if (std::strcmp(action, kOfxImageEffectActionDescribeInContext) == 0) {
         return defineClips(effect);
     }
+    if ( textureFailure && (std::strcmp(action, kOfxImageEffectActionGetRegionOfDefinition) == 0) ) {
+        // small enough for an output texture
+        const OfxRectD rod = { 0., 0., 8., 8. };
+        gPropSuite->propSetDoubleN(outArgs, kOfxImageEffectPropRegionOfDefinition, 4, &rod.x1);
+
+        return kOfxStatOK;
+    }
+    if ( textureFailure && (std::strcmp(action, kOfxImageEffectActionGetRegionsOfInterest) == 0) ) {
+        // GLTextureFailedInRender: nothing, so that Natron renders the input in the render action (it would give
+        // the input image it rendered before, whatever the bounds)
+        const OfxRectD empty = { 0., 0., 0., 0. };
+        gPropSuite->propSetDoubleN(outArgs, "OfxImageClipPropRoI_" kOfxImageEffectSimpleSourceClipName, 4,
+                                   failure == eGLFailureTexture ? &wideRegion.x1 : &empty.x1);
+
+        return kOfxStatOK;
+    }
     if (std::strcmp(action, kOfxImageEffectActionRender) == 0) {
         int openGLEnabled = 0;
         if ( (gPropSuite->propGetInt(inArgs, kOfxImageEffectPropOpenGLEnabled, 0, &openGLEnabled) == kOfxStatOK) &&
              openGLEnabled ) {
             incrementCounter(id + ".glRenders");
+            switch (failure) {
+            case eGLFailureGPURenderFailed:
+                // "the host should retry the render with OpenGL rendering disabled" (ofxGPURender.h)
+                return kOfxStatGPURenderFailed;
+            case eGLFailureErrMemory:
+                // "The plug-in should abort the GL render and return kOfxStatErrMemory, after which the host can
+                // decide to retry the operation with CPU based processing" (ofxGPURender.h, clipLoadTexture)
+                return kOfxStatErrMemory;
+            case eGLFailureTexture:
+            case eGLFailureTextureInRender: {
+                const OfxImageEffectOpenGLRenderSuiteV1* glSuite =
+                    (const OfxImageEffectOpenGLRenderSuiteV1*)gHost->fetchSuite(gHost->host, kOfxOpenGLRenderSuite, 1);
+                OfxImageClipHandle source = getClip(effect, kOfxImageEffectSimpleSourceClipName);
+                OfxTime time = 0.;
+                gPropSuite->propGetDouble(inArgs, kOfxPropTime, 0, &time);
+                OfxPropertySetHandle texture = 0;
+                const OfxStatus stat = (glSuite && source) ?
+                                       glSuite->clipLoadTexture(source, time, 0,
+                                                                failure == eGLFailureTextureInRender ? &wideRegion : 0,
+                                                                &texture) :
+                                       kOfxStatFailed;
+                if (stat == kOfxStatOK) {
+                    incrementCounter(id + ".textureOK");
+                    glSuite->clipFreeTexture(texture);
+                } else if (stat == kOfxStatErrMemory) {
+                    incrementCounter(id + ".textureErrMemory");
+                } else if (stat == kOfxStatFailed) {
+                    incrementCounter(id + ".textureFailed");
+                }
 
-            // "the host should retry the render with OpenGL rendering disabled" (ofxGPURender.h)
-            return kOfxStatGPURenderFailed;
+                // a plug-in that goes on without its input: a black frame
+                return kOfxStatOK;
+            }
+            }
         }
         incrementCounter(id + ".cpuRenders");
 
@@ -1451,22 +1606,35 @@ gpuRenderFailedMain(const char* action,
     return commonAction(action, effect, id);
 }
 
-OfxStatus
-gpuRenderFailedPluginMain(const char* action,
-                          const void* handle,
-                          OfxPropertySetHandle inArgs,
-                          OfxPropertySetHandle /*outArgs*/)
+struct GPUFailurePlugin
 {
-    return gpuRenderFailedMain(action, (OfxImageEffectHandle)handle, inArgs, "GPURenderFailed", true);
-}
+    const char* identifier;
+    const char* id; // the prefix of its counters
+    bool cpuRenderSupported;
+    GLFailureEnum failure;
+};
 
+const GPUFailurePlugin kGPUFailurePlugins[] = {
+    { kGPURenderFailedPluginIdentifier, "GPURenderFailed", true, eGLFailureGPURenderFailed },
+    { kGPUOnlyRenderFailedPluginIdentifier, "GPUOnlyRenderFailed", false, eGLFailureGPURenderFailed },
+    { kGLErrMemoryPluginIdentifier, "GLErrMemory", true, eGLFailureErrMemory },
+    { kGLOnlyErrMemoryPluginIdentifier, "GLOnlyErrMemory", false, eGLFailureErrMemory },
+    { kGLTextureFailedPluginIdentifier, "GLTextureFailed", true, eGLFailureTexture },
+    { kGLOnlyTextureFailedPluginIdentifier, "GLOnlyTextureFailed", false, eGLFailureTexture },
+    { kGLTextureFailedInRenderPluginIdentifier, "GLTextureFailedInRender", true, eGLFailureTextureInRender },
+};
+
+// the main entry of kGPUFailurePlugins[index] (gPlugins lists them with the identifier of the same index)
+template <int index>
 OfxStatus
-gpuOnlyRenderFailedPluginMain(const char* action,
-                              const void* handle,
-                              OfxPropertySetHandle inArgs,
-                              OfxPropertySetHandle /*outArgs*/)
+gpuFailurePluginMain(const char* action,
+                     const void* handle,
+                     OfxPropertySetHandle inArgs,
+                     OfxPropertySetHandle outArgs)
 {
-    return gpuRenderFailedMain(action, (OfxImageEffectHandle)handle, inArgs, "GPUOnlyRenderFailed", false);
+    const GPUFailurePlugin& plugin = kGPUFailurePlugins[index];
+
+    return gpuRenderFailedMain(action, (OfxImageEffectHandle)handle, inArgs, outArgs, plugin.id, plugin.cpuRenderSupported, plugin.failure);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1499,7 +1667,8 @@ questionPluginMain(const char* action,
         OfxPropertySetHandle props;
         if ( !paramSet ||
              (gParamSuite->paramDefine(paramSet, kOfxParamTypePushButton, "ask", &props) != kOfxStatOK) ||
-             (gParamSuite->paramDefine(paramSet, kOfxParamTypePushButton, "askFromThread", &props) != kOfxStatOK) ) {
+             (gParamSuite->paramDefine(paramSet, kOfxParamTypePushButton, "askFromThread", &props) != kOfxStatOK) ||
+             (gParamSuite->paramDefine(paramSet, kOfxParamTypePushButton, "askHost", &props) != kOfxStatOK) ) {
             return kOfxStatFailed;
         }
 
@@ -1516,6 +1685,9 @@ questionPluginMain(const char* action,
             });
             thread.join();
             recordReply("askFromThread", stat);
+        } else if (name == "askHost") {
+            // a NULL handle: the message is posted on the host (OfxHost::vmessage())
+            recordReply( "askHost", gMessageSuite->message(NULL, kOfxMessageQuestion, "", "Do you really want to (host)?") );
         }
 
         return kOfxStatOK;
@@ -1541,8 +1713,13 @@ OfxPlugin gPlugins[] = {
     { kOfxImageEffectPluginApi, 1, kSequentialPluginIdentifier, 1, 0, setHost, sequentialPluginMain },
     { kOfxImageEffectPluginApi, 1, kSequentialStatusPluginIdentifier, 1, 0, setHost, sequentialStatusPluginMain },
     { kOfxImageEffectPluginApi, 1, kTimeBlurPluginIdentifier, 1, 0, setHost, timeBlurPluginMain },
-    { kOfxImageEffectPluginApi, 1, kGPURenderFailedPluginIdentifier, 1, 0, setHost, gpuRenderFailedPluginMain },
-    { kOfxImageEffectPluginApi, 1, kGPUOnlyRenderFailedPluginIdentifier, 1, 0, setHost, gpuOnlyRenderFailedPluginMain },
+    { kOfxImageEffectPluginApi, 1, kGPUFailurePlugins[0].identifier, 1, 0, setHost, gpuFailurePluginMain<0> },
+    { kOfxImageEffectPluginApi, 1, kGPUFailurePlugins[1].identifier, 1, 0, setHost, gpuFailurePluginMain<1> },
+    { kOfxImageEffectPluginApi, 1, kGPUFailurePlugins[2].identifier, 1, 0, setHost, gpuFailurePluginMain<2> },
+    { kOfxImageEffectPluginApi, 1, kGPUFailurePlugins[3].identifier, 1, 0, setHost, gpuFailurePluginMain<3> },
+    { kOfxImageEffectPluginApi, 1, kGPUFailurePlugins[4].identifier, 1, 0, setHost, gpuFailurePluginMain<4> },
+    { kOfxImageEffectPluginApi, 1, kGPUFailurePlugins[5].identifier, 1, 0, setHost, gpuFailurePluginMain<5> },
+    { kOfxImageEffectPluginApi, 1, kGPUFailurePlugins[6].identifier, 1, 0, setHost, gpuFailurePluginMain<6> },
     { kOfxImageEffectPluginApi, 1, kQuestionPluginIdentifier, 1, 0, setHost, questionPluginMain },
 };
 } // anonymous namespace
@@ -1560,6 +1737,35 @@ natronTestIncrementCounter(const std::string& name,
                            int delta)
 {
     incrementCounter(name, delta);
+}
+
+int
+natronTestGetCounter(const std::string& name)
+{
+    std::lock_guard<std::mutex> l(gMutex);
+    std::map<std::string, int>::const_iterator found = gCounters.find(name);
+
+    return found == gCounters.end() ? 0 : found->second;
+}
+
+void
+natronTestSetCounter(const std::string& name,
+                     int value)
+{
+    setCounter(name, value);
+}
+
+int
+natronTestExchangeCounter(const std::string& name,
+                          int value)
+{
+    std::lock_guard<std::mutex> l(gMutex);
+    int& counter = gCounters[name];
+    const int previous = counter;
+
+    counter = value;
+
+    return previous;
 }
 
 extern "C" {
@@ -1601,6 +1807,8 @@ OfxGetNumberOfPlugins(void)
 OfxExport OfxPlugin*
 OfxGetPlugin(int nth)
 {
+    incrementCounter("Binary.getPlugin");
+
     const int nOwn = (int)( sizeof(gPlugins) / sizeof(gPlugins[0]) );
 
     // (not OfxGetNumberOfPlugins(), which counts its calls)
@@ -1614,10 +1822,7 @@ OfxGetPlugin(int nth)
 OfxExport int
 NatronTestPluginGetCounter(const char* name)
 {
-    std::lock_guard<std::mutex> l(gMutex);
-    std::map<std::string, int>::const_iterator found = gCounters.find(name);
-
-    return found == gCounters.end() ? 0 : found->second;
+    return natronTestGetCounter(name);
 }
 // For the tests (Tests/OfxTestPlugin.h): set a counter, e.g. to reset a maximum.
 OfxExport void NatronTestPluginSetCounter(const char* name, int value);

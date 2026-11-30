@@ -30,6 +30,7 @@
 
 #include <list>
 #include <bitset>
+#include <new> // std::bad_alloc
 
 #include "Global/GlobalDefines.h"
 #include "Global/KeySymbols.h"
@@ -107,6 +108,21 @@
 #define kReaderParamNameOriginalFrameRange "originalFrameRange"
 
 NATRON_NAMESPACE_ENTER
+
+/**
+ * @brief An input of an OpenGL render couldn't be given to it (#1945): the base of GPURenderWouldWait
+ * (EffectInstanceRenderRoI.cpp, #1998). It is a std::bad_alloc, which HostSupport's clipLoadTexture returns as
+ * kOfxStatErrMemory; renderRoI() catches it to render the frame again without OpenGL.
+ **/
+class OpenGLTextureAllocationError
+    : public std::bad_alloc
+{
+public:
+    virtual const char* what() const noexcept OVERRIDE
+    {
+        return "the OpenGL texture could not be allocated";
+    }
+};
 
 /**
  * @brief This is the base class for visual effects.
@@ -594,33 +610,17 @@ public:
 
     void getImageFromCacheAndConvertIfNeeded(bool useCache,
                                              StorageModeEnum storage,
-                                             StorageModeEnum returnStorage,
                                              const ImageKey & key,
                                              unsigned int mipmapLevel,
                                              const RectI* boundsParam,
                                              const RectD* rodParam,
-                                             const RectI& roi,
                                              ImageBitDepthEnum bitdepth,
                                              const ImagePlaneDesc & components,
                                              const EffectInstance::InputImagesMap & inputImages,
                                              const RenderStatsPtr & stats,
-                                             const OSGLContextAttacherPtr& glContextAttacher,
                                              ImagePtr* image,
                                              bool lookupPersistentCache = true); //< if false, only look in inputImages
 
-    /**
-     * @brief Converts the given OpenGL texture to a RAM-stored image. The resulting image will be cached.
-     * This function is SLOW as it makes use of glReadPixels.
-     * The OpenGL context should have been made current prior to calling this function.
-     **/
-    ImagePtr convertOpenGLTextureToCachedRAMImage(const ImagePtr& image);
-
-    /**
-     * @brief Converts the given RAM-stored image to an OpenGL texture.
-     * THe resulting texture will not be cached and will destroyed when the shared pointer is released.
-     * The OpenGL context should have been made current prior to calling this function.
-     **/
-    ImagePtr convertRAMImageToOpenGLTexture(const ImagePtr& image);
 
 
     /**
@@ -675,7 +675,7 @@ public:
                                   const NodePtr & treeRoot,
                                   int visitsCount,
                                   const NodeFrameRequestPtr & nodeRequest,
-                                  const OSGLContextPtr& glContext,
+                                  const OpenGLFrameLease* glLease,
                                   int textureIndex,
                                   const TimeLine* timeline,
                                   bool isAnalysis,
@@ -691,10 +691,9 @@ public:
 
     void setNodeRequestThreadLocal(const NodeFrameRequestPtr & nodeRequest);
 
-    void setParallelRenderArgsTLS(const ParallelRenderArgsPtr & args);
-
     /**
-     *@returns whether the effect was flagged with canSetValue = true or false
+     * @brief Removes the render args that the last setParallelRenderArgsTLS() call set on this thread (and those of
+     * the RotoPaint nodes they list).
      **/
     void invalidateParallelRenderArgsTLS();
 
@@ -891,7 +890,26 @@ public:
 
     bool getThreadLocalRegionsOfInterests(RoIMap & roiMap) const;
 
-    OSGLContextPtr getThreadLocalOpenGLContext() const;
+    /// the OpenGL context of the frame render on this thread (ParallelRenderArgs::openGLLease), nullptr if none
+    const OpenGLFrameLease* getThreadLocalOpenGLFrameLease() const;
+
+    /**
+     * @brief Called on the thread of an OpenGL render action when an input could not be loaded into an OpenGL
+     * texture (clipLoadTexture failed with kOfxStatErrMemory): the frame is then rendered again without OpenGL,
+     * whatever the action returns (#1945).
+     **/
+    void setThreadLocalOpenGLInputTextureFailed();
+
+    /**
+     * @brief True if this thread renders upstream of a GPU render action whose input could not be rendered without
+     * waiting for another render (#1998, see GPURenderAction in EffectInstanceRenderRoI.cpp): the failures of the
+     * renders on the way are not theirs (no persistent message), and the GPU effect renders again on the CPU.
+     **/
+    static bool isUpstreamOfRefusedGPUWait();
+
+    /// The calling thread holds a render lock (the lock of a node or of an Unsafe plug-in, see RenderLock in
+    /// EffectInstanceRenderRoI.cpp): it must not wait for a GPU context (OpenGLFrameLease)
+    static bool isRenderLockHeldByThisThread();
 
     void getThreadLocalInputImages(InputImagesMap* images) const;
 
@@ -904,6 +922,15 @@ public:
     {
         return false;
     }
+
+    // the result of getComponentsNeededAndProduced()
+    enum ComponentsNeededStatusEnum
+    {
+        eComponentsNeededStatusOK, // the outputs are set, and may be cached
+        eComponentsNeededStatusDefault, // the outputs are the defaults (an OFX plug-in returned kOfxStatFailed): not cached
+        eComponentsNeededStatusFailed, // the effect failed: the outputs are left as they were
+        eComponentsNeededStatusOutOfMemory // the same, because the effect ran out of memory (kOfxStatErrMemory)
+    };
 
     enum PassThroughEnum
     {
@@ -934,35 +961,6 @@ public:
         return eViewInvarianceAllViewsVariant;
     }
 
-    class OpenGLContextEffectData
-    {
-        // True if we did not unlock the context mutex in attachOpenGLContext()
-        bool hasTakenLock;
-
-public:
-
-        OpenGLContextEffectData()
-            : hasTakenLock(false)
-        {
-        }
-
-        void setHasTakenLock(bool b)
-        {
-            hasTakenLock = b;
-        }
-
-        bool getHasTakenLock() const
-        {
-            return hasTakenLock;
-        }
-
-        virtual ~OpenGLContextEffectData()
-        {
-        }
-    };
-
-    typedef std::shared_ptr<OpenGLContextEffectData> OpenGLContextEffectDataPtr;
-    typedef std::map<OSGLContextWPtr, OpenGLContextEffectDataPtr, std::owner_less<OSGLContextWPtr>> OpenGLContextEffectsMap;
 
 
     struct RenderActionArgs
@@ -979,7 +977,7 @@ public:
         bool byPassCache;
         bool draftMode;
         bool useOpenGL;
-        EffectInstance::OpenGLContextEffectDataPtr glContextData;
+        void* glContextData; ///< the plug-in's kNatronOfxImageEffectPropOpenGLContextData on this context, if any
         std::bitset<4> processChannels;
     };
 
@@ -1487,7 +1485,7 @@ public:
         std::map<int, ImagePremultiplicationEnum> inputPremult;
         ImagePremultiplicationEnum outputPremult;
         bool useOpenGL;
-        EffectInstance::OpenGLContextEffectDataPtr glContextData;
+        void* glContextData; ///< see RenderActionArgs::glContextData
 
         ImagePlanesToRender()
             : rectsToRender()
@@ -1495,7 +1493,7 @@ public:
             , inputPremult()
             , outputPremult(eImagePremultiplicationPremultiplied)
             , useOpenGL(false)
-            , glContextData()
+            , glContextData(nullptr)
         {
         }
     };
@@ -1611,7 +1609,7 @@ public:
                                            bool /*draftMode*/,
                                            ViewIdx /*view*/,
                                            bool /*isOpenGLRender*/,
-                                           const EffectInstance::OpenGLContextEffectDataPtr& /*glContextData*/)
+                                           void* /*glContextData*/)
     {
         return eStatusOK;
     }
@@ -1626,7 +1624,7 @@ public:
                                          bool /*draftMode*/,
                                          ViewIdx /*view*/,
                                          bool /*isOpenGLRender*/,
-                                         const EffectInstance::OpenGLContextEffectDataPtr& /*glContextData*/)
+                                         void* /*glContextData*/)
     {
         return eStatusOK;
     }
@@ -1664,14 +1662,14 @@ public:
                                           bool draftMode,
                                           ViewIdx view,
                                           bool isOpenGLRender,
-                                          const EffectInstance::OpenGLContextEffectDataPtr& glContextData);
+                                          void* glContextData);
     StatusEnum endSequenceRender_public(double first, double last,
                                         double step, bool interactive, const RenderScale & scale,
                                         bool isSequentialRender, bool isRenderResponseToUserInteraction,
                                         bool draftMode,
                                         ViewIdx view,
                                         bool isOpenGLRender,
-                                        const EffectInstance::OpenGLContextEffectDataPtr& glContextData);
+                                        void* glContextData);
 
     virtual bool canHandleRenderScaleForOverlays() const { return true; }
 
@@ -1805,19 +1803,19 @@ public:
                               bool isSlave) OVERRIDE FINAL;
 
     /**
-     * @brief This function calls the implementation specific attachOpenGLContext()
+     * @brief The OpenGL contexts this effect is attached to (kOfxActionOpenGLContextAttached), and its context data:
+     * HostSupport's Attachment of the OFX instance, nullptr for an effect that doesn't render with OpenGL.
      **/
-    StatusEnum attachOpenGLContext_public(const OSGLContextPtr& glContext, EffectInstance::OpenGLContextEffectDataPtr* data);
+    virtual OFX::Host::OpenGL::Attachment* getOpenGLAttachment() { return nullptr; }
+
+    /// the OpenGL context the effect is attached to (its first one), nullptr if none; doesn't create the attachment
+    virtual const OFX::Host::OpenGL::Context* getAttachedOpenGLContext() const { return nullptr; }
 
     /**
-     * @brief This function calls the implementation specific dettachOpenGLContext()
+     * @brief Sends kOfxActionOpenGLContextDetached on the contexts the effect is attached to (when the effect is
+     * deactivated). Called on a thread that holds no OpenGL context.
      **/
-    StatusEnum dettachOpenGLContext_public(const OSGLContextPtr& glContext, const EffectInstance::OpenGLContextEffectDataPtr& data);
-
-    /**
-     * @brief Called for plug-ins that support concurrent OpenGL renders when the effect is about to be destroyed to release all contexts data.
-     **/
-    void dettachAllOpenGLContexts();
+    virtual void dettachAllOpenGLContexts() {}
 
     /**
      * @brief Must return whether the plug-in handles concurrent OpenGL renders or not.
@@ -1825,8 +1823,13 @@ public:
      **/
     virtual bool supportsConcurrentOpenGLRenders() const { return true; }
 
+    /// the plug-in gave context data (kNatronOfxImageEffectPropOpenGLContextData): it renders on several contexts at once
+    virtual void setSupportsConcurrentOpenGLRenders() {}
 
-    void clearRenderInstances();
+
+    /// destroys the render clones; with deferOpenGLDetach, those attached to an OpenGL context are detached later, by
+    /// a render thread (GPUContextPool::deferDetach()), else now (before the effect is destroyed)
+    void clearRenderInstances(bool deferOpenGLDetach = true);
 
 protected:
 
@@ -1835,6 +1838,8 @@ protected:
      * @brief Plug-ins that are flagged eRenderSafetyInstanceSafe or lower can implement this function to make a copy
      * of the effect that will be used to render. The copy should be as fast as possible, meaning any clip or parameter should
      * share pointers (since internally these classes are thread-safe) and ensure that any private data member is copied.
+     * The clones are kept for the next renders; if they share state that the subclass owns, its destructor must call
+     * clearRenderInstances() first: ~EffectInstance() destroys them too late (#1801).
      **/
     virtual EffectInstancePtr createRenderClone() { return EffectInstancePtr(); }
 
@@ -1854,50 +1859,31 @@ protected:
 
 private:
 
-    EffectInstancePtr getOrCreateRenderInstance();
+    /// an instance to render with: the main one if it isn't rendering, else a render clone; for an OpenGL render on
+    /// glContext, one that isn't attached to another context if there is one
+    EffectInstancePtr getOrCreateRenderInstance(const OFX::Host::OpenGL::Context* glContext = nullptr);
 
 
     void releaseRenderInstance(const EffectInstancePtr& instance);
 
-    /**
-     * @brief This function must initialize all OpenGL context related data such as shaders, LUTs, etc...
-     * This function will be called once per context. The function dettachOpenGLContext() will be called
-     * on the value returned by this function to deinitialize all context related data.
-     *
-     * If the function supportsConcurrentOpenGLRenders() returns false, each call to attachOpenGLContext must be followed by
-     * a call to dettachOpenGLContext before attaching a DIFFERENT context, meaning the plug-in thread-safety is instance safe at most.
-     *
-     * Possible return status code:
-     * eStatusOK , the action was trapped and all was well
-     * eStatusReplyDefault , the action was ignored, but all was well anyway
-     * eStatusOutOfMemory , in which case this may be called again after a memory purge
-     * eStatusFailed , something went wrong, but no error code appropriate, the plugin should to post a message if possible and the host should not attempt to run the plugin in OpenGL render mode.
-     **/
-    virtual StatusEnum attachOpenGLContext(EffectInstance::OpenGLContextEffectDataPtr* /*data*/) { return eStatusReplyDefault; }
-
-    /**
-     * @brief This function must free all OpenGL context related data that were allocated previously in a call to attachOpenGLContext().
-     * Possible return status code:
-     * eStatusOK , the action was trapped and all was well
-     * eStatusReplyDefault , the action was ignored, but all was well anyway
-     * eStatusOutOfMemory , in which case this may be called again after a memory purge
-     * eStatusFailed , something went wrong, but no error code appropriate, the plugin should to post a message if possible and the host should not attempt to run the plugin in OpenGL render mode.
-     **/
-    virtual StatusEnum dettachOpenGLContext(const OpenGLContextEffectDataPtr& /*data*/) { return eStatusReplyDefault; }
 
 
 
 public:
 
-    void getComponentsNeededAndProduced_public(U64 hash,
-                                               double time, ViewIdx view,
-                                               EffectInstance::ComponentsNeededMap* comps,
-                                               std::list<ImagePlaneDesc>* passThroughPlanes,
-                                               bool* processAllRequested,
-                                               double* passThroughTime,
-                                               int* passThroughView,
-                                               std::bitset<4> *processChannels,
-                                               int* passThroughInput);
+    // eStatusFailed (eStatusOutOfMemory if it ran out of memory) if the getClipComponents action of a
+    // multi-planar effect failed: the outputs are then left as they were, and nothing is cached. A result
+    // that isn't eComponentsNeededStatusOK isn't cached either (#2063). This eStatusOutOfMemory is not the
+    // "render again on the CPU" status of render(): a caller must not return it from render().
+    StatusEnum getComponentsNeededAndProduced_public(U64 hash,
+                                                     double time, ViewIdx view,
+                                                     EffectInstance::ComponentsNeededMap* comps,
+                                                     std::list<ImagePlaneDesc>* passThroughPlanes,
+                                                     bool* processAllRequested,
+                                                     double* passThroughTime,
+                                                     int* passThroughView,
+                                                     std::bitset<4> *processChannels,
+                                                     int* passThroughInput) WARN_UNUSED_RETURN;
 
 
     void getAvailableLayers(double time, ViewIdx view, int inputNb, std::list<ImagePlaneDesc>* availableLayers) ;
@@ -1954,6 +1940,8 @@ public:
         double firstFrame, lastFrame;
         InputMatrixMapPtr transformRedirections;
         bool isDoingOpenGLRender;
+        // an input could not be loaded into an OpenGL texture during the OpenGL render action (#1945)
+        bool openGLInputTextureFailed;
 
         RenderArgs();
 
@@ -2074,12 +2062,14 @@ protected:
      * @brief Returns a map of the components produced by this effect and the components needed by the inputs of this effect.
      * The output is mapped against -1. For all components not produced and if this effect is passthrough, it should use the
      * passThroughInput to fetch the components needed.
+     * Returns eComponentsNeededStatusFailed or eComponentsNeededStatusOutOfMemory if the effect failed to give
+     * them, and then leaves the outputs as they were.
      **/
-    virtual void getComponentsNeededAndProduced(double time, ViewIdx view,
-                                                EffectInstance::ComponentsNeededMap* comps,
-                                                double* passThroughTime,
-                                                int* passThroughView,
-                                                int* passThroughInput);
+    virtual ComponentsNeededStatusEnum getComponentsNeededAndProduced(double time, ViewIdx view,
+                                                                      EffectInstance::ComponentsNeededMap* comps,
+                                                                      double* passThroughTime,
+                                                                      int* passThroughView,
+                                                                      int* passThroughInput) WARN_UNUSED_RETURN;
 
 
     virtual void setInteractColourPicker(const OfxRGBAColourD& /*color*/, bool /*setColor*/, bool /*hasColor*/)

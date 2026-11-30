@@ -747,7 +747,7 @@ RotoPaint::initializeKnobs()
     {
         KnobButtonPtr tool = AppManager::createKnob<KnobButton>( this, tr(kRotoUIParamRemovePointsToolButtonActionLabel) );
         tool->setName(kRotoUIParamRemovePointsToolButtonAction);
-        tool->setHintToolTip( tr(kRotoUIParamRemovePointsToolButtonAction) );
+        tool->setHintToolTip( tr(kRotoUIParamRemovePointsToolButtonActionHint) );
         tool->setCheckable(true);
         tool->setDefaultValue(false);
         tool->setSecretByDefault(true);
@@ -798,7 +798,7 @@ RotoPaint::initializeKnobs()
     }
 
     {
-        KnobButtonPtr tool = AppManager::createKnob<KnobButton>( this, tr(kRotoUIParamRemoveFeatherToolButtonAction) );
+        KnobButtonPtr tool = AppManager::createKnob<KnobButton>( this, tr(kRotoUIParamRemoveFeatherToolButtonActionLabel) );
         tool->setName(kRotoUIParamRemoveFeatherToolButtonAction);
         tool->setHintToolTip( tr(kRotoUIParamRemoveFeatherToolButtonActionHint) );
         tool->setCheckable(true);
@@ -868,7 +868,7 @@ RotoPaint::initializeKnobs()
     {
         KnobButtonPtr tool = AppManager::createKnob<KnobButton>( this, tr(kRotoUIParamPencilToolButtonActionLabel) );
         tool->setName(kRotoUIParamPencilToolButtonAction);
-        tool->setHintToolTip( tr(kRotoUIParamPencilToolButtonAction) );
+        tool->setHintToolTip( tr(kRotoUIParamPencilToolButtonActionHint) );
         tool->setCheckable(true);
         tool->setDefaultValue(false);
         tool->setSecretByDefault(true);
@@ -907,7 +907,7 @@ RotoPaint::initializeKnobs()
             _imp->ui->cloneAction = tool;
         }
         {
-            KnobButtonPtr tool = AppManager::createKnob<KnobButton>( this, tr(kRotoUIParamRevealToolButtonAction) );
+            KnobButtonPtr tool = AppManager::createKnob<KnobButton>( this, tr(kRotoUIParamRevealToolButtonActionLabel) );
             tool->setName(kRotoUIParamRevealToolButtonAction);
             tool->setHintToolTip( tr(kRotoUIParamRevealToolButtonActionHint) );
             tool->setCheckable(true);
@@ -1211,6 +1211,12 @@ RotoPaint::knobChanged(KnobI* k,
         ctx->onRippleEditChanged( _imp->ui->rippleEditEnabledButton.lock()->getValue() );
     } else if ( k == _imp->ui->colorWheelButton.lock().get() ) {
         _imp->ui->onBreakMultiStrokeTriggered();
+    } else if ( k == _imp->ui->multiStrokeEnabled.lock().get() ) {
+        // a stroke already in the hierarchy must not be painted again as a new item
+        _imp->ui->onBreakMultiStrokeTriggered();
+    } else if ( k == _imp->ui->sourceTypeChoice.lock().get() ) {
+        // the source of a stroke can't change while it is painted, and a foreground source needs a new stroke
+        _imp->ui->onBreakMultiStrokeTriggered();
     } else if ( k == _imp->ui->pressureOpacityButton.lock().get() ) {
         _imp->ui->onBreakMultiStrokeTriggered();
     } else if ( k == _imp->ui->pressureSizeButton.lock().get() ) {
@@ -1399,7 +1405,9 @@ RotoPaint::getRegionOfDefinition(U64 hash,
     getNode()->getRotoContext()->getMaskRegionOfDefinition(time, view, &maskRod);
     if ( rod->isNull() ) {
         *rod = maskRod;
-    } else {
+    } else if ( !maskRod.isNull() ) {
+        // Without shapes or strokes, maskRod is empty, at the origin: merging it would add the origin to the RoD,
+        // larger than the image of the input that the node passes through (#2073)
         rod->merge(maskRod);
     }
 
@@ -1417,6 +1425,11 @@ RotoPaint::getFramesNeeded(double time,
     range.min = range.max = time;
     views[view].push_back(range);
     ret.insert( std::make_pair(0, views) );
+    // The host masking (see isHostMaskingEnabled()) reads the image of the Mask input, which is only fetched
+    // if it is listed here. The other inputs are only read by the nodes of the RotoPaint tree.
+    if ( getInput(ROTOPAINT_MASK_INPUT_INDEX) ) {
+        ret.insert( std::make_pair(ROTOPAINT_MASK_INPUT_INDEX, views) );
+    }
 
     return ret;
 }
@@ -3089,17 +3102,18 @@ RotoPaint::onOverlayPenMotion(double time,
         break;
     }
     case eEventStateDraggingBrushOpacity: {
-        KnobDoublePtr opaSb = _imp->ui->sizeSpinbox.lock();
+        KnobDoublePtr opaSb = _imp->ui->opacitySpinbox.lock();
         double opa = 0;
         if (opaSb) {
             opa = opaSb->getValue();
         }
-        double newOpa = opa + ( (dx + dy) / 2. );
-        if (opa != 0) {
-            newOpa = std::max( 0., std::min(1., newOpa / opa) );
-            newOpa = newOpa > 0 ? std::min(1., opa + 0.05) : std::max(0., opa - 0.05);
-        } else {
-            newOpa = newOpa < 0 ? .0 : 0.05;
+        // steps of 0.05: more opaque to the right or up, less to the left or down
+        const double delta = (dx + dy) / 2.;
+        double newOpa = opa;
+        if (delta > 0) {
+            newOpa = std::min(1., opa + 0.05);
+        } else if (delta < 0) {
+            newOpa = std::max(0., opa - 0.05);
         }
         const double scale = 0.01;      // i.e. round to nearest one-hundreth
         newOpa = std::floor(newOpa / scale + 0.5) * scale;

@@ -62,6 +62,28 @@
 
 NATRON_NAMESPACE_ENTER
 
+// A new file path that uses [Project] before the project is saved, when [Project] has no value, would be in the root
+// folder of the file system: a file parameter refuses it and says why (#1539). Returns true if the path is refused,
+// after showing the current value back in lineEdit, before the dialog takes the focus (which finishes the editing
+// again, with the current value: not refused).
+static bool
+refuseUnsetProjectPath(const KnobStringBasePtr& knob,
+                       const std::string& path,
+                       LineEdit* lineEdit)
+{
+    const std::string currentValue = knob->getValue();
+    KnobHolder* holder = knob->getHolder();
+    AppInstancePtr app = holder ? holder->getApp() : AppInstancePtr();
+
+    if ( (path == currentValue) || !app || !app->getProject()->usesUnsetProjectPath(path) ) {
+        return false;
+    }
+    lineEdit->setText( QString::fromUtf8( currentValue.c_str() ) );
+    Dialogs::errorDialog( QObject::tr("File Path").toStdString(), Project::unsetProjectPathMessage(path).toStdString() );
+
+    return true;
+}
+
 
 //===========================FILE_KNOB_GUI=====================================
 KnobGuiFile::KnobGuiFile(KnobIPtr knob,
@@ -150,9 +172,15 @@ KnobGuiFile::onReloadClicked()
 {
     if (_reloadButton) {
         KnobFilePtr knob = _knob.lock();
-        if (knob) {
-            knob->reloadFile();
+        if (!knob) {
+            return;
         }
+        // the button takes no focus: a path typed in the line edit but not committed yet (no Return, the
+        // line edit still has the focus) is committed first, then the file it names is reloaded (#1722).
+        // A new file type may rebuild the settings panel and release this KnobGui: keep it alive.
+        KnobGuiPtr self = shared_from_this();
+        onTextEdited();
+        knob->reloadFile();
     }
 }
 
@@ -322,6 +350,9 @@ KnobGuiFile::onTextEdited()
     std::string oldValue = knob->getValue();
 
     if (str == oldValue) {
+        return;
+    }
+    if ( refuseUnsetProjectPath(knob, str, _lineEdit) ) {
         return;
     }
 
@@ -555,9 +586,13 @@ KnobGuiOutputFile::onRewriteClicked()
 {
     if (_rewriteButton) {
         KnobOutputFilePtr knob = _knob.lock();
-        if (knob) {
-            knob->rewriteFile();
+        if (!knob) {
+            return;
         }
+        // as in KnobGuiFile::onReloadClicked(): commit a path typed but not committed yet (#1722)
+        KnobGuiPtr self = shared_from_this(); // see onReloadClicked()
+        onTextEdited();
+        knob->rewriteFile();
     }
 }
 
@@ -624,7 +659,15 @@ KnobGuiOutputFile::onTextEdited()
     if (!knob) {
         return;
     }
-    pushUndoCommand( new KnobUndoCommand<std::string>( shared_from_this(), knob->getValue(), newPattern ) );
+    const std::string oldPattern = knob->getValue();
+    // as KnobGuiFile::onTextEdited(): an unchanged path pushes no undo command
+    if (newPattern == oldPattern) {
+        return;
+    }
+    if ( refuseUnsetProjectPath(knob, newPattern, _lineEdit) ) {
+        return;
+    }
+    pushUndoCommand( new KnobUndoCommand<std::string>( shared_from_this(), oldPattern, newPattern ) );
 }
 
 void

@@ -27,7 +27,7 @@
 
 #include <cstdio>
 #include <cstdlib>
-#include <deque>
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -92,6 +92,7 @@ struct GuiTestState
     bool cursorPosSet; // false before the first pen event
     QPointer<QWidget> hovered; // the widget of the last synthetic pen event (for Enter/Leave)
     QPointer<QWidget> focused; // the target of the last synthetic key event or press (for FocusIn/FocusOut)
+    std::vector<QPointer<QWidget> > activated; // the widgets that got a synthetic WindowActivate (updateActivated())
     std::vector<QPointer<QWidget> > openedSubmenus; // submenus opened by a menu answer (not answered again)
 
     GuiTestState()
@@ -103,6 +104,7 @@ struct GuiTestState
         , cursorPosSet(false)
         , hovered()
         , focused()
+        , activated()
         , openedSubmenus()
     {
     }
@@ -145,16 +147,19 @@ const ButtonName buttonNames[] = {
     { eStandardButtonNoButton, "none" },
 };
 
+// The UTF-8 text of a Python str, empty if it can't be encoded (e.g. lone surrogates)
 std::string
-buttonName(StandardButtonEnum b)
+utf8(PyObject* str)
 {
-    for (const ButtonName& n : buttonNames) {
-        if (n.button == b) {
-            return n.name;
-        }
+    const char* s = PyUnicode_AsUTF8(str);
+
+    if (!s) {
+        PyErr_Clear();
+
+        return std::string();
     }
 
-    return "unknown";
+    return s;
 }
 
 bool
@@ -381,11 +386,11 @@ handleWindow(QWidget* window)
                 return; // the handler answered it
             }
             if ( PyUnicode_Check(r) ) {
-                answer = PyUnicode_AsUTF8(r);
+                answer = utf8(r);
             }
             Py_DECREF(r);
         } else if ( PyUnicode_Check(a) ) {
-            answer = PyUnicode_AsUTF8(a);
+            answer = utf8(a);
             Py_DECREF(a);
         } else {
             Py_DECREF(a);
@@ -715,6 +720,23 @@ updateFocused(QWidget* w)
     QCoreApplication::sendEvent(w, &in);
 }
 
+// A synthetic WindowActivate, once, to the widget of a press in a window that is not active, as the window
+// activation of a real click would send. The window itself is not activated (NATRON_TEST_NO_FOCUS), but e.g.
+// a node graph's scene becomes active, as its items must be: QGraphicsItem::isActive() is false in an inactive
+// scene, and the node graph only picks active nodes (NodeGraph::hasItemNearbyMouse()).
+void
+updateActivated(QWidget* w)
+{
+    std::vector<QPointer<QWidget> >& activated = state().activated;
+
+    if ( !w || w->isActiveWindow() || ( std::find( activated.begin(), activated.end(), QPointer<QWidget>(w) ) != activated.end() ) ) {
+        return;
+    }
+    activated.push_back(w);
+    QEvent activate(QEvent::WindowActivate);
+    QCoreApplication::sendEvent(w, &activate);
+}
+
 PyObject*
 py_penEvent(PyObject* /*self*/,
             PyObject* args,
@@ -767,6 +789,8 @@ py_penEvent(PyObject* /*self*/,
     if (evType == QEvent::MouseButtonPress) {
         // the target, not a graph's viewport
         updateFocused(target);
+        // the widget that gets the mouse events: a graph's viewport sends it to its scene (QGraphicsView::viewportEvent())
+        updateActivated(w);
     }
     QMouseEvent e( evType, pos, QPointF(global), button, pressed, mods );
     QCoreApplication::sendEvent(w, &e);
@@ -889,14 +913,20 @@ py_getDisplayedPixel(PyObject* /*self*/,
     const QPointF pos = gl->toWidgetCoordinates( QPointF(x, y) );
     const QImage img = gl->grabFramebuffer();
     const double ratio = gl->devicePixelRatioF();
-    const int px = (int)(pos.x() * ratio);
-    const int py = (int)(pos.y() * ratio);
-    if ( !img.valid(px, py) ) {
-        PyErr_Format(PyExc_ValueError, "(%g, %g) is not visible in the viewer", x, y);
+    const double fx = pos.x() * ratio;
+    const double fy = pos.y() * ratio;
+    // compare before converting to int: the conversion of an out-of-range value is undefined, and truncation
+    // would put e.g. -0.5 in pixel 0
+    if ( !( (fx >= 0.) && ( fx < img.width() ) && (fy >= 0.) && ( fy < img.height() ) ) ) {
+        // PyErr_Format() has no floating-point conversions (Python 3.12+ raises SystemError on %g): format
+        // the message first
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "(%g, %g) is not visible in the viewer", x, y);
+        PyErr_SetString(PyExc_ValueError, msg);
 
         return 0;
     }
-    const QRgb c = img.pixel(px, py);
+    const QRgb c = img.pixel( (int)fx, (int)fy );
 
     return Py_BuildValue( "(iiii)", qRed(c), qGreen(c), qBlue(c), qAlpha(c) );
 }
@@ -995,8 +1025,9 @@ PyMethodDef guiTestMethods[] = {
       "gets no answer is closed, and fails the test." },
     { "getDialogLog", py_getDialogLog, METH_NOARGS,
       "getDialogLog() -> list of dict\n"
-      "The modal dialogs shown so far: dicts with the keys type ('dialog' for an answered one, "
-      "'unexpected' for one that was rejected), title, text and answer (the button name, or 'reject')." },
+      "The modal dialogs and menus shown so far: dicts with the keys type ('dialog' or 'menu' when answered, "
+      "'unexpected' when closed), title, text and answer (the button name or menu item, 'handler' when a "
+      "callable handled it, or 'reject')." },
     { "clearDialogLog", py_clearDialogLog, METH_NOARGS,
       "clearDialogLog()\nClear the dialog log." },
     { 0, 0, 0, 0 }

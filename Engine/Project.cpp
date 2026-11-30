@@ -34,6 +34,7 @@
 #include <limits>
 #include <ostream>
 #include <set>
+#include <sstream>
 #include <utility>
 #include <streambuf>
 #include <vector>
@@ -83,9 +84,11 @@
 #include "Engine/Hash64.h"
 #include "Engine/KnobFile.h"
 #include "Engine/Node.h"
+#include "Engine/NodeGuiSerialization.h"
 #include "Engine/OfxEffectInstance.h"
 #include "Engine/OutputSchedulerThread.h"
 #include "Engine/PortableBinaryArchive.h"
+#include "Engine/ProjectGuiSerialization.h"
 #include "Engine/ProjectPrivate.h"
 #include "Engine/ProjectSerialization.h"
 #include "Engine/RectDSerialization.h"
@@ -268,6 +271,43 @@ Project::detectFileFormat(const QString& filePath)
     return detectFileFormat( header.constData(), (std::size_t)header.size() );
 }
 
+bool
+Project::isPythonProjectFile(const QString& filePath)
+{
+    QFile f(filePath);
+
+    if ( !f.open(QIODevice::ReadOnly) ) {
+        return false;
+    }
+    // exportToPython() writes the magic line after the coding line, which must be the first or the second line
+    // (PEP 263). A PyPlug has NATRON_PYPLUG_MAGIC instead.
+    for (int i = 0; i < 2 && !f.atEnd(); ++i) {
+        if ( f.readLine(256).trimmed() == QByteArray(NATRON_PROJECT_PYTHON_MAGIC) ) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool
+Project::hasPythonFileExtension(const QString& filePath)
+{
+    return QFileInfo(filePath).suffix().compare(QString::fromUtf8(NATRON_PYTHON_FILE_EXT), Qt::CaseInsensitive) == 0;
+}
+
+bool
+Project::hasProjectFileExtension(const QString& filePath)
+{
+    return QFileInfo(filePath).suffix().compare(QString::fromUtf8(NATRON_PROJECT_FILE_EXT), Qt::CaseInsensitive) == 0;
+}
+
+bool
+Project::isProjectFile(const QString& filePath)
+{
+    return hasProjectFileExtension(filePath) || ( hasPythonFileExtension(filePath) && isPythonProjectFile(filePath) );
+}
+
 // The suffix of the auto-saves, after ".ntp". Binary auto-saves don't use the ".autosave" suffix of
 // Natron 2.5 and earlier, which would offer to restore them and fail to load them (see findAutoSaveSuffix()).
 #define kAutoSaveSuffixText ".autosave"
@@ -275,19 +315,25 @@ Project::detectFileFormat(const QString& filePath)
 
 int
 Project::findAutoSaveSuffix(const QString& fileName,
-                            int* suffixSize)
+                            int* suffixSize,
+                            int* projectNameSize)
 {
+    // a Python project (eProjectFileFormatPython) is a .py file, and only has binary auto-saves
+    const QString pyExt = QString::fromUtf8("." NATRON_PYTHON_FILE_EXT);
     const QString ntpExt = QLatin1Char('.') + QString::fromUtf8(NATRON_PROJECT_FILE_EXT);
-    const char* suffixes[] = { kAutoSaveSuffixBinary, kAutoSaveSuffixText };
+    const std::pair<QString, const char*> patterns[] = {
+        { ntpExt, kAutoSaveSuffixBinary }, { ntpExt, kAutoSaveSuffixText }, { pyExt, kAutoSaveSuffixBinary }
+    };
 
-    for (const char* suffix : suffixes) {
-        const QString suffixStr = QString::fromUtf8(suffix);
-        int pos = fileName.indexOf(ntpExt + suffixStr);
+    for (const std::pair<QString, const char*>& pattern : patterns) {
+        const QString& ext = pattern.first;
+        const QString suffixStr = QString::fromUtf8(pattern.second);
+        int pos = fileName.indexOf(ext + suffixStr);
         if (pos != -1) {
             // The suffix ends the name, or is followed by the time hash of an untitled project (".<digits>").
             // Not, for example, by the ".XXXXXX" of the temporary file QSaveFile writes next to the auto-save
             // (see saveProjectInternal()): one left by a crash must not be offered for restoration.
-            const int end = pos + ntpExt.size() + suffixStr.size();
+            const int end = pos + ext.size() + suffixStr.size();
             if ( end < fileName.size() ) {
                 bool isTimeHash = ( fileName.at(end) == QLatin1Char('.') ) && (end + 1 < fileName.size());
                 for (int i = end + 1; isTimeHash && i < fileName.size(); ++i) {
@@ -299,6 +345,9 @@ Project::findAutoSaveSuffix(const QString& fileName,
             }
             if (suffixSize) {
                 *suffixSize = suffixStr.size();
+            }
+            if (projectNameSize) {
+                *projectNameSize = pos + ext.size();
             }
 
             return pos;
@@ -328,6 +377,28 @@ Project::getFileFormatForSave() const
     return format;
 }
 
+ProjectFileFormatEnum
+Project::getFileFormatForSave(const QString& fileName,
+                              ProjectFileFormatEnum format) const
+{
+    if (format != eProjectFileFormatNone) {
+        return format;
+    }
+    if ( hasPythonFileExtension(fileName) ) {
+        return eProjectFileFormatPython;
+    }
+    if ( hasProjectFileExtension(fileName) ) {
+        const ProjectFileFormatEnum current = getFileFormat();
+        if ( (current == eProjectFileFormatText) || (current == eProjectFileFormatBinary) ) {
+            return current;
+        }
+
+        return appPTR->getCurrentSettings()->saveAsBinary() ? eProjectFileFormatBinary : eProjectFileFormatText;
+    }
+
+    return getFileFormatForSave();
+}
+
 void
 Project::setFileFormat(ProjectFileFormatEnum format)
 {
@@ -343,6 +414,88 @@ Project::fileHasGuiData() const
 
     return _imp->fileHasGuiData;
 }
+
+void
+Project::onGuiDataSet()
+{
+    if (_imp->runningPythonProjectScript) {
+        _imp->pythonProjectSetGuiData = true;
+    }
+}
+
+NATRON_NAMESPACE_ANONYMOUS_ENTER
+// In background mode, gives the GUI data of the nodes of a project file (the entries of its ProjectGui part, see
+// ProjectGui::load()) to the nodes, or to the groups that keep the Viewers. The entries of the nodes that weren't
+// created are dropped, as the GUI does.
+void
+restoreNodesGuiDataWithoutGui(Project& project,
+                              const std::list<NodeGuiSerializationPtr>& nodesGui)
+{
+    for (std::list<NodeGuiSerializationPtr>::const_iterator it = nodesGui.begin(); it != nodesGui.end(); ++it) {
+        const std::string& name = (*it)->getFullySpecifiedName();
+        NodePtr node = project.getNodeByFullySpecifiedName(name);
+        if (node) {
+            node->setGuiDataWithoutGui(**it);
+        } else {
+            // a Viewer, kept by its group (see NodeCollection::addViewerWithoutGui())
+            const std::size_t dot = name.rfind('.');
+            NodeCollection* collection = &project;
+            if (dot != std::string::npos) {
+                NodePtr groupNode = project.getNodeByFullySpecifiedName( name.substr(0, dot) );
+                collection = groupNode ? groupNode->isEffectGroup() : 0;
+            }
+            if (collection) {
+                collection->setViewerWithoutGuiData( (dot == std::string::npos) ? name : name.substr(dot + 1), **it );
+            }
+        }
+        restoreNodesGuiDataWithoutGui( project, (*it)->getChildren() );
+    }
+}
+
+// The GUI data of the nodes of collection, for a save in background mode: the inverse of
+// restoreNodesGuiDataWithoutGui(), with the names the nodes have now, as ProjectGuiSerialization::initialize() saves them.
+std::list<NodeGuiSerializationPtr>
+getNodesGuiDataWithoutGui(const NodeCollection& collection)
+{
+    std::list<NodeGuiSerializationPtr> ret;
+    NodesList nodes;
+
+    collection.getActiveNodes(&nodes);
+    for (NodesList::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
+        // the nodes that the project file has (see NodeCollectionSerialization::initialize())
+        if ( (*it)->getParentMultiInstance() || !(*it)->isPartOfProject() ) {
+            continue;
+        }
+        std::list<NodeGuiSerializationPtr> children;
+        const NodeGroup* isGroup = (*it)->isEffectGroup();
+        // the nodes of a PyPlug instance are placed by the PyPlug when it is loaded
+        if ( isGroup && !(*it)->isPyPlug() ) {
+            children = getNodesGuiDataWithoutGui(*isGroup);
+        }
+        NodeGuiSerializationPtr data = (*it)->getGuiDataWithoutGui();
+        if (data) {
+            data->setFullySpecifiedName( (*it)->getFullyQualifiedName() );
+            // the GUI saves the current state (NodeGuiSerialization::initialize()), and sets it from the file
+            data->setPreviewEnabled( (*it)->isPreviewEnabled() );
+            if ( !data->colorWasFound() ) {
+                // the file always has a colour, which the GUI sets if it isn't the default one
+                double r, g, b;
+                (*it)->getDefaultColor(&r, &g, &b);
+                data->setColor( static_cast<float>(r), static_cast<float>(g), static_cast<float>(b) );
+            }
+            data->setChildren(children);
+            ret.push_back(data);
+        } else {
+            // the GUI finds the nodes by their fully qualified name, also outside of their group's entry
+            ret.insert( ret.end(), children.begin(), children.end() );
+        }
+    }
+    const std::list<NodeGuiSerializationPtr> viewers = collection.getViewersWithoutGuiData();
+    ret.insert( ret.end(), viewers.begin(), viewers.end() );
+
+    return ret;
+}
+NATRON_NAMESPACE_ANONYMOUS_EXIT
 
 bool
 Project::fileLoadedWithErrors() const
@@ -444,7 +597,17 @@ Project::loadProjectImpl(const QString & path,
         }
 
         bool mustSave = false;
-        const NodesRestoreStatus status = loadProjectInternal(realPath, realName, isAutoSave, isUntitledAutosave, &mustSave);
+        NodesRestoreStatus status;
+        if ( isPythonProjectFile(realPath + realName) ) {
+            // a project saved in eProjectFileFormatPython (its auto-saves are binary)
+            loadPythonProjectInternal(realPath, realName);
+        } else if ( hasPythonFileExtension(realName) ) {
+            // e.g. a script chosen in File > Open, which offers the Python projects
+            throw std::invalid_argument( tr("%1 is not a %2 project file: it doesn't start with the \"%3\" header.")
+                                         .arg( realPath + realName, QString::fromUtf8(NATRON_APPLICATION_NAME), QString::fromUtf8(NATRON_PROJECT_PYTHON_MAGIC) ).toStdString() );
+        } else {
+            status = loadProjectInternal(realPath, realName, isAutoSave, isUntitledAutosave, &mustSave);
+        }
         if (status.showErrorLog) {
             appPTR->showErrorLog();
         } else if (mustSave && !status.dataLost) {
@@ -497,27 +660,6 @@ Project::loadProjectInternal(const QString & path,
 
     NodesRestoreStatus ret;
 
-    if ( (NATRON_VERSION_MAJOR == 1) && (NATRON_VERSION_MINOR == 0) && (NATRON_VERSION_REVISION == 0) ) {
-        ///Try to determine if the project was made during Natron v1.0.0 - RC2 or RC3 to detect a bug we introduced at that time
-        ///in the BezierCP class serialisation
-        bool foundV = false;
-        QFile f(filePath);
-        f.open(QIODevice::ReadOnly);
-        QTextStream fs(&f);
-        while ( !fs.atEnd() ) {
-            QString line = fs.readLine();
-
-            if ( (line.indexOf( QString::fromUtf8("Natron v1.0.0 RC2") ) != -1) || (line.indexOf( QString::fromUtf8("Natron v1.0.0 RC3") ) != -1) ) {
-                appPTR->setProjectCreatedDuringRC2Or3(true);
-                foundV = true;
-                break;
-            }
-        }
-        if (!foundV) {
-            appPTR->setProjectCreatedDuringRC2Or3(false);
-        }
-    }
-
     LoadProjectSplashScreen_RAII __raii_splashscreen__(getApp(), name);
 
     // Detect the format from the content of the file, then use only the matching archive:
@@ -541,7 +683,8 @@ Project::loadProjectInternal(const QString & path,
     bool hasGuiData = false;
 
     // Same contents for both formats, so that they go through the same serialize() functions and versions.
-    auto loadFromArchive = [&](auto & iArchive) {
+    // guiPartFollows: whether the ProjectGui part follows the Project part (see below)
+    auto loadFromArchive = [&](auto & iArchive, const std::function<bool()>& guiPartFollows) {
         bool bgProject;
         {
             FlagSetter __raii_loadingProjectInternal__(true, &_imp->isLoadingProjectInternal, &_imp->isLoadingProjectMutex);
@@ -549,24 +692,70 @@ Project::loadProjectInternal(const QString & path,
             iArchive >> boost::serialization::make_nvp("Background_project", bgProject);
             ProjectSerialization projectSerializationObj( getApp() );
             iArchive >> boost::serialization::make_nvp("Project", projectSerializationObj);
-            ret = load(projectSerializationObj, name, path, mustSave);
+            // an untitled project has no folder yet: [Project] keeps its saved value instead of becoming the
+            // auto-saves folder (#1900)
+            ret = load(projectSerializationObj, name, isUntitledAutosave ? QString() : path, mustSave);
         } // __raii_loadingProjectInternal__
 
         hasGuiData = !bgProject;
-        if (!bgProject) {
+        std::shared_ptr<ProjectGuiSerialization> guiDataWithoutGui;
+        if ( !bgProject && getApp()->isBackground() ) {
+            // Without a GUI, keep the GUI data, to save them with the project. A file flagged as saved by the GUI
+            // but without a ProjectGui part loaded in background mode before (which didn't read that part): it
+            // still loads, but saving would lose the GUI data. A damaged ProjectGui part is a damaged file, as
+            // with the GUI.
+            if ( guiPartFollows() ) {
+                guiDataWithoutGui = std::make_shared<ProjectGuiSerialization>();
+                iArchive >> boost::serialization::make_nvp("ProjectGui", *guiDataWithoutGui);
+            } else {
+                std::cerr << tr("Warning: %1 has no GUI data (node positions, viewer settings, window layout), but it is flagged as saved by the GUI.").arg(filePath).toStdString() << std::endl;
+                ret.dataLost = true;
+            }
+            if (guiDataWithoutGui) {
+                std::list<NodeGuiSerializationPtr> nodesGui;
+                const std::list<NodeGuiSerialization>& serializedNodesGui = guiDataWithoutGui->getSerializedNodesGui();
+                for (std::list<NodeGuiSerialization>::const_iterator it = serializedNodesGui.begin(); it != serializedNodesGui.end(); ++it) {
+                    nodesGui.push_back( std::make_shared<NodeGuiSerialization>(*it) );
+                }
+                restoreNodesGuiDataWithoutGui(*this, nodesGui);
+                // the nodes keep them
+                guiDataWithoutGui->setSerializedNodesGui( std::list<NodeGuiSerialization>() );
+            }
+        } else if (!bgProject) {
             getApp()->loadProjectGui(isAutoSave, iArchive);
         }
+        _imp->guiDataWithoutGui = guiDataWithoutGui;
     };
 
     try {
         if (fileFormat == eProjectFileFormatText) {
-            FStreamsSupport::ifstream ifile;
-            FStreamsSupport::open( &ifile, filePath.toStdString() );
-            if (!ifile) {
-                throw std::runtime_error( tr("Failed to open %1").arg(filePath).toStdString() );
-            }
-            boost::archive::xml_iarchive iArchive(ifile);
-            loadFromArchive(iArchive);
+            // Parse a copy in memory: the look-ahead below needs tellg()/seekg(), which don't work on a
+            // text-mode file stream with libc++ on Windows (MSYS2 CLANGARM64, #1494): its filebuf seeks
+            // the C stream back by the number of buffered characters, which is wrong when the CRT has
+            // translated CRLF line endings. The file is still read in text mode, so line endings are
+            // translated as before.
+            std::stringstream text;
+            {
+                FStreamsSupport::ifstream ifile;
+                FStreamsSupport::open( &ifile, filePath.toStdString() );
+                if (!ifile) {
+                    throw std::runtime_error( tr("Failed to open %1").arg(filePath).toStdString() );
+                }
+                text << ifile.rdbuf();
+            } // the file is closed here, before the project is loaded
+            boost::archive::xml_iarchive iArchive(text);
+            loadFromArchive(iArchive, [&text]() {
+                // the next element, after white space, which the archive skips too (reading it from an archive
+                // that doesn't have it would leave the archive in a state that its destructor can't close)
+                text >> std::ws;
+                const std::streampos pos = text.tellg();
+                char tag[sizeof("<ProjectGui") - 1];
+                const bool found = text.read( tag, sizeof(tag) ) && ( std::memcmp( tag, "<ProjectGui", sizeof(tag) ) == 0 );
+                text.clear();
+                text.seekg(pos);
+
+                return found;
+            });
             if (isUntitledAutosave) {
                 // an auto-save of a new project, by Natron 2.5 or earlier: the format will be chosen when it is saved
                 projectFormat = eProjectFileFormatNone;
@@ -585,11 +774,15 @@ Project::loadProjectInternal(const QString & path,
             }
             int originalFormat;
             iArchive >> boost::serialization::make_nvp("Project_file_format", originalFormat);
-            loadFromArchive(iArchive);
+            // a binary file ends with the ProjectGui part: if it is missing, reading it fails
+            loadFromArchive(iArchive, [&ifile]() {
+                return ifile.peek() != std::char_traits<char>::eof();
+            });
             if (isAutoSave) {
                 // auto-saves are always binary, but "Save" must write the format of the original project
                 projectFormat = ( (originalFormat == eProjectFileFormatText) ? eProjectFileFormatText :
-                                  (originalFormat == eProjectFileFormatBinary) ? eProjectFileFormatBinary : eProjectFileFormatNone );
+                                  (originalFormat == eProjectFileFormatBinary) ? eProjectFileFormatBinary :
+                                  (originalFormat == eProjectFileFormatPython) ? eProjectFileFormatPython : eProjectFileFormatNone );
             }
         }
     } catch (const ProjectTooRecentError &) {
@@ -640,10 +833,10 @@ Project::loadProjectInternal(const QString & path,
         _imp->autoSetProjectFormat = false;
         if (!isUntitledAutosave) {
             QString projectFilename = QString::fromUtf8( _imp->getProjectFilename().c_str() );
-            int found = findAutoSaveSuffix(projectFilename);
-            if (found != -1) {
-                // keep the .ntp extension
-                _imp->setProjectFilename( projectFilename.left( found + 1 + (int)std::strlen(NATRON_PROJECT_FILE_EXT) ).toStdString() );
+            int projectNameSize;
+            if (findAutoSaveSuffix(projectFilename, 0, &projectNameSize) != -1) {
+                // keep the .ntp (or .py) extension
+                _imp->setProjectFilename( projectFilename.left(projectNameSize).toStdString() );
             }
             _imp->hasProjectBeenSavedByUser = true;
         } else {
@@ -663,12 +856,16 @@ Project::loadProjectInternal(const QString & path,
         Q_EMIT projectNameChanged( path + name, !isSaveUpToDate() );
     }
 
-    ///Try to take the project lock by creating a lock file
-    if (!isAutoSave) {
-        QString lockFilePath = getLockAbsoluteFilePath();
-        if ( !QFile::exists(lockFilePath) ) {
-            createLockFile();
-        }
+    finishLoad(isAutoSave);
+
+    return ret;
+} // Project::loadProjectInternal
+
+void
+Project::finishLoad(bool isAutoSave)
+{
+    if ( !isAutoSave && !QFile::exists( getLockAbsoluteFilePath() ) ) {
+        createLockFile();
     }
 
     _imp->runOnProjectLoadCallback();
@@ -679,11 +876,70 @@ Project::loadProjectInternal(const QString & path,
 #ifdef DEBUG
         boost_adaptbx::floating_point::exception_trapping trap(0);
 #endif
+        AppManager::NestedEventLoopRAII nestedLoop; // a quit waits until the load is done (#1786)
         QCoreApplication::processEvents();
     }
+}
 
-    return ret;
-} // Project::loadProjectInternal
+void
+Project::loadPythonProjectInternal(const QString & path,
+                                   const QString & name)
+{
+    const QString filePath = path + name;
+
+    std::cout << tr("Loading project: %1").arg(filePath).toStdString() << std::endl;
+    LoadProjectSplashScreen_RAII __raii_splashscreen__(getApp(), name);
+
+    // Before the script creates the nodes, as ProjectPrivate::restoreFromSerialization() does before it restores
+    // them: the project format is the one the script sets, not the one of its first Read, and [Project] is the
+    // folder of the file (the script keeps it, see exportToPython()), so that the Reads find their files.
+    _imp->autoSetProjectFormat = false;
+    _imp->setProjectFilename( name.toStdString() );
+    _imp->setProjectPath( path.toStdString() );
+    if (appPTR->getAppType() != AppManager::eAppTypeBackgroundAutoRunLaunchedFromGui) {
+        _imp->autoSetProjectDirectory(path);
+    }
+    onOCIOConfigPathChanged(appPTR->getOCIOConfigPath(), false);
+
+    _imp->guiDataWithoutGui.reset();
+    // the script sets the GUI data of the nodes (see onGuiDataSet())
+    _imp->pythonProjectSetGuiData = false;
+    _imp->runningPythonProjectScript = true;
+    std::string error;
+    const bool scriptOk = getApp()->runPythonProjectScript(filePath, &error);
+    _imp->runningPythonProjectScript = false;
+    const bool hasGuiData = _imp->pythonProjectSetGuiData;
+    if (!scriptOk) {
+        // the script stopped at the first error: the project is incomplete (loadProjectImpl() sets fileLoadedWithErrors())
+        throw std::runtime_error( tr("%1: the Python script failed: %2").arg( filePath, QString::fromUtf8( error.c_str() ) ).toStdString() );
+    }
+
+    _imp->natronVersion->setValue( generateUserFriendlyNatronVersionName() );
+    {
+        // as at the end of ProjectPrivate::restoreFromSerialization() and loadProjectInternal(): "Save" writes the
+        // script again
+        const QDateTime time = QDateTime::currentDateTime();
+        QMutexLocker l(&_imp->projectLock);
+        _imp->hasProjectBeenSavedByUser = true;
+        _imp->fileFormat = eProjectFileFormatPython;
+        _imp->fileHasGuiData = hasGuiData;
+        _imp->fileLoadedWithErrors = false;
+        _imp->ageSinceLastSave = time;
+        _imp->lastAutoSave = time;
+    }
+    // The decoders of the Reads read their file after the script (see AppInstance::runPythonProjectScript()),
+    // which started the auto-save timer, as a change of the project: it is not one.
+    if ( QThread::currentThread() == qApp->thread() ) {
+        _imp->autoSaveTimer->stop();
+    }
+
+    Format f;
+    getProjectDefaultFormat(&f);
+    Q_EMIT formatChanged(f);
+    Q_EMIT projectNameChanged(filePath, false);
+
+    finishLoad(false);
+} // Project::loadPythonProjectInternal
 
 bool
 Project::saveProject(const QString & path,
@@ -779,8 +1035,9 @@ Project::saveProject_imp(const QString & path,
         }
     }
 
-    if (!autoS && isMainThread) {
-        //We are saving, do not autosave (QTimer can only be stopped from its thread)
+    if (!autoS && updateProjectProperties && isMainThread) {
+        // We are saving the project, do not auto-save (QTimer can only be stopped from its thread).
+        // A copy (saveTemp()) doesn't save the project's changes: their auto-save stays scheduled.
         _imp->autoSaveTimer->stop();
     }
 
@@ -861,8 +1118,11 @@ Project::saveProject_imp(const QString & path,
             if (!autoS) {
                 ret = saveProjectInternal(path, name, false, updateProjectProperties, &warnings, format);
 
-                ///We just saved, remove the last auto-save which is now obsolete
-                removeLastAutosave();
+                if (updateProjectProperties) {
+                    // We just saved the project, the last auto-save is now obsolete. A copy (saveTemp())
+                    // doesn't save the project: its auto-save keeps the unsaved changes (#1751).
+                    removeLastAutosave();
+                }
             } else {
                 if (updateProjectProperties) {
                     ///Replace the last auto-save with a more recent one
@@ -1148,7 +1408,7 @@ Project::saveProjectInternal(const QString & path,
     // Auto-saves are always binary (faster, smaller); they record the format of the project.
     // The format is an argument, not set on the project before the save: this save may wait for a running
     // auto-save, which must record the format the project has until this save succeeds.
-    const ProjectFileFormatEnum projectFormat = (format != eProjectFileFormatNone && !autoSave) ? format : getFileFormatForSave();
+    const ProjectFileFormatEnum projectFormat = autoSave ? getFileFormatForSave() : getFileFormatForSave(name, format);
     const ProjectFileFormatEnum fileFormat = autoSave ? eProjectFileFormatBinary : projectFormat;
 
     // The file to write. If filePath is a symbolic link (latest.ntp -> v012.ntp), the link is kept: its target
@@ -1189,11 +1449,29 @@ Project::saveProjectInternal(const QString & path,
     // Same contents for both formats (see loadProjectInternal())
     auto saveToArchive = [&](auto & oArchive) {
         bool bgProject = getApp()->isBackground();
+        // in background mode, the GUI data that the project file or a script gave (see loadProjectInternal())
+        std::shared_ptr<ProjectGuiSerialization> guiDataWithoutGui;
+        if (bgProject) {
+            const std::list<NodeGuiSerializationPtr> nodesGui = getNodesGuiDataWithoutGui(*this);
+            if ( _imp->guiDataWithoutGui || !nodesGui.empty() ) {
+                guiDataWithoutGui = _imp->guiDataWithoutGui ? _imp->guiDataWithoutGui : std::make_shared<ProjectGuiSerialization>();
+                std::list<NodeGuiSerialization> serializedNodesGui;
+                for (std::list<NodeGuiSerializationPtr>::const_iterator it = nodesGui.begin(); it != nodesGui.end(); ++it) {
+                    serializedNodesGui.push_back(**it);
+                }
+                guiDataWithoutGui->setSerializedNodesGui(serializedNodesGui);
+                bgProject = false;
+            }
+        }
         oArchive << boost::serialization::make_nvp("Background_project", bgProject);
         ProjectSerialization projectSerializationObj( getApp() );
         save(&projectSerializationObj);
         oArchive << boost::serialization::make_nvp("Project", projectSerializationObj);
-        if (!bgProject) {
+        if (guiDataWithoutGui) {
+            // as ProjectGui::save()
+            oArchive << boost::serialization::make_nvp("ProjectGui", *guiDataWithoutGui);
+            guiDataWithoutGui->setSerializedNodesGui( std::list<NodeGuiSerialization>() );
+        } else if (!bgProject) {
             AppInstancePtr app = getApp();
             if (app) {
                 app->saveProjectGui(oArchive);
@@ -1223,7 +1501,11 @@ Project::saveProjectInternal(const QString & path,
             }
             QIODeviceStreamBuf streamBuf(&saveFile);
             std::ostream ofile(&streamBuf);
-            if (fileFormat == eProjectFileFormatText) {
+            if (fileFormat == eProjectFileFormatPython) {
+                // a script that rebuilds the project (see exportToPython()), in UTF-8, the same on every system
+                const QByteArray utf8 = exportToPython().toUtf8();
+                ofile.write( utf8.constData(), utf8.size() );
+            } else if (fileFormat == eProjectFileFormatText) {
                 boost::archive::xml_oarchive oArchive(ofile);
                 saveToArchive(oArchive);
             } else {
@@ -1476,11 +1758,11 @@ Project::findAutoSaveForProject(const QString& projectPath,
     QStringList candidates;
 
     Q_FOREACH(const QString &entry, entries) {
-        int suffixPos = findAutoSaveSuffix(entry);
-        if ( (suffixPos == -1) || entry.contains( QString::fromUtf8("RENDER_SAVE") ) ) {
+        int projectNameSize;
+        if ( (findAutoSaveSuffix(entry, 0, &projectNameSize) == -1) || entry.contains( QString::fromUtf8("RENDER_SAVE") ) ) {
             continue;
         }
-        QString filename = projectPath + entry.left( suffixPos + 1 + (int)std::strlen(NATRON_PROJECT_FILE_EXT) );
+        QString filename = projectPath + entry.left(projectNameSize);
         if (filename != projectAbsFilePath) {
             continue;
         }
@@ -1591,7 +1873,7 @@ Project::initializeKnobs()
     _imp->frameRange->setDimensionName(0, "first");
     _imp->frameRange->setDimensionName(1, "last");
     _imp->frameRange->setEvaluateOnChange(false);
-    _imp->frameRange->setName("frameRange");
+    _imp->frameRange->setName(kProjectParamFrameRange);
     _imp->frameRange->setHintToolTip( tr("The frame range of the project as seen by plug-ins. New viewers are created automatically "
                                          "with this frame-range. By default when the first Read node is created, this range "
                                          "will be set to the "
@@ -1747,7 +2029,7 @@ Project::initializeKnobs()
     infoPage->addKnob(_imp->projectPath);
 
     _imp->natronVersion = AppManager::createKnob<KnobString>( this, tr("Saved With") );
-    _imp->natronVersion->setName("softwareVersion");
+    _imp->natronVersion->setName(kProjectParamSoftwareVersion);
     _imp->natronVersion->setHintToolTip( tr("The version of %1 that saved this project for the last time.").arg( QString::fromUtf8(NATRON_APPLICATION_NAME) ) );
     // _imp->natronVersion->setAsLabel();
     _imp->natronVersion->setDefaultEnabled(0, false);
@@ -1769,7 +2051,7 @@ Project::initializeKnobs()
     infoPage->addKnob(_imp->originalAuthorName);
 
     _imp->lastAuthorName = AppManager::createKnob<KnobString>( this, tr("Last Author") );
-    _imp->lastAuthorName->setName("lastAuthor");
+    _imp->lastAuthorName->setName(kProjectParamLastAuthor);
     _imp->lastAuthorName->setHintToolTip( tr("The user name and host name of the last author of the project.") );
     // _imp->lastAuthorName->setAsLabel();
     _imp->lastAuthorName->setDefaultEnabled(0, false);
@@ -1790,7 +2072,7 @@ Project::initializeKnobs()
     infoPage->addKnob(_imp->projectCreationDate);
 
     _imp->saveDate = AppManager::createKnob<KnobString>( this, tr("Last Saved On") );
-    _imp->saveDate->setName("lastSaveDate");
+    _imp->saveDate->setName(kProjectParamLastSaveDate);
     _imp->saveDate->setHintToolTip( tr("The date this project was last saved.") );
     //_imp->saveDate->setAsLabel();
     _imp->saveDate->setDefaultEnabled(0, false);
@@ -2175,34 +2457,6 @@ Project::setupProjectForStereo()
     _imp->viewsList->setValue(encoded);
 }
 
-#if 0 // dead code
-// replaced by boost::to_lower(str)
-static std::string
-toLowerString(const std::string& str)
-{
-    std::string ret;
-    std::locale loc;
-
-    for (std::size_t i = 0; i < str.size(); ++i) {
-        ret.push_back( std::tolower(str[i], loc) );
-    }
-
-    return ret;
-}
-
-// replaced by StrUtils::iequals(lhs, rhs)
-static bool
-caseInsensitiveCompare(const std::string& lhs,
-                       const std::string& rhs)
-{
-    std::string lowerLhs = toLowerString(lhs);
-    std::string lowerRhs = toLowerString(rhs);
-
-    return lowerLhs == lowerRhs;
-}
-
-#endif
-
 void
 Project::createProjectViews(const std::vector<std::string>& views)
 {
@@ -2405,6 +2659,18 @@ Project::onKnobValueChanged(KnobI* knob,
         forceComputeInputDependentDataOnAllTrees();
         shouldAutoSave = true;
     } else if ( knob == _imp->frameRange.get() ) {
+        // The frame range of a node may follow the project's (e.g. a DiskCache node set to "Project frame range"),
+        // but the node hash, under which the frame range and the other action results are cached, doesn't depend
+        // on it (#1812)
+        NodesList nodes;
+        getNodes_recursive(nodes, false);
+        for (NodesList::iterator it = nodes.begin(); it != nodes.end(); ++it) {
+            EffectInstancePtr effect = (*it)->getEffectInstance();
+            // A node is in its group before load() creates its effect, and loading a Read node may change the project range
+            if (effect) {
+                effect->clearActionsCache();
+            }
+        }
         int first = _imp->frameRange->getValue(0);
         int last = _imp->frameRange->getValue(1);
         Q_EMIT frameRangeChanged(first, last);
@@ -2896,6 +3162,7 @@ Project::doResetEnd(bool aboutToQuit)
             _imp->fileFormat = eProjectFileFormatNone;
             _imp->fileHasGuiData = false;
             _imp->fileLoadedWithErrors = false;
+            _imp->guiDataWithoutGui.reset();
             _imp->projectCreationTime = QDateTime::currentDateTime();
             _imp->setProjectFilename(NATRON_PROJECT_UNTITLED);
             _imp->setProjectPath("");
@@ -3554,6 +3821,34 @@ Project::makeRelativeToProject(std::string& str)
     }
 }
 
+bool
+Project::usesUnsetProjectPath(const std::string& filePath) const
+{
+    std::map<std::string, std::string> envvar;
+
+    getEnvironmentVariables(envvar);
+    std::map<std::string, std::string>::iterator found = envvar.find(NATRON_PROJECT_ENV_VAR_NAME);
+    if ( found != envvar.end() ) {
+        if ( !found->second.empty() ) {
+            return false;
+        }
+        envvar.erase(found);
+    }
+    // Expand the other project paths first: one of them may start with [Project]
+    std::string path = filePath;
+    expandVariable(envvar, path);
+
+    return expandVariable(NATRON_PROJECT_ENV_VAR_NAME, std::string(), path);
+}
+
+QString
+Project::unsetProjectPathMessage(const std::string& filePath)
+{
+    return tr("The file path \"%1\" uses the [%2] path, the folder of the project file, which has no value until "
+              "the project is saved. Save the project first, then set the file path again.")
+           .arg( QString::fromUtf8( filePath.c_str() ), QString::fromUtf8(NATRON_PROJECT_ENV_VAR_NAME) );
+}
+
 void
 Project::onOCIOConfigPathChanged(const std::string& path,
                                  bool block)
@@ -3675,9 +3970,16 @@ Project::unionFrameRangeWith(int first,
     curLast = _imp->frameRange->getValue(1);
     curFirst = !mustSet ? std::min(first, curFirst) : first;
     curLast = !mustSet ? std::max(last, curLast) : last;
+    setFrameRange(curFirst, curLast);
+}
+
+void
+Project::setFrameRange(int first,
+                       int last)
+{
     beginChanges();
-    _imp->frameRange->setValue(curFirst, ViewSpec::all(), 0);
-    _imp->frameRange->setValue(curLast, ViewSpec::all(), 1);
+    _imp->frameRange->setValue(first, ViewSpec::all(), 0);
+    _imp->frameRange->setValue(last, ViewSpec::all(), 1);
     endChanges();
 }
 
@@ -3756,38 +4058,44 @@ hasNodeInputsInList(const NodesList& nodes,
     return foundInput;
 }
 
+// Adds node and the nodes of nodes upstream of it to tree, in the order of the former recursion
+//     void add(n) {
+//         if (n is marked || n is not in nodes) return;
+//         if (no input of n is in nodes) { add n to tree.inputs; mark n; }
+//         else { add n to tree.inbetweenNodes; mark n; for (input : GUI inputs of n, in order) add(input); }
+//     }
+// without its stack frame per node, which overflowed the stack on project load in deep graphs (#1628)
 static void
 addTreeInputs(const NodesList& nodes,
               const NodePtr& node,
               Project::NodesTree& tree,
-              NodesList& markedNodes)
+              std::set<const Node*>& markedNodes)
 {
-    if ( std::find(markedNodes.begin(), markedNodes.end(), node) != markedNodes.end() ) {
-        return;
-    }
+    std::vector<NodePtr> toVisit(1, node); // the nodes to visit, last first
 
-    if ( std::find(nodes.begin(), nodes.end(), node) == nodes.end() ) {
-        return;
-    }
-
-    if ( !hasNodeInputsInList(nodes, node) ) {
-        Project::TreeInput input;
-        input.node = node;
-        const std::vector<NodeWPtr>& inputs = node->getGuiInputs();
-        input.inputs.resize( inputs.size() );
-        for (std::size_t i = 0; i < inputs.size(); ++i) {
-            input.inputs[i] = inputs[i].lock();
+    while ( !toVisit.empty() ) {
+        const NodePtr current = std::move( toVisit.back() );
+        toVisit.pop_back();
+        if ( markedNodes.count( current.get() ) || ( std::find(nodes.begin(), nodes.end(), current) == nodes.end() ) ) {
+            continue;
         }
-        tree.inputs.push_back(input);
-        markedNodes.push_back(node);
-    } else {
-        tree.inbetweenNodes.push_back(node);
-        markedNodes.push_back(node);
-        const std::vector<NodeWPtr>& inputs = node->getGuiInputs();
-        for (std::vector<NodeWPtr>::const_iterator it2 = inputs.begin(); it2 != inputs.end(); ++it2) {
-            NodePtr input = it2->lock();
-            if (input) {
-                addTreeInputs(nodes, input, tree, markedNodes);
+        markedNodes.insert( current.get() );
+        const std::vector<NodeWPtr>& inputs = current->getGuiInputs();
+        if ( !hasNodeInputsInList(nodes, current) ) {
+            Project::TreeInput input;
+            input.node = current;
+            input.inputs.resize( inputs.size() );
+            for (std::size_t i = 0; i < inputs.size(); ++i) {
+                input.inputs[i] = inputs[i].lock();
+            }
+            tree.inputs.push_back(input);
+        } else {
+            tree.inbetweenNodes.push_back(current);
+            for (std::vector<NodeWPtr>::const_reverse_iterator it = inputs.rbegin(); it != inputs.rend(); ++it) {
+                NodePtr input = it->lock();
+                if (input) {
+                    toVisit.push_back( std::move(input) );
+                }
             }
         }
     }
@@ -3797,7 +4105,7 @@ void
 Project::extractTreesFromNodes(const NodesList& nodes,
                                std::list<Project::NodesTree>& trees)
 {
-    NodesList markedNodes;
+    std::set<const Node*> markedNodes;
 
     for (NodesList::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
         bool isOutput = !hasNodeOutputsInList(nodes, *it);

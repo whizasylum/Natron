@@ -119,43 +119,43 @@ interacts page does not count the rows describing pull request #1349.
      - NEXT
    * - :ref:`Core <ofx-host-conformance-core>`
      - 99
-     - 73
-     - 12
+     - 75
+     - 10
      - 8
      - 1
      - 5
      - 0
    * - :ref:`Parameters <ofx-host-conformance-params>`
      - 105
-     - 76
-     - 15
+     - 83
+     - 11
      - 8
      - 0
-     - 4
+     - 1
      - 2
    * - :ref:`Image effects <ofx-host-conformance-imageeffect>`
      - 111
-     - 74
-     - 20
-     - 10
+     - 77
+     - 18
+     - 9
      - 2
      - 4
      - 0
    * - :ref:`Interacts, GPU, colour, packaging <ofx-host-conformance-interact-gpu-packaging>`
      - 72
-     - 42
-     - 13
+     - 45
+     - 11
      - 5
-     - 4
+     - 3
      - 8
      - 0
    * - **Total**
      - 387
-     - 265
-     - 60
-     - 31
-     - 7
-     - 21
+     - 280
+     - 50
+     - 30
+     - 6
+     - 18
      - 2
 
 Open problems
@@ -217,10 +217,6 @@ Wrong results or behaviour visible to plug-ins
      - Begin/EndInstanceChanged never bracket parameter InstanceChanged
        actions (re-verified).
      - Core A7, A11
-   * - `#1359 <https://github.com/NatronGitHub/Natron/issues/1359>`__
-     - ``kOfxStatGPURenderFailed`` and ``kOfxStatGPUOutOfMemory`` are treated as
-       plain failures, so the CPU retry never runs (re-verified).
-     - Interacts G6
    * - `#1369 <https://github.com/NatronGitHub/Natron/issues/1369>`__
      - ``paramCopy`` copies nothing for 10 of the 13 value types (regression
        from 441a6d3d0).

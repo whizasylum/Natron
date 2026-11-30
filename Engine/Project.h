@@ -51,6 +51,12 @@ CLANG_DIAG_ON(uninitialized)
 #include "Engine/EngineFwd.h"
 
 
+// Script names of project parameters that the code refers to by name
+#define kProjectParamFrameRange "frameRange"
+#define kProjectParamSoftwareVersion "softwareVersion"
+#define kProjectParamLastAuthor "lastAuthor"
+#define kProjectParamLastSaveDate "lastSaveDate"
+
 NATRON_NAMESPACE_ENTER
 
 struct ProjectPrivate;
@@ -196,6 +202,13 @@ public:
     ProjectFileFormatEnum getFileFormatForSave() const WARN_UNUSED_RETURN;
 
     /**
+     * @brief The format of a save to fileName: format, unless it is eProjectFileFormatNone; then a .py file is
+     * eProjectFileFormatPython, a .ntp file has the format of the project if it is text or binary, else the
+     * "Save projects as binary by default" preference, and another name getFileFormatForSave().
+     **/
+    ProjectFileFormatEnum getFileFormatForSave(const QString& fileName, ProjectFileFormatEnum format) const WARN_UNUSED_RETURN;
+
+    /**
      * @brief Sets the format of the next saves, e.g. the one chosen in the "Save As..." dialog.
      **/
     void setFileFormat(ProjectFileFormatEnum format);
@@ -203,6 +216,10 @@ public:
     /// Whether the loaded project file has GUI data (false for a new project or a background save).
     /// It describes the loaded file, saving doesn't change it. See App.projectFileHasGuiData() in App.rst.
     bool fileHasGuiData() const WARN_UNUSED_RETURN;
+
+    /// Called when a node sets its position, size or colour (see Node::setPosition()), or a Viewer is created:
+    /// while a Python project runs, its file has GUI data.
+    void onGuiDataSet();
 
     /// Whether something in the project file was not loaded, so that saving would lose it (set before
     /// afterProjectLoad; warnings don't set it). See App.projectLoadedWithErrors() in App.rst.
@@ -217,14 +234,40 @@ public:
     static ProjectFileFormatEnum detectFileFormat(const QString& filePath) WARN_UNUSED_RETURN;
 
     /**
+     * @brief Whether filePath is a project saved as a Python script (eProjectFileFormatPython): its first or
+     * second line is NATRON_PROJECT_PYTHON_MAGIC. loadProject() loads such a file by running it.
+     **/
+    static bool isPythonProjectFile(const QString& filePath) WARN_UNUSED_RETURN;
+
+    /**
+     * @brief Whether filePath, chosen by the user (command line, macOS file-open event, drop), is opened as a project:
+     * a .ntp file, or a .py file that isPythonProjectFile(). Suffixes are compared case-insensitively, as on
+     * the file systems of macOS and Windows; other .py files are Python scripts (hasPythonFileExtension()).
+     **/
+    static bool isProjectFile(const QString& filePath) WARN_UNUSED_RETURN;
+
+    // Whether the suffix of filePath is NATRON_PYTHON_FILE_EXT (resp. NATRON_PROJECT_FILE_EXT), case-insensitively
+    static bool hasPythonFileExtension(const QString& filePath) WARN_UNUSED_RETURN;
+    static bool hasProjectFileExtension(const QString& filePath) WARN_UNUSED_RETURN;
+
+    /**
+     * @brief The file written by a save in eProjectFileFormatPython: the project settings, then the nodes
+     * (with the Viewers), written by the PyPlug exporter (NodeCollection::exportGroupToPython()).
+     * It is defined in NodeGroup.cpp, with that exporter.
+     **/
+    QString exportToPython() WARN_UNUSED_RETURN;
+
+    /**
      * @brief If fileName is the name of an auto-save, ending with .ntp.autosave (text, by Natron 2.5 and earlier)
      * or .ntp.binautosave (binary, by Natron 2.6 and later), possibly followed by a time hash for an untitled
      * project (".<digits>"), returns the position of ".ntp" and sets suffixSize to the size of the auto-save suffix
      * after it. Returns -1 otherwise, e.g. for the temporary file of a save (<auto-save name>.XXXXXX, see QSaveFile).
      * Natron 2.5 only looks for ".ntp.autosave", so it never offers to restore a binary auto-save, which it can't load. Its Project::clearAutoSavesDir() (when the user declines to restore one of its
      * own untitled auto-saves, and Cache > Clear all caches) still removes the untitled ones in the Autosaves directory.
+     * The auto-save of a Python project (eProjectFileFormatPython) is <name>.py.binautosave: the position of ".py"
+     * is returned. projectNameSize, if not null, is set to the size of the name of the project file (with its extension).
      **/
-    static int findAutoSaveSuffix(const QString& fileName, int* suffixSize = 0) WARN_UNUSED_RETURN;
+    static int findAutoSaveSuffix(const QString& fileName, int* suffixSize = 0, int* projectNameSize = 0) WARN_UNUSED_RETURN;
 
     bool isSaveUpToDate() const WARN_UNUSED_RETURN;
 
@@ -407,6 +450,15 @@ public:
      **/
     void makeRelativeToProject(std::string& str);
 
+    /**
+     * @brief Returns true if filePath starts with the [Project] path, directly or through another project path
+     * (e.g. [Shots] = [Project]/shots), while [Project] has no value, which is the case until the project is
+     * saved: the path would then be in the root folder of the file system. File parameters refuse such a path
+     * (#1539); unsetProjectPathMessage() is the message to show.
+     **/
+    bool usesUnsetProjectPath(const std::string& filePath) const WARN_UNUSED_RETURN;
+    static QString unsetProjectPathMessage(const std::string& filePath) WARN_UNUSED_RETURN;
+
     bool fixFilePath(const std::string& projectPathName, const std::string& newProjectPath,
                      std::string& filePath);
 
@@ -431,6 +483,7 @@ public:
     bool isFrameRangeLocked() const;
 
     void getFrameRange(double* first, double* last) const;
+    void setFrameRange(int first, int last);
 
     void unionFrameRangeWith(int first, int last);
 
@@ -536,6 +589,13 @@ private:
     bool loadProjectImpl(const QString & path, const QString & name, bool isUntitledAutosave, bool attemptToLoadAutosave, bool isNamedAutoSave);
     NodesRestoreStatus loadProjectInternal(const QString & path, const QString & name, bool isAutoSave,
                                            bool isUntitledAutosave, bool* mustSave) WARN_UNUSED_RETURN;
+
+    // Loads a project saved in eProjectFileFormatPython (see loadProjectImpl())
+    void loadPythonProjectInternal(const QString & path, const QString & name);
+
+    // The end of both loads: takes the project lock (a lock file), unless an auto-save was loaded, runs the
+    // afterProjectLoad callback and processes the pending events
+    void finishLoad(bool isAutoSave);
 
     QString saveProjectInternal(const QString & path, const QString & name, bool autosave, bool updateProjectProperties, QStringList* warnings,
                                 ProjectFileFormatEnum format);

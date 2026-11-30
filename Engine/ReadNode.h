@@ -34,6 +34,8 @@
 
 #define kNatronReadNodeParamDecodingPluginChoice "decodingPluginChoice"
 #define kNatronReadNodeParamDecodingPluginID "decodingPluginID"
+// the major and minor version of the decoder, -1 if unknown (#1681)
+#define kNatronReadNodeParamDecodingPluginVersion "decodingPluginVersion"
 
 #define kNatronReadNodeOCIOParamInputSpace "ocioInputSpace"
 
@@ -122,6 +124,7 @@ private:
     virtual void onMetadataRefreshed(const NodeMetadata& metadata) OVERRIDE FINAL;
     virtual void initializeKnobs() OVERRIDE FINAL;
     virtual void onKnobsAboutToBeLoaded(const NodeSerializationPtr& serialization) OVERRIDE FINAL;
+    virtual void onKnobsLoaded() OVERRIDE FINAL;
     virtual bool knobChanged(KnobI* k,
                              ValueChangedReasonEnum reason,
                              ViewSpec view,
@@ -129,11 +132,11 @@ private:
                              bool originatedFromMainThread) OVERRIDE FINAL;
     virtual StatusEnum getRegionOfDefinition(U64 hash, double time, const RenderScale & scale, ViewIdx view, RectD* rod) OVERRIDE WARN_UNUSED_RETURN;
     virtual void getFrameRange(double *first, double *last) OVERRIDE FINAL;
-    virtual void getComponentsNeededAndProduced(double time, ViewIdx view,
-                                                EffectInstance::ComponentsNeededMap* comps,
-                                                double* passThroughTime,
-                                                int* passThroughView,
-                                                int* passThroughInput) OVERRIDE;
+    virtual ComponentsNeededStatusEnum getComponentsNeededAndProduced(double time, ViewIdx view,
+                                                                      EffectInstance::ComponentsNeededMap* comps,
+                                                                      double* passThroughTime,
+                                                                      int* passThroughView,
+                                                                      int* passThroughInput) OVERRIDE WARN_UNUSED_RETURN;
     virtual StatusEnum beginSequenceRender(double first,
                                            double last,
                                            double step,
@@ -144,7 +147,7 @@ private:
                                            bool draftMode,
                                            ViewIdx view,
                                            bool isOpenGLRender,
-                                           const EffectInstance::OpenGLContextEffectDataPtr& glContextData) OVERRIDE FINAL WARN_UNUSED_RETURN;
+                                           void* glContextData) OVERRIDE FINAL WARN_UNUSED_RETURN;
     virtual StatusEnum endSequenceRender(double first,
                                          double last,
                                          double step,
@@ -155,7 +158,7 @@ private:
                                          bool draftMode,
                                          ViewIdx view,
                                          bool isOpenGLRender,
-                                         const EffectInstance::OpenGLContextEffectDataPtr& glContextData) OVERRIDE FINAL WARN_UNUSED_RETURN;
+                                         void* glContextData) OVERRIDE FINAL WARN_UNUSED_RETURN;
     virtual StatusEnum render(const RenderActionArgs& args) OVERRIDE WARN_UNUSED_RETURN;
     virtual void getRegionsOfInterest(double time,
                                       const RenderScale & scale,
@@ -181,6 +184,25 @@ private:
     virtual bool onOverlayFocusLost(double time, const RenderScale & renderScale, ViewIdx view) OVERRIDE FINAL WARN_UNUSED_RETURN;
     std::unique_ptr<ReadNodePrivate> _imp;
 };
+
+// The "Plugin Version" knob of ReadNode and WriteNode, the version of their decoder or encoder (#1681), used by both:
+
+// Sets both dimensions of versionKnob without calling knobChanged(); (-1, -1) is unknown
+void setPluginVersionKnob(const KnobIntPtr& versionKnob, int major, int minor);
+
+// Sets versionKnob to the version of embedded if it is the plug-in of pluginID: the project saves it, and loads that
+// version. Else (e.g. the plug-in saved in the project is not installed) the version is kept, so that the project
+// still saves it.
+void syncPluginVersionKnob(const KnobIntPtr& versionKnob, const NodePtr& embedded, const std::string& pluginID);
+
+// The version of the embedded plug-in to create (kCreateNodeArgsPropPluginVersion): unless the user chose another file
+// or plug-in, the one in versionKnob, saved in the project (or given to createNode()), not the newest one;
+// getPluginBinary() falls back to the closest major above, else the newest, if that major is not installed. A node
+// saved without the version, i.e. by a Natron older than 2.6 (a 2.6 node always has one once its plug-in was created),
+// gets the lowest major, the closest above 0: e.g. ReadSVG 3, not ReadSVG 4 (openfx-arena#224). This assumes that a
+// plug-in never adds a major below the one that Natron 2.5 had. A new node gets the newest major.
+void setPluginVersionCreateArgs(const KnobIntPtr& versionKnob, bool userEdited, const NodeSerializationPtr& serialization,
+                                CreateNodeArgs* args);
 
 NATRON_NAMESPACE_EXIT
 
