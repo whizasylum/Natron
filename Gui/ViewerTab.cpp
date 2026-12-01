@@ -403,7 +403,43 @@ ViewerTab::ViewerTab(const std::list<NodeGuiPtr> & existingNodesContext,
     QObject::connect( _imp->secondInputImage, SIGNAL(currentIndexChanged(QString)), this, SLOT(onSecondInputNameChanged(QString)) );
     _imp->firstRowLayout->addWidget(_imp->secondInputImage);
 
-    _imp->firstRowLayout->addStretch();
+    // Nuke-like look: channels on the left, the A / B inputs in the middle, the tools on the right.
+    // The row is emptied and filled again in that order.
+    {
+        QLayoutItem* item;
+        while ( ( item = _imp->firstRowLayout->takeAt(0) ) ) {
+            QFrame* isLine = qobject_cast<QFrame*>( item->widget() );
+            if ( isLine && (isLine->frameShape() == QFrame::VLine) ) {
+                isLine->deleteLater();
+            }
+            delete item;
+        }
+        QBoxLayout* l = _imp->firstRowLayout;
+        l->addWidget(_imp->layerChoice);
+        l->addWidget(_imp->alphaChannelChoice);
+        l->addWidget(_imp->viewerChannels);
+        l->addStretch();
+        l->addWidget(_imp->firstInputLabel);
+        l->addWidget(_imp->firstInputImage);
+        l->addWidget(_imp->compositingOperatorLabel);
+        l->addWidget(_imp->compositingOperator);
+        l->addWidget(_imp->secondInputLabel);
+        l->addWidget(_imp->secondInputImage);
+        l->addStretch();
+        l->addWidget(_imp->clipToProjectFormatButton);
+        l->addWidget(_imp->fullFrameProcessingButton);
+        l->addWidget(_imp->enableViewerRoI);
+        addSpacer(l);
+        l->addWidget(_imp->activateRenderScale);
+        l->addWidget(_imp->renderScaleCombo);
+        addSpacer(l);
+        l->addWidget(_imp->refreshButton);
+        l->addWidget(_imp->pauseButton);
+        addSpacer(l);
+        l->addWidget(_imp->syncViewerButton);
+        l->addWidget(_imp->centerViewerButton);
+        l->addWidget(_imp->zoomCombobox);
+    }
 
     /*2nd row of buttons*/
     _imp->secondSettingsRow = new QWidget(this);
@@ -441,7 +477,7 @@ ViewerTab::ViewerTab(const std::list<NodeGuiPtr> & existingNodesContext,
     _imp->gainSlider = new ScaleSliderQWidget(-6, 6, 0.0, false, ScaleSliderQWidget::eDataTypeDouble, getGui(), eScaleTypeLinear, _imp->secondSettingsRow);
     QObject::connect( _imp->gainSlider, SIGNAL(editingFinished(bool)), this, SLOT(onGainSliderEditingFinished(bool)) );
     _imp->gainSlider->setToolTip(gainTt);
-    _imp->secondRowLayout->addWidget(_imp->gainSlider);
+    _imp->secondRowLayout->addWidget(_imp->gainSlider, 1); // Nuke-like look: the sliders take the width of the row
 
     QString autoContrastToolTip( QString::fromUtf8("<p><b>") + tr("Auto-contrast:") + QString::fromUtf8("</b></p><p>") + tr(
                                      "Automatically adjusts the gain and the offset applied "
@@ -489,7 +525,7 @@ ViewerTab::ViewerTab(const std::list<NodeGuiPtr> & existingNodesContext,
     QObject::connect( _imp->gammaSlider, SIGNAL(editingFinished(bool)), this, SLOT(onGammaSliderEditingFinished(bool)) );
     _imp->gammaSlider->setToolTip(gammaTt);
     QObject::connect( _imp->gammaSlider, SIGNAL(positionChanged(double)), this, SLOT(onGammaSliderValueChanged(double)) );
-    _imp->secondRowLayout->addWidget(_imp->gammaSlider);
+    _imp->secondRowLayout->addWidget(_imp->gammaSlider, 1);
 
     _imp->viewerColorSpace = new ComboBox(_imp->secondSettingsRow);
     _imp->viewerColorSpace->setToolTip( QString::fromUtf8( "<p><b>") + tr("Viewer color process:") + QString::fromUtf8("</b></p><p>") + tr(
@@ -497,7 +533,9 @@ ViewerTab::ViewerTab(const std::list<NodeGuiPtr> & existingNodesContext,
                                             "on screen. All the color pipeline "
                                             "is linear, thus the process converts from linear "
                                             "to your monitor's colorspace.") + QString::fromUtf8("</p>") );
-    _imp->secondRowLayout->addWidget(_imp->viewerColorSpace);
+    // Nuke-like look: the viewer process is in the first row, after the channels
+    _imp->firstRowLayout->insertSpacing( 3, TO_DPIX(8) );
+    _imp->firstRowLayout->insertWidget(4, _imp->viewerColorSpace);
 
     _imp->viewerColorSpace->addItem( QString::fromUtf8("Linear(None)") );
     _imp->viewerColorSpace->addItem( QString::fromUtf8("sRGB") );
@@ -616,6 +654,7 @@ ViewerTab::ViewerTab(const std::list<NodeGuiPtr> & existingNodesContext,
 
     _imp->currentFrameBox = new SpinBox(_imp->playerButtonsContainer, SpinBox::eSpinBoxTypeInt);
     _imp->currentFrameBox->setValue(0);
+    _imp->currentFrameBox->setObjectName( QString::fromUtf8("currentFrameBox") );
     _imp->currentFrameBox->setAlignment(Qt::AlignVCenter | Qt::AlignHCenter);
     _imp->currentFrameBox->setToolTip( QString::fromUtf8("<p><b>") + tr("Current frame number") + QString::fromUtf8("</b></p>") );
 
@@ -954,7 +993,8 @@ ViewerTab::ViewerTab(const std::list<NodeGuiPtr> & existingNodesContext,
     _imp->playerLayout->addWidget(_imp->playBackInputButton);
     _imp->playerLayout->addWidget(_imp->playBackInputSpinbox);
 
-    _imp->playerLayout->addStretch();
+    // Nuke-like look: fps and modes on the left, the playback buttons in the middle
+    _imp->playerLayout->addSpacing( TO_DPIX(10) );
 
     _imp->playerLayout->addWidget(_imp->canEditFpsBox);
     _imp->playerLayout->addSpacing( TO_DPIX(5) );
@@ -991,7 +1031,6 @@ ViewerTab::ViewerTab(const std::list<NodeGuiPtr> & existingNodesContext,
     _imp->playerLayout->addSpacing( TO_DPIX(10) );
 
 
-    _imp->playerLayout->addStretch();
     _imp->playerLayout->addStretch();
 
     _imp->playerLayout->addWidget(_imp->playBackOutputSpinbox);
