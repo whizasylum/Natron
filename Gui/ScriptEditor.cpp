@@ -292,10 +292,19 @@ ScriptEditor::reloadFont()
     int fontSize = appPTR->getCurrentSettings()->getSEFontSize();
     QFont font(fontFamily, fontSize);
 
-    if ( font.exactMatch() ) {
-        _imp->inputEdit->setFont(font);
-        _imp->outputEdit->setFont(font);
+    if ( !font.exactMatch() ) {
+        // The family is not available: keep the size the user asked for, in the application font. Without this
+        // the editor silently used the interface font size, whatever "Font Size" said.
+        font = QApplication::font();
+        font.setPointSize(fontSize);
     }
+    _imp->inputEdit->setFont(font);
+    _imp->outputEdit->setFont(font);
+    // The application stylesheet gives every widget the interface font (see Gui::loadStyleSheet), which wins
+    // over setFont(): the font of the editor has to be given as a stylesheet of the two widgets.
+    const QString css = QString::fromUtf8("font-family: \"%1\"; font-size: %2pt;").arg( font.family() ).arg(fontSize);
+    _imp->inputEdit->setStyleSheet(css);
+    _imp->outputEdit->setStyleSheet(css);
 }
 
 void
