@@ -62,6 +62,10 @@ NodeGraph::checkForHints(bool shiftdown,
     NodePtr internalNode = selectedNode->getNode();
     bool doMergeHints = shiftdown && controlDown;
     bool doConnectionHints = controlDown;
+    // As in Nuke: a node that has no connection yet is inserted in the wire it is dropped on, without a modifier
+    if ( !controlDown && !shiftdown && !internalNode->hasInputConnected() && !internalNode->hasOutputConnected() ) {
+        doConnectionHints = true;
+    }
 
     //Ignore hints for backdrops
     BackdropGui* isBd = dynamic_cast<BackdropGui*>( selectedNode.get() );

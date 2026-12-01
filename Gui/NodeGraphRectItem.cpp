@@ -26,7 +26,11 @@
 
 #include "NodeGraphRectItem.h"
 
+#include <algorithm> // min
+
 #include <QPainter>
+#include <QPainterPath>
+#include <QLinearGradient>
 
 NATRON_NAMESPACE_ENTER
 
@@ -34,15 +38,56 @@ NodeGraphRectItem::NodeGraphRectItem(QGraphicsItem *parent,
                                      int cornerRadiusPx)
 : QGraphicsRectItem(parent)
 , _cornerRadiusPx(cornerRadiusPx)
+, _nodeBodyLook(false)
 {
 }
 
 void
 NodeGraphRectItem::paint(QPainter *painter, const QStyleOptionGraphicsItem* /*option*/, QWidget* /*widget*/)
 {
-    painter->setPen(pen());
-    painter->setBrush(brush());
-    painter->drawRoundedRect(rect(), _cornerRadiusPx, _cornerRadiusPx);
+    if ( !_nodeBodyLook || (brush().style() != Qt::SolidPattern) ) {
+        painter->setPen( pen() );
+        painter->setBrush( brush() );
+        painter->drawRoundedRect(rect(), _cornerRadiusPx, _cornerRadiusPx);
+
+        return;
+    }
+
+    const QColor c = brush().color();
+    const QRectF r = rect();
+    const QColor dark(44, 46, 52);
+    const QColor lessDark(62, 64, 71);
+
+    struct Mix
+    {
+        static QColor of(const QColor& a, const QColor& b, double t)
+        {
+            return QColor( (int)(a.red() + (b.red() - a.red()) * t + 0.5),
+                           (int)(a.green() + (b.green() - a.green()) * t + 0.5),
+                           (int)(a.blue() + (b.blue() - a.blue()) * t + 0.5) );
+        }
+    };
+
+    QPainterPath path;
+    path.addRoundedRect(r, _cornerRadiusPx, _cornerRadiusPx);
+
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing, true);
+
+    QLinearGradient body( r.topLeft(), r.bottomLeft() );
+    body.setColorAt( 0., Mix::of(lessDark, c, 0.25) );
+    body.setColorAt( 1., Mix::of(dark, c, 0.12) );
+    painter->fillPath(path, body);
+
+    const double bandHeight = std::min(r.height() / 5., 6.);
+    painter->setClipPath(path, Qt::IntersectClip);
+    painter->fillRect(QRectF(r.left(), r.top(), r.width(), bandHeight), c);
+    painter->setClipping(false);
+
+    painter->setPen( QPen(QColor(12, 12, 14), 1.) );
+    painter->setBrush(Qt::NoBrush);
+    painter->drawPath(path);
+    painter->restore();
 }
 
 NATRON_NAMESPACE_EXIT

@@ -585,8 +585,11 @@ NodeGui::createGui()
         return; // throw exception instead?
     }
     // Rounded node bodies. Backdrops stay square: their title frame and resize handle are square too.
-    int cornerRadiusPx = dynamic_cast<BackdropGui*>(this) ? 0 : TO_DPIX(4);
+    const bool isBackdrop = dynamic_cast<BackdropGui*>(this) != 0;
+    int cornerRadiusPx = isBackdrop ? 0 : TO_DPIX(6);
     _boundingBox = new NodeGraphRectItem(this, cornerRadiusPx);
+    // Nodes have a dark body with a band of their colour (see NodeGraphRectItem::paint) and a light name
+    _boundingBox->setNodeBodyLook(!isBackdrop);
     _boundingBox->setZValue(depth);
 
     if ( mustFrameName() ) {
@@ -633,7 +636,7 @@ NodeGui::createGui()
 
     _nameItem = new NodeGraphTextItem(getDagGui(), this, false);
     _nameItem->setPlainText( QString::fromUtf8( node->getLabel().c_str() ) );
-    _nameItem->setDefaultTextColor( QColor(0, 0, 0, 255) );
+    _nameItem->setDefaultTextColor( isBackdrop ? QColor(0, 0, 0, 255) : QColor(205, 205, 210, 255) );
     //_nameItem->setFont( QFont(appFont,appFontSize) );
     _nameItem->setZValue(depth + 1);
 
@@ -3147,6 +3150,10 @@ NodeGui::setNameItemHtml(const QString & name,
 
     finalText.prepend( QString::fromUtf8("<div align=\"center\">") );
     finalText.append( QString::fromUtf8("</div>") );
+    if ( !mustFrameName() ) {
+        // The label's font tag carries black, the default colour of the knob: on the dark body it becomes light
+        finalText.replace( QString::fromUtf8("color=\"#000000\""), QString::fromUtf8("color=\"#cdcdd2\"") );
+    }
 
     int startFontTag = finalText.indexOf( QString::fromUtf8("<font size=") );
     int endFontTag = -1;
@@ -3161,9 +3168,14 @@ NodeGui::setNameItemHtml(const QString & name,
     }
 
     QFont f;
-    QColor color = Qt::black;
+    // the body of a node is dark (see NodeGraphRectItem::paint): its name is light unless the user chose a colour
+    const QColor defaultTextColor = mustFrameName() ? QColor(Qt::black) : QColor(205, 205, 210);
+    QColor color = defaultTextColor;
     if (startFontTag != -1) {
         KnobGuiString::parseFont(finalText, &f, &color);
+        if ( color == QColor(Qt::black) ) {
+            color = defaultTextColor;
+        }
         //Remove font from the HTML
         finalText.remove(startFontTag, endFontTag - startFontTag);
     } else {

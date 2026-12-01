@@ -44,6 +44,7 @@ class NodeGraphRectItem
 : public QGraphicsRectItem
 {
     int _cornerRadiusPx;
+    bool _nodeBodyLook;
 public:
 
     NodeGraphRectItem(QGraphicsItem *parent,
@@ -52,6 +53,13 @@ public:
     virtual ~NodeGraphRectItem()
     {
 
+    }
+
+    // The body of a node: dark, tinted by the colour of the brush, with a band of that colour at the top
+    void setNodeBodyLook(bool enabled)
+    {
+        _nodeBodyLook = enabled;
+        update();
     }
 
     void setCornerRadiusPx(int cornerRadiusPx)
