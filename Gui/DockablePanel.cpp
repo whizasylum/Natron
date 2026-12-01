@@ -179,9 +179,12 @@ DockablePanel::DockablePanel(Gui* gui,
         }
     }
 
-    const QSize mediumBSize( TO_DPIX(NATRON_MEDIUM_BUTTON_SIZE), TO_DPIY(NATRON_MEDIUM_BUTTON_SIZE) );
-    const QSize mediumIconSize( TO_DPIX(NATRON_MEDIUM_BUTTON_ICON_SIZE), TO_DPIY(NATRON_MEDIUM_BUTTON_ICON_SIZE) );
-    int iconSize = TO_DPIX(NATRON_MEDIUM_BUTTON_ICON_SIZE);
+    // Nuke-like look: small buttons in the title strip of a panel
+    const int headerButtonSize = 18;
+    const int headerIconSize = headerButtonSize - NATRON_BUTTON_BORDER;
+    const QSize mediumBSize( TO_DPIX(headerButtonSize), TO_DPIY(headerButtonSize) );
+    const QSize mediumIconSize( TO_DPIX(headerIconSize), TO_DPIY(headerIconSize) );
+    int iconSize = TO_DPIX(headerIconSize);
     QColor currentColor;
     if (headerMode != eHeaderModeNoHeader) {
         _imp->_headerWidget = new QFrame(this);

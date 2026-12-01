@@ -484,13 +484,20 @@ ScaleSliderQWidget::paintEvent(QPaintEvent* /*e*/)
     }
 
     /*drawing X axis*/
-    double lineYpos = height() - 1 - fontM.height()  - TO_DPIY(TICK_HEIGHT) / 2;
-    p.drawLine(0, lineYpos, width() - 1, lineYpos);
+    // Nuke-like look: a dark track, the ticks hang under it
+    const int trackHalf = TO_DPIY(2);
+    double lineYpos = height() - 1 - fontM.height()  - TO_DPIY(TICK_HEIGHT) + trackHalf - 1;
+    {
+        const QRectF track(0.5, std::floor(lineYpos) - trackHalf + 0.5, width() - 1, 2 * trackHalf);
+        p.fillRect( track, QColor(0, 0, 0, 110) );
+        p.setPen( QColor(0, 0, 0, 170) );
+        p.drawRect(track);
+    }
 
     double tickBottom = _imp->zoomCtx.toZoomCoordinates( 0, height() - 1 - fontM.height() ).y();
     double tickTop = _imp->zoomCtx.toZoomCoordinates( 0, height() - 1 - fontM.height()  - TO_DPIY(TICK_HEIGHT) ).y();
-    const double smallestTickSizePixel = std::min(60., width() / 4.); // tick size (in pixels) for alpha = 0.
-    const double largestTickSizePixel = 120.; // tick size (in pixels) for alpha = 1.
+    const double smallestTickSizePixel = std::min(10., width() / 8.); // tick size (in pixels) for alpha = 0.
+    const double largestTickSizePixel = 60.; // tick size (in pixels) for alpha = 1.
     const double rangePixel =  width();
     const double range_min = btmLeft.x();
     const double range_max =  topRight.x();
@@ -519,7 +526,7 @@ ScaleSliderQWidget::paintEvent(QPaintEvent* /*e*/)
         QColor color(textColor);
         color.setAlphaF(alpha);
         QPen pen(color);
-        pen.setWidthF(1.9);
+        pen.setWidthF(1.);
         p.setPen(pen);
 
         // for Int slider, because smallTickSize is at least 1, isFloating can never be true
@@ -530,6 +537,7 @@ ScaleSliderQWidget::paintEvent(QPaintEvent* /*e*/)
         if (renderFloating) {
             QPointF tickBottomPos = _imp->zoomCtx.toWidgetCoordinates(value, tickBottom);
             QPointF tickTopPos = _imp->zoomCtx.toWidgetCoordinates(value, tickTop);
+            tickTopPos.setY(std::floor(lineYpos) + trackHalf + 1);
 
             p.drawLine(tickBottomPos, tickTopPos);
         }
@@ -538,7 +546,8 @@ ScaleSliderQWidget::paintEvent(QPaintEvent* /*e*/)
             const int tickSizePixel = rangePixel * tickSize / range;
             const QString s = QString::number(value);
             const int sSizePixel =  fontM.horizontalAdvance(s);
-            if (tickSizePixel > sSizePixel) {
+            // the ticks are dense (Nuke-like look): only label those that are far enough apart
+            if ( (tickSizePixel > sSizePixel) && ( tickSizePixel >= TO_DPIX(40) ) ) {
                 const int sSizeFullPixel = sSizePixel + minTickSizeTextPixel;
                 double alphaText = 1.0; //alpha;
                 if (tickSizePixel < sSizeFullPixel) {
@@ -632,8 +641,13 @@ ScaleSliderQWidget::paintEvent(QPaintEvent* /*e*/)
         p.setPen(pen);
     }
     // the magic 2.8 factor is here so that the full antialiased circle is not clipped
-    p.drawEllipse(QPointF(positionValue, lineYpos), TO_DPIX(SLIDER_HEIGHT/2.8), TO_DPIX(SLIDER_HEIGHT/2.8));
+    // Nuke-like look: a small upright bar instead of a disc
     p.setRenderHints(rh);
+    {
+        const int halfW = TO_DPIX(2);
+        const int halfH = TO_DPIY(6);
+        p.drawRect( QRectF(std::floor(positionValue) - halfW + 0.5, std::floor(lineYpos) - halfH + 0.5, 2 * halfW, 2 * halfH) );
+    }
 #endif
 } // paintEvent
 
