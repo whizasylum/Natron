@@ -887,6 +887,10 @@ NodeGui::adjustSizeToContent(int *w,
     } else {
         *h = std::max( (double)*h, labelBbox.height() * 1.2 );
     }
+    // Nodes with a one-line name all have the same height, whatever the font tag of their label
+    if ( !mustFrameName() ) {
+        *h = std::max( *h, (int)TO_DPIY(NODE_HEIGHT) );
+    }
     if (_pluginIcon && _pluginIcon->isVisible() && _presetIcon && _presetIcon->isVisible()) {
         int iconsHeight = _pluginIcon->boundingRect().height() + _presetIcon->boundingRect().height();
         *h = std::max(*h, iconsHeight);
@@ -3178,6 +3182,14 @@ NodeGui::setNameItemHtml(const QString & name,
         }
         //Remove font from the HTML
         finalText.remove(startFontTag, endFontTag - startFontTag);
+        // All node names have the same size: the size of the label's font tag is only kept when the user changed
+        // it (6 is the default of the label's font size, and the application font size is what a label typed
+        // before any change gets). Otherwise a node whose panel was opened got a bigger name than the others.
+        const int interfaceFontSize = QApplication::font().pointSize();
+        if ( !mustFrameName() && ( (f.pointSize() == 6) || (f.pointSize() == interfaceFontSize) ) ) {
+            finalText.replace( QString::fromUtf8("<font size=\"%1\"").arg( f.pointSize() ), QString::fromUtf8("<font") );
+            f.setPointSize(interfaceFontSize);
+        }
     } else {
         f = QApplication::font();
     }
