@@ -217,7 +217,7 @@ KnobGui::createGUI(QWidget* fieldContainer,
         if (spacing > 0) {
             layout->addSpacing( TO_DPIX(spacing) );
         }
-        if (label) {
+        if ( label && !isLabelAfterWidget() ) {
             if (_imp->warningIndicator) {
                 layout->addWidget(_imp->warningIndicator);
             }
@@ -243,6 +243,20 @@ KnobGui::createGUI(QWidget* fieldContainer,
         createWidget(layout);
         onHasModificationsChanged();
         updateToolTip();
+    }
+
+    // Nuke-like look: the label of a check box is on its right, in the field
+    if ( label && isLabelAfterWidget() ) {
+        if ( labelContainer && labelContainer->layout() ) {
+            if (_imp->warningIndicator) {
+                labelContainer->layout()->removeWidget(_imp->warningIndicator);
+            }
+            labelContainer->layout()->removeWidget(label);
+        }
+        if (_imp->warningIndicator) {
+            layout->addWidget(_imp->warningIndicator);
+        }
+        layout->addWidget(label);
     }
 
 

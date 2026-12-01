@@ -156,6 +156,8 @@ public:
 
     virtual bool shouldCreateLabel() const;
     virtual bool isLabelOnSameColumn() const;
+    // Nuke-like look: true if the label goes right after the widget instead of before it (check boxes)
+    virtual bool isLabelAfterWidget() const { return false; }
     virtual bool isLabelBold() const;
     virtual std::string getDescriptionLabel() const;
     QWidget* getFieldContainer() const;

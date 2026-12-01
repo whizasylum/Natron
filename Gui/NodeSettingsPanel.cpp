@@ -84,10 +84,11 @@ NodeSettingsPanel::NodeSettingsPanel(const MultiInstancePanelPtr & multiPanel,
 
 
     QObject::connect( this, SIGNAL(closeChanged(bool)), NodeUi.get(), SLOT(onSettingsPanelClosedChanged(bool)) );
-    const QSize mediumBSize( TO_DPIX(NATRON_MEDIUM_BUTTON_SIZE), TO_DPIY(NATRON_MEDIUM_BUTTON_SIZE) );
-    const QSize mediumIconSize( TO_DPIX(NATRON_MEDIUM_BUTTON_ICON_SIZE), TO_DPIY(NATRON_MEDIUM_BUTTON_ICON_SIZE) );
+    const int headerButtonSize = 18; // Nuke-like look: as the other buttons of the title strip (DockablePanel.cpp)
+    const QSize mediumBSize( TO_DPIX(headerButtonSize), TO_DPIY(headerButtonSize) );
+    const QSize mediumIconSize( TO_DPIX(headerButtonSize - NATRON_BUTTON_BORDER), TO_DPIY(headerButtonSize - NATRON_BUTTON_BORDER) );
     QPixmap pixSettings;
-    appPTR->getIcon(NATRON_PIXMAP_SETTINGS, TO_DPIX(NATRON_MEDIUM_BUTTON_ICON_SIZE), &pixSettings);
+    appPTR->getIcon(NATRON_PIXMAP_SETTINGS, TO_DPIX(headerButtonSize - NATRON_BUTTON_BORDER), &pixSettings);
     _settingsButton = new Button( QIcon(pixSettings), QString(), getHeaderWidget() );
     _settingsButton->setFixedSize(mediumBSize);
     _settingsButton->setIconSize(mediumIconSize);

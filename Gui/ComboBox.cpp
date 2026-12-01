@@ -308,7 +308,7 @@ ComboBox::paintEvent(QPaintEvent* /*e*/)
         double fw = frameWidth();
         QPen pen;
         if ( !hasFocus() ) {
-            pen.setColor(Qt::black);
+            pen.setColor( QColor(0, 0, 0, 150) ); // Nuke-like look: a discreet outline
         } else {
             double r, g, b;
             appPTR->getCurrentSettings()->getSelectionColor(&r, &g, &b);
@@ -324,7 +324,7 @@ ComboBox::paintEvent(QPaintEvent* /*e*/)
         QRectF roundedRect = bRect.adjusted(fw / 2., fw / 2., -fw, -fw);
         bRect.adjust(fw, fw, -fw, -fw);
         p.fillRect(bRect, fillColor);
-        double roundPixels = 3;
+        double roundPixels = 2;
         QPainterPath path;
         path.addRoundedRect(roundedRect, roundPixels, roundPixels);
         p.drawPath(path);

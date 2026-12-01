@@ -129,6 +129,7 @@ private:
 
 
     virtual void createWidget(QHBoxLayout* layout) OVERRIDE FINAL;
+    virtual bool isLabelAfterWidget() const OVERRIDE FINAL { return true; }
     virtual void _hide() OVERRIDE FINAL;
     virtual void _show() OVERRIDE FINAL;
     virtual void setEnabled() OVERRIDE FINAL;

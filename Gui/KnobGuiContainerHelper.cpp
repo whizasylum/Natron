@@ -47,7 +47,7 @@ CLANG_DIAG_ON(uninitialized)
 #include "Gui/TabGroup.h"
 
 #define NATRON_FORM_LAYOUT_LINES_SPACING 0
-#define NATRON_SETTINGS_VERTICAL_SPACING_PIXELS 3
+#define NATRON_SETTINGS_VERTICAL_SPACING_PIXELS 1 // Nuke-like look: tighter rows (was 3)
 
 
 NATRON_NAMESPACE_ENTER

@@ -683,7 +683,8 @@ KnobGui::hide()
     }
     if (_imp->labelContainer) {
         _imp->labelContainer->hide();
-    } else if (_imp->descriptionLabel) {
+    }
+    if ( _imp->descriptionLabel && ( !_imp->labelContainer || isLabelAfterWidget() ) ) {
         _imp->descriptionLabel->hide();
     }
 } // KnobGui::hide
@@ -717,7 +718,8 @@ KnobGui::show(int /*index*/)
 
     if (_imp->labelContainer) {
         _imp->labelContainer->show();
-    } else if (_imp->descriptionLabel) {
+    }
+    if ( _imp->descriptionLabel && ( !_imp->labelContainer || isLabelAfterWidget() ) ) {
         _imp->descriptionLabel->show();
     }
 }
