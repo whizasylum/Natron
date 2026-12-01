@@ -652,6 +652,10 @@ NodeGui::createGui()
     _persistentMessage->hide();
 
     _stateIndicator = new NodeGraphRectItem(this, cornerRadiusPx);
+    if (!isBackdrop) {
+        // a ring close to the node instead of a filled frame behind it
+        _stateIndicator->setOutlineLook(TO_DPIX(NATRON_STATE_INDICATOR_OFFSET) - 2.5);
+    }
     _stateIndicator->setZValue(depth - 1);
     _stateIndicator->hide();
 
@@ -2337,7 +2341,12 @@ NodeGui::refreshStateIndicator()
     } else if (_mergeHintActive) {
         _stateIndicator->setBrush(Qt::green);
     } else if (isSelected) {
-        _stateIndicator->setBrush(Qt::white);
+        // the selection colour of the interface (was white)
+        double r, g, b;
+        appPTR->getCurrentSettings()->getSelectionColor(&r, &g, &b);
+        QColor selectionColor;
+        selectionColor.setRgbF( Image::clamp<qreal>(r, 0., 1.), Image::clamp<qreal>(g, 0., 1.), Image::clamp<qreal>(b, 0., 1.) );
+        _stateIndicator->setBrush( mustFrameName() ? QColor(Qt::white) : selectionColor );
     } else if ( !message.isEmpty() && ( (type == 1) || (type == 2) ) ) {
         if (type == 1) {
             _stateIndicator->setBrush( QColor(128, 0, 0, 255) ); //< error

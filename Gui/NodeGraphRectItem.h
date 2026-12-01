@@ -45,6 +45,7 @@ class NodeGraphRectItem
 {
     int _cornerRadiusPx;
     bool _nodeBodyLook;
+    double _outlineInset; // < 0: not an outline
 public:
 
     NodeGraphRectItem(QGraphicsItem *parent,
@@ -59,6 +60,14 @@ public:
     void setNodeBodyLook(bool enabled)
     {
         _nodeBodyLook = enabled;
+        update();
+    }
+
+    // The state of a node (selected, rendering...): a ring in the colour of the brush around the node, drawn
+    // 'inset' pixels inside the rectangle, instead of a filled rectangle behind it
+    void setOutlineLook(double inset)
+    {
+        _outlineInset = inset;
         update();
     }
 

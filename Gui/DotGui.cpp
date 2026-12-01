@@ -131,8 +131,10 @@ DotGui::createGui()
     int stateOffset = TO_DPIX(NATRON_STATE_INDICATOR_OFFSET);
 
     diskShape->setRect( QRectF(topLeft.x(), topLeft.y(), diam, diam) );
+    diskShape->setPen( QPen(QColor(12, 12, 14), 1.) ); // as the outline of the other nodes
 
     ellipseIndicator = new QGraphicsEllipseItem(this);
+    stateOffset = TO_DPIX(3); // the ring is close to the disc
     ellipseIndicator->setRect( QRectF(topLeft.x() - stateOffset,
                                       topLeft.y() - stateOffset,
                                       diam + stateOffset * 2,
@@ -146,7 +148,13 @@ DotGui::refreshStateIndicator()
     bool showIndicator = true;
 
     if ( getIsSelected() ) {
-        ellipseIndicator->setBrush( QColor(255, 255, 255, 128) );
+        // a ring in the selection colour, as around the other nodes (was a translucent white disc)
+        double r, g, b;
+        appPTR->getCurrentSettings()->getSelectionColor(&r, &g, &b);
+        QColor selectionColor;
+        selectionColor.setRgbF(r, g, b);
+        ellipseIndicator->setBrush(Qt::NoBrush);
+        ellipseIndicator->setPen( QPen(selectionColor, 2.) );
     } else {
         showIndicator = false;
     }

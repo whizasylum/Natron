@@ -55,8 +55,8 @@
 
 #define EDGE_LENGTH_MIN 0.1
 #define ARROW_OFFSET 3 // offset of the arrow tip from the object border
-#define ARROW_SIZE_CONNECTED 14
-#define ARROW_SIZE_DISCONNECTED 10
+#define ARROW_SIZE_CONNECTED 11 // was 14: lighter wires
+#define ARROW_SIZE_DISCONNECTED 8 // was 10
 #define ARROW_HEAD_ANGLE ( (2 * M_PI) / 15 ) // 24 degrees opening angle is a nice thin arrow
 
 // number of offset pixels from the arrow that determine if a click is contained in the arrow or not
@@ -100,7 +100,7 @@ struct EdgePrivate
         , arrowHead()
         , dest()
         , source()
-        , defaultColor(Qt::black)
+        , defaultColor(132, 134, 140) // a soft grey on the dark graph (was black)
         , renderingColor(243, 149, 0)
         , useRenderingColor(false)
         , useHighlight(false)
@@ -128,7 +128,7 @@ Edge::Edge(int inputNb_,
 {
     _imp->dest = dest_;
 
-    setPen( QPen(Qt::black, 2, Qt::SolidLine, Qt::SquareCap, Qt::BevelJoin) );
+    setPen( QPen(Qt::black, 1.4, Qt::SolidLine, Qt::SquareCap, Qt::BevelJoin) );
     _imp->initLabel();
     setAcceptedMouseButtons(Qt::LeftButton);
     initLine();
@@ -167,7 +167,7 @@ Edge::Edge(const NodeGuiPtr & src,
 {
     _imp->source = src;
     assert(src);
-    setPen( QPen(Qt::black, 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin) );
+    setPen( QPen(Qt::black, 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin) );
     setAcceptedMouseButtons(Qt::LeftButton);
     initLine();
     //setFlag(QGraphicsItem::ItemStacksBehindParent);
@@ -778,7 +778,7 @@ Edge::paint(QPainter *painter,
 
     QColor color, arrowColor;
     if (_imp->useSelected) {
-        color = arrowColor = Qt::white;
+        color = arrowColor = QColor(225, 225, 228); // a little softer than white
     } else if (_imp->useHighlight) {
         color = arrowColor = Qt::green;
     } else if (_imp->useRenderingColor) {

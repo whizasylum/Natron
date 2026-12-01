@@ -39,12 +39,25 @@ NodeGraphRectItem::NodeGraphRectItem(QGraphicsItem *parent,
 : QGraphicsRectItem(parent)
 , _cornerRadiusPx(cornerRadiusPx)
 , _nodeBodyLook(false)
+, _outlineInset(-1.)
 {
 }
 
 void
 NodeGraphRectItem::paint(QPainter *painter, const QStyleOptionGraphicsItem* /*option*/, QWidget* /*widget*/)
 {
+    if ( (_outlineInset >= 0.) && (brush().style() == Qt::SolidPattern) ) {
+        const QRectF ring = rect().adjusted(_outlineInset, _outlineInset, -_outlineInset, -_outlineInset);
+        const double radius = _cornerRadiusPx + 2.;
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing, true);
+        painter->setPen( QPen(brush().color(), 2.) );
+        painter->setBrush(Qt::NoBrush);
+        painter->drawRoundedRect(ring, radius, radius);
+        painter->restore();
+
+        return;
+    }
     if ( !_nodeBodyLook || (brush().style() != Qt::SolidPattern) ) {
         painter->setPen( pen() );
         painter->setBrush( brush() );
