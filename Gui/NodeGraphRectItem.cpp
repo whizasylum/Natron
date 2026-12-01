@@ -75,8 +75,8 @@ NodeGraphRectItem::paint(QPainter *painter, const QStyleOptionGraphicsItem* /*op
     painter->setRenderHint(QPainter::Antialiasing, true);
 
     QLinearGradient body( r.topLeft(), r.bottomLeft() );
-    body.setColorAt( 0., Mix::of(lessDark, c, 0.25) );
-    body.setColorAt( 1., Mix::of(dark, c, 0.12) );
+    body.setColorAt( 0., Mix::of(lessDark, c, 0.50) );
+    body.setColorAt( 1., Mix::of(dark, c, 0.34) );
     painter->fillPath(path, body);
 
     const double bandHeight = std::min(r.height() / 5., 6.);
