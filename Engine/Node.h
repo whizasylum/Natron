@@ -1398,6 +1398,12 @@ public:
     bool getHideInputsKnobValue() const;
     void setHideInputsKnobValue(bool hidden);
 
+    /// Tells the GUI that the value returned by getHideInputsKnobValue() changed
+    void notifyHideInputsChanged()
+    {
+        Q_EMIT hideInputsKnobChanged( getHideInputsKnobValue() );
+    }
+
     int getFrameStepKnobValue() const;
 
     void refreshFormatParamChoice(const std::vector<ChoiceOption>& entries, int defValue, bool loadingProject);

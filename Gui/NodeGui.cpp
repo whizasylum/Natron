@@ -53,6 +53,7 @@ CLANG_DIAG_ON(uninitialized)
 #include "Engine/Knob.h"
 #include "Engine/MergingEnum.h"
 #include "Engine/Node.h"
+#include "Engine/Teleport.h"
 #include "Engine/NodeGroup.h"
 #include "Engine/GroupInput.h"
 #include "Engine/GroupOutput.h"
@@ -1808,6 +1809,8 @@ NodeGui::setUserSelected(bool b)
 
     refreshEdgesVisility();
     refreshStateIndicator();
+    // the hidden links of the Teleport nodes connected to this node are drawn while it is selected
+    refreshTeleportOutputs(false);
 }
 
 bool
@@ -1861,7 +1864,37 @@ NodeGui::connectEdge(int edgeNumber)
 
     refreshEdgesVisility();
 
+    if ( dynamic_cast<Teleport*>( node->getEffectInstance().get() ) ) {
+        // a Teleport node shows the name of its source
+        setNameItemHtml(QString::fromUtf8( node->getLabel().c_str() ), _nodeLabel);
+    }
+
     return true;
+}
+
+void
+NodeGui::refreshTeleportOutputs(bool refreshNames)
+{
+    NodePtr node = getNode();
+
+    if (!node) {
+        return;
+    }
+    const NodesWList& outputs = node->getGuiOutputs();
+    for (NodesWList::const_iterator it = outputs.begin(); it != outputs.end(); ++it) {
+        NodePtr output = it->lock();
+        if ( !output || !dynamic_cast<Teleport*>( output->getEffectInstance().get() ) ) {
+            continue;
+        }
+        NodeGuiPtr outputGui = std::dynamic_pointer_cast<NodeGui>( output->getNodeGui() );
+        if (!outputGui) {
+            continue;
+        }
+        outputGui->refreshEdgesVisility();
+        if (refreshNames) {
+            outputGui->setNameItemHtml(QString::fromUtf8( output->getLabel().c_str() ), outputGui->_nodeLabel);
+        }
+    }
 }
 
 Edge*
@@ -3082,11 +3115,22 @@ NodeGui::getOutputArrow() const
 }
 
 void
-NodeGui::setNameItemHtml(const QString & name,
+NodeGui::setNameItemHtml(const QString & nodeName,
                          const QString & label)
 {
     if ( !_graph->getGui() || !_nameItem) {
         return;
+    }
+    QString name = nodeName;
+    {
+        // a Teleport node shows the name of its source, after an arrow, in place of its own name
+        NodePtr node = getNode();
+        if ( node && dynamic_cast<Teleport*>( node->getEffectInstance().get() ) ) {
+            NodePtr source = node->getGuiInput(0);
+            if (source) {
+                name = QString::fromUtf8("\xe2\x86\x92 ") + QString::fromUtf8( source->getLabel().c_str() );
+            }
+        }
     }
     QString textLabel;
 
@@ -3509,6 +3553,8 @@ NodeGui::onInternalNameChanged(const QString & s)
     }
 
     setNameItemHtml(s, _nodeLabel);
+    // the Teleport nodes connected to this node show its name
+    refreshTeleportOutputs(true);
 
     if (_settingsPanel) {
         _settingsPanel->setName(s);

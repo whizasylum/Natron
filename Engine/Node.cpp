@@ -60,6 +60,7 @@
 #include "Engine/CreateNodeArgs.h"
 #include "Engine/DiskCacheNode.h"
 #include "Engine/Dot.h"
+#include "Engine/Teleport.h"
 #include "Engine/EffectInstance.h"
 #include "Engine/Format.h"
 #include "Engine/FileSystemModel.h"
@@ -4998,6 +4999,12 @@ Node::refreshCreatedViews(KnobI* knob, bool silent)
 bool
 Node::getHideInputsKnobValue() const
 {
+    // the link to the input of a Teleport node is hidden unless its "Show inputs" parameter is checked
+    const Teleport* isTeleport = dynamic_cast<const Teleport*>( _imp->effect.get() );
+    if (isTeleport) {
+        return !isTeleport->getShowInputs();
+    }
+
     KnobBoolPtr k = _imp->hideInputs.lock();
 
     if (!k) {

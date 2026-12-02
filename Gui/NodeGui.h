@@ -541,6 +541,9 @@ public Q_SLOTS:
     void refreshEdgesVisility(bool hovered);
     void refreshEdgesVisility();
 
+    /// Refreshes the links (and the names if refreshNames) of the Teleport nodes connected to the output of this node
+    void refreshTeleportOutputs(bool refreshNames);
+
     void onPreviewImageComputed();
 
 Q_SIGNALS:

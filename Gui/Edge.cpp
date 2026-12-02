@@ -39,6 +39,7 @@
 #include "Gui/NodeGraphTextItem.h"
 #include "Gui/GuiApplicationManager.h"
 #include "Engine/Node.h"
+#include "Engine/Teleport.h"
 #include "Engine/Image.h"
 #include "Engine/Settings.h"
 #include "Engine/ViewerInstance.h"
@@ -323,6 +324,11 @@ Edge::computeVisibility(bool hovered) const
 
     ///Determine whether the edge should be visible or not
     bool isSelected = dst->getIsSelected();
+    if ( !isSelected && dynamic_cast<Teleport*>( effect.get() ) ) {
+        // the hidden link of a Teleport node is also drawn when its source is selected
+        NodeGuiPtr teleportSrc = _imp->source.lock();
+        isSelected = teleportSrc && teleportSrc->getIsSelected();
+    }
     bool hideInputsKnobValue = dst ? dst->getNode()->getHideInputsKnobValue() : false;
     if ( (_imp->isRotoMask || (hideInputsKnobValue && !isSelected)) && !_imp->isOutputEdge ) {
         return false;
