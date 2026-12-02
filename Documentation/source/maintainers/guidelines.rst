@@ -13,8 +13,8 @@ OpenFX repositories built with it: `openfx
 <https://github.com/NatronGitHub/openfx-gmic>`_. Unless a rule says otherwise,
 it applies to all of these repositories; `Differences between the
 repositories`_ lists the exceptions. Other chapters have the details:
-:doc:`contributing` (branches, tests, the CHANGELOG), :doc:`github-builds`
-(the CI and the packages) and :doc:`issue-triage`.
+:doc:`contributing` (branches, tests, the CHANGELOG) and :doc:`github-builds`
+(the CI and the packages).
 
 The project has a single maintainer, so most of these rules exist to save
 review time and CI runs, and to keep the release branches mergeable.
@@ -237,6 +237,11 @@ The workflows are described in :doc:`github-builds`; the rules are:
   its first build step (within 2 minutes of starting). A job cancelled because
   a newer run superseded it (``concurrency``) doesn't count: judge the newer
   run. A job that ran and failed is red.
+- **In the package workflows (weekly, on demand, pre-release tags), the macOS
+  DMGs are also tested on macOS 15,** besides the latest runner: that test
+  blocks publishing when it runs and fails (known failures excepted), but not
+  when it gets no runner (none assigned after 2.5 to 3 hours, or the job
+  ended without one).
 - **Test locally before every push, but only what the change affects:** build
   the changed targets and run the tests that cover the changed code (and,
   where CI lacks them, the GUI tests, plug-ins or Natron-Tests it touches);
@@ -261,8 +266,7 @@ The workflows are described in :doc:`github-builds`; the rules are:
   repositories publish their weekly builds on their ``natron_testing``
   release. Each Natron pre-release tag is also
   created on the plug-in repositories, and every package workflow builds the
-  plug-ins at that tag (not yet on macOS and Windows, #2051; see
-  :doc:`github-builds`).
+  plug-ins at that tag (see :doc:`github-builds`).
 - **macOS deployment target:** CI builds, which aren't shipped, target the
   runner's macOS; only the release builds target macOS 14.0. Natron 2.6
   supports macOS 14 and later, arm64 and x86_64.
@@ -299,12 +303,15 @@ openfx-io, openfx-misc, openfx-arena, openfx-gmic and osmesa-install. They
 were agreed on 2026-11-30, and the mechanism is
 `#2156 <https://github.com/NatronGitHub/Natron/issues/2156>`_.
 
-- **Until #2156 lands,** every repository keeps its current weekly runs and
+- **Status:** Natron follows these rules (its workflows, the
+  ``sdk_release.sh`` script and the reusable ``weekly_release.yml``: see
+  :doc:`github-builds`). Each other repository switches when it calls
+  ``weekly_release.yml``; until then it keeps its current weekly runs and
   artifacts: a weekly run is skipped only if the default branch's head is
   the commit that the last scheduled run tested, and never for jobs that
-  build against a moving upstream or use a rolling toolchain; Natron's and openfx-gmic's weekly runs are never
-  skipped; artifacts are kept at least 14 days. A repository switches once
-  the shared workflow and the SDK archives are published.
+  build against a moving upstream or use a rolling toolchain;
+  openfx-gmic's weekly runs are never skipped; artifacts are kept at least
+  14 days.
 - **When:** scheduled runs are weekly, never nightly. The plug-in
   repositories and openfx run on Saturday (03:17 UTC), Natron on Sunday, so
   that Natron's weekly packages use Saturday's plug-in builds. On top of that
@@ -615,7 +622,11 @@ Issues
   with a minimal reproduction (openfx-gmic: a ``gmic`` command line).
   openfx-io drafts them first in an issue labelled ``upstream`` and
   ``prio:low``, and files nothing upstream before the 2.6 release.
-- See :doc:`issue-triage` for Natron's open issues.
+- **The labels are the triage:** Natron's open issues by priority are the
+  `prio:high <https://github.com/NatronGitHub/Natron/issues?q=is%3Aissue+is%3Aopen+label%3Aprio%3Ahigh>`__,
+  `prio:normal <https://github.com/NatronGitHub/Natron/issues?q=is%3Aissue+is%3Aopen+label%3Aprio%3Anormal>`__
+  and `prio:low <https://github.com/NatronGitHub/Natron/issues?q=is%3Aissue+is%3Aopen+label%3Aprio%3Alow>`__
+  queries. :doc:`issue-triage` is an older snapshot, kept for its method.
 
 Tests
 -----
@@ -736,8 +747,9 @@ Differences between the repositories
    * - Merge method
      - Natron: squash for one issue, rebase for several (see `Pull
        requests`_). openfx-io: one commit per pull request (review fixes
-       squashed). openfx-arena: squash. openfx: upstream OpenFX is merged in
-       regularly, with a real merge commit.
+       squashed). openfx-arena: squash. openfx-gmic: squash for one issue,
+       rebase for several. openfx: upstream OpenFX is merged in regularly,
+       with a real merge commit.
    * - CHANGELOG
      - Every pull request has a ``### CHANGELOG`` section. Natron's collection
        also reads those of the plug-in repositories (see
@@ -874,3 +886,7 @@ and the rule each one replaced, so that the rules themselves need no dates:
        platform and architecture always (it replaced "kept at least 14
        days"). The plug-in repositories reuse Natron's SDKs. One shared
        script in Natron, called through a pinned reusable workflow.
+   * - 2026-12-01
+     - The macOS DMGs are also tested on macOS 15, in every run that builds
+       them: blocking when that test runs and fails, not when it gets no
+       runner.

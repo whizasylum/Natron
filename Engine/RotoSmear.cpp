@@ -94,6 +94,10 @@ RotoSmear::getRegionOfDefinition(U64 hash,
 {
     StatusEnum st = EffectInstance::getRegionOfDefinition(hash, time, scale, view, rod);
 
+    if (st == eStatusFailed) {
+        // the RoD of the input failed: so does this one, as in RotoPaint::getRegionOfDefinition() (#2165)
+        return st;
+    }
     if (st != eStatusOK) {
         rod->x1 = rod->y1 = rod->x2 = rod->y2 = 0.;
     }
@@ -107,7 +111,8 @@ RotoSmear::getRegionOfDefinition(U64 hash,
 
     if ( rod->isNull() ) {
         *rod = maskRod;
-    } else {
+    } else if ( !maskRod.isNull() ) {
+        // a stroke without points has an empty RoD: merging it would add the origin (#2144)
         rod->merge(maskRod);
     }
 

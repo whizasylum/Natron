@@ -19,8 +19,11 @@
 // What the Roto node renders, compared with the expected alpha:
 // - the feather ramp of a shape, outward and inward (#157);
 // - overlapping feathers (#147);
-// - the Mask input, with and without Bg input (#367);
-// - a RotoPaint node without shapes, after an input whose RoD does not contain the origin (#2073).
+// - the Mask input, with and without Bg input (#367), also when the node renders at full scale then downscales (#2038),
+//   and disabled (#2194);
+// - a RotoPaint node without shapes, after an input whose RoD does not contain the origin (#2073);
+// - the RoD of a stroke without points, which is empty, is not merged (#2144);
+// - the mix with a Bg input whose RoD starts on an odd pixel, when the node renders at full scale then downscales (#2199).
 //
 // With a feather fall-off of 1, the alpha of a feather of width w at the distance d from the opaque edge is
 // (1 - d / w)^2 (the feather patches interpolate 1 - d / w, and paintFeather() in Engine/RotoContext.cpp squares it).
@@ -54,6 +57,7 @@
 #include "Engine/ParallelRenderArgs.h"
 #include "Engine/RotoContext.h"
 #include "Engine/RotoItem.h"
+#include "Engine/RotoStrokeItem.h"
 #include "Engine/TimeLine.h"
 
 #include "TestUtils.h"
@@ -66,7 +70,7 @@ const int kMaskInput = 10; // the Mask input of Roto and RotoPaint (ROTOPAINT_MA
 // The rasterization of the feather patches (8 bits, sampled at pixel centers or close)
 const double kRampTolerance = 0.02;
 
-// The alpha channel of a rendered image (0 outside its bounds)
+// The alpha channel of a rendered image (0 outside its bounds, and everywhere if there is no image)
 class Alpha
 {
 public:
@@ -78,7 +82,7 @@ public:
     double at(int x,
               int y) const
     {
-        return channel(x, y, (int)_image->getComponentsCount() - 1);
+        return _image ? channel(x, y, (int)_image->getComponentsCount() - 1) : 0.;
     }
 
     // the first channel (red for RGBA), 0 outside the bounds
@@ -117,11 +121,12 @@ regionOfDefinition(const NodePtr& node,
     return (stat == eStatusFailed) ? RectD() : rod;
 }
 
-// Renders the output of node over its RoD at kTime, view 0 and the scale of mipmapLevel, as an interactive render:
-// a null image if the render failed.
+// Renders the output of node over window (by default its RoD) at kTime, view 0 and the scale of mipmapLevel, as an
+// interactive render: a null image if the render failed.
 ImagePtr
 renderFrame(const NodePtr& node,
-            unsigned int mipmapLevel = 0)
+            unsigned int mipmapLevel = 0,
+            const RectI& window = RectI())
 {
     EffectInstancePtr effect = node->getEffectInstance();
     const ViewIdx view(0);
@@ -131,7 +136,7 @@ renderFrame(const NodePtr& node,
     if ( rod.isNull() ) {
         return ImagePtr();
     }
-    const RectI renderWindow = rod.toPixelEnclosing( mipmapLevel, effect->getAspectRatio(-1) );
+    const RectI renderWindow = window.isNull() ? rod.toPixelEnclosing( mipmapLevel, effect->getAspectRatio(-1) ) : window;
     RenderingFlagSetter flagIsRendering(node);
     AbortableRenderInfoPtr abortInfo = AbortableRenderInfo::create(false, 0);
     ParallelRenderArgsSetter frameRenderArgs( kTime, view,
@@ -237,6 +242,39 @@ protected:
     NodePtr makeRoto()
     {
         return _nodes.create(PLUGINID_NATRON_ROTO);
+    }
+
+    // A Constant through a Card3D (the settings of #2073), whose RoD does not contain the origin. A null node if
+    // Card3D is missing (the test is then skipped) or cannot be set up (a failure is recorded).
+    NodePtr makeCard3D()
+    {
+        if ( !NatronTest::requirePlugins({ "net.sf.openfx.Card3D" }, "openfx-misc") ) {
+            return NodePtr();
+        }
+        NodePtr constant = _nodes.create(PLUGINID_OFX_CONSTANT);
+        NodePtr card = _nodes.create("net.sf.openfx.Card3D");
+        if ( !constant || !card || !card->connectInput(constant, 0) ) {
+            ADD_FAILURE() << "cannot make the Card3D";
+
+            return NodePtr();
+        }
+        KnobDoublePtr rotate = std::dynamic_pointer_cast<KnobDouble>( card->getKnobByName("cardRotate") );
+        KnobDoublePtr uniformScale = std::dynamic_pointer_cast<KnobDouble>( card->getKnobByName("cardUniformScale") );
+        if (!rotate || !uniformScale) {
+            ADD_FAILURE() << "Card3D parameters not found";
+
+            return NodePtr();
+        }
+        rotate->setValues(40., 40., 20., ViewSpec::all(), eValueChangedReasonNatronInternalEdited);
+        uniformScale->setValue(0.7);
+        const RectD rod = regionOfDefinition(card);
+        if ( rod.isNull() || (rod.x1 <= 0.) || (rod.y1 <= 0.) ) {
+            ADD_FAILURE() << "the RoD of the Card3D contains the origin";
+
+            return NodePtr();
+        }
+
+        return card;
     }
 
     NatronTest::ProjectResetScope _projectReset;
@@ -466,6 +504,40 @@ TEST_F(RotoRenderTest, MaskInput)
     }
 }
 
+// #2038: an effect that does not support render scale renders at full scale, then the result is downscaled. The host
+// masking applies to the full-scale render: the mask, rendered at the requested scale, is upscaled first. At mipmap
+// level 1, the output is that of MaskInput at half the coordinates.
+TEST_F(RotoRenderTest, MaskInputFullScaleThenDownscale)
+{
+    if (!_havePlugins) {
+        return;
+    }
+    // Bg: transparent gray
+    NodePtr bg = _nodes.create(PLUGINID_OFX_CONSTANT);
+    ASSERT_TRUE( bool(bg) );
+    KnobColorPtr color = std::dynamic_pointer_cast<KnobColor>( bg->getKnobByName("color") );
+    ASSERT_TRUE( bool(color) );
+    color->setValues(0.5, 0.5, 0.5, 0., ViewSpec::all(), eValueChangedReasonNatronInternalEdited);
+
+    NodePtr roto = makeRoto();
+    ASSERT_TRUE( bool(roto) );
+    ASSERT_TRUE( bool( makePolygon(roto->getRotoContext(), kSquare, 0.) ) );
+    ASSERT_TRUE( roto->connectInput(bg, 0) );
+    NodePtr mask = makeRoto();
+    ASSERT_TRUE( bool(mask) );
+    ASSERT_TRUE( bool( makePolygon(mask->getRotoContext(), { {250., 550.}, {550., 550.}, {550., 250.}, {250., 250.} }, 0.) ) );
+    ASSERT_TRUE( roto->connectInput(mask, kMaskInput) );
+    ASSERT_TRUE( roto->isMaskEnabled(kMaskInput) );
+    roto->getEffectInstance()->setSupportsRenderScaleMaybe(EffectInstance::eSupportsNo);
+
+    const Alpha alpha( renderFrame(roto, 1) );
+    EXPECT_EQ(1., alpha.at(150, 150)); // (300, 300) at full scale: in the shape and in the mask
+    EXPECT_EQ(0., alpha.at(75, 75)); // (150, 150): in the shape, not in the mask: Bg
+    EXPECT_EQ(0.5, alpha.firstChannelAt(75, 75));
+    EXPECT_EQ(0., alpha.at(250, 250)); // (500, 500): in the mask, not in the shape: Bg
+    EXPECT_EQ(0.5, alpha.firstChannelAt(250, 250));
+}
+
 // #367: without Bg input, outside the mask the output is transparent black.
 TEST_F(RotoRenderTest, MaskInputWithoutBg)
 {
@@ -486,6 +558,41 @@ TEST_F(RotoRenderTest, MaskInputWithoutBg)
     EXPECT_EQ(0., alpha.firstChannelAt(150, 150));
 }
 
+// #2194: with the Mask input disabled (its checkbox off), the shapes are not limited to the mask. Where the RoD of the
+// mask did not meet the render window, Roto was the identity of its Bg input even with the mask disabled, so the
+// shapes were clipped to the RoD of the mask.
+TEST_F(RotoRenderTest, DisabledMaskInput)
+{
+    if (!_havePlugins) {
+        return;
+    }
+    NodePtr roto = makeRoto();
+    ASSERT_TRUE( bool(roto) );
+    ASSERT_TRUE( bool( makePolygon(roto->getRotoContext(), kSquare, 0.) ) );
+    // a mask whose RoD (around (0, 0) to (50, 50)) does not meet the square
+    NodePtr mask = makeRoto();
+    ASSERT_TRUE( bool(mask) );
+    ASSERT_TRUE( bool( makePolygon(mask->getRotoContext(), { {0., 50.}, {50., 50.}, {50., 0.}, {0., 0.} }, 0.) ) );
+    ASSERT_TRUE( roto->connectInput(mask, kMaskInput) );
+    ASSERT_TRUE( roto->isMaskEnabled(kMaskInput) );
+    {
+        // enabled: nothing of the square is in the mask
+        const Alpha alpha( renderFrame(roto) );
+        EXPECT_EQ(0., alpha.at(250, 250));
+    }
+    KnobBoolPtr enabled = std::dynamic_pointer_cast<KnobBool>( roto->getKnobByName(kEnableMaskKnobName "_Mask") );
+    ASSERT_TRUE( bool(enabled) );
+    enabled->setValue(false);
+    ASSERT_FALSE( roto->isMaskEnabled(kMaskInput) );
+    {
+        const ImagePtr image = renderFrame(roto);
+        ASSERT_TRUE( bool(image) );
+        const Alpha alpha(image);
+        EXPECT_EQ(1., alpha.at(250, 250));
+        EXPECT_EQ(1., alpha.at(150, 350));
+    }
+}
+
 // #2073: a RotoPaint node without shapes is a pass-through. Its RoD was the RoD of its input merged with the empty
 // RoD of its shapes, at the origin: after a Card3D whose RoD does not contain the origin, it was larger than the
 // image the node renders (its input's). The viewer does not draw the tiles that the image does not cover entirely,
@@ -495,29 +602,15 @@ TEST_F(RotoRenderTest, NoShapeAfterCard3D)
     if (!_havePlugins) {
         return;
     }
-    if ( !NatronTest::requirePlugins({ "net.sf.openfx.Card3D" }, "openfx-misc") ) {
+    NodePtr card = makeCard3D();
+    if (!card) {
         return;
     }
-    NodePtr constant = _nodes.create(PLUGINID_OFX_CONSTANT);
-    ASSERT_TRUE( bool(constant) );
-    NodePtr card = _nodes.create("net.sf.openfx.Card3D");
-    ASSERT_TRUE( bool(card) );
-    ASSERT_TRUE( card->connectInput(constant, 0) );
-    // the settings of the issue
-    KnobDoublePtr rotate = std::dynamic_pointer_cast<KnobDouble>( card->getKnobByName("cardRotate") );
-    ASSERT_TRUE( bool(rotate) );
-    rotate->setValues(40., 40., 20., ViewSpec::all(), eValueChangedReasonNatronInternalEdited);
-    KnobDoublePtr uniformScale = std::dynamic_pointer_cast<KnobDouble>( card->getKnobByName("cardUniformScale") );
-    ASSERT_TRUE( bool(uniformScale) );
-    uniformScale->setValue(0.7);
     NodePtr rotoPaint = _nodes.create(PLUGINID_NATRON_ROTOPAINT);
     ASSERT_TRUE( bool(rotoPaint) );
     ASSERT_TRUE( rotoPaint->connectInput(card, 0) );
 
     const RectD cardRoD = regionOfDefinition(card);
-    ASSERT_FALSE( cardRoD.isNull() );
-    ASSERT_GT(cardRoD.x1, 0.); // the RoD does not contain the origin
-    ASSERT_GT(cardRoD.y1, 0.);
     const RectD rod = regionOfDefinition(rotoPaint);
     EXPECT_EQ(cardRoD.x1, rod.x1);
     EXPECT_EQ(cardRoD.y1, rod.y1);
@@ -536,4 +629,93 @@ TEST_F(RotoRenderTest, NoShapeAfterCard3D)
                                                            << ", window " << window.x1 << ',' << window.y1 << ' '
                                                            << window.x2 << ',' << window.y2;
     }
+}
+
+// #2144: a stroke without points (here a smear stroke, as at the start of a paint stroke) has an empty RoD, at the
+// origin. It was merged with the RoD of the other shapes, and the RoD of the smear node of the stroke with the RoD
+// of its input: both RoDs were extended to the origin.
+TEST_F(RotoRenderTest, EmptyStrokeAfterCard3D)
+{
+    if (!_havePlugins) {
+        return;
+    }
+    NodePtr card = makeCard3D();
+    if (!card) {
+        return;
+    }
+    const RectD cardRoD = regionOfDefinition(card);
+    NodePtr rotoPaint = _nodes.create(PLUGINID_NATRON_ROTOPAINT);
+    ASSERT_TRUE( bool(rotoPaint) );
+    ASSERT_TRUE( rotoPaint->connectInput(card, 0) );
+    const RotoContextPtr context = rotoPaint->getRotoContext();
+    ASSERT_TRUE( bool(context) );
+    RotoStrokeItemPtr stroke = context->makeStroke(eRotoStrokeTypeSmear, "Empty", false);
+    ASSERT_TRUE( bool(stroke) );
+    // a paint stroke lives on the frame where it was painted (its life time is "Single" by default)
+    stroke->getLifeTimeFrameKnob()->setValue( (int)kTime );
+    ASSERT_TRUE( stroke->isActivated(kTime) );
+    ASSERT_TRUE( stroke->getBoundingBox(kTime).isNull() );
+
+    // the smear node is the first of the tree, after the input of RotoPaint
+    NodePtr smear = stroke->getEffectNode();
+    ASSERT_TRUE( bool(smear) );
+    const RectD smearRoD = regionOfDefinition(smear);
+    EXPECT_EQ(cardRoD.x1, smearRoD.x1);
+    EXPECT_EQ(cardRoD.y1, smearRoD.y1);
+    EXPECT_EQ(cardRoD.x2, smearRoD.x2);
+    EXPECT_EQ(cardRoD.y2, smearRoD.y2);
+
+    // with a shape, the RoD of the shapes is the RoD of that shape
+    BezierPtr square = makePolygon(context, kSquare, 0.);
+    ASSERT_TRUE( bool(square) );
+    const RectD squareRoD = square->getBoundingBox(kTime);
+    ASSERT_GT(squareRoD.x1, 0.);
+    ASSERT_GT(squareRoD.y1, 0.);
+    RectD maskRoD;
+    context->getMaskRegionOfDefinition(kTime, ViewIdx(0), &maskRoD);
+    EXPECT_EQ(squareRoD.x1, maskRoD.x1);
+    EXPECT_EQ(squareRoD.y1, maskRoD.y1);
+    EXPECT_EQ(squareRoD.x2, maskRoD.x2);
+    EXPECT_EQ(squareRoD.y2, maskRoD.y2);
+}
+
+// #2199: an effect that does not support render scale renders at full scale, then the result is downscaled. Its mix
+// with its Bg input uses Bg rendered at the requested scale, upscaled first. When the RoD of Bg starts on an odd pixel,
+// the upscaled Bg doesn't cover the first full-scale column of the render window, which was then read uninitialized.
+// Here Bg (a Roto node: its red channel is 0) starts at x = 251; at mipmap level 1, the render window starts at
+// x = 125, i.e. 250 at full scale. (The test covers the read by the mix, applyMaskMix(), not the copy of the channels
+// that the effect does not process: Roto processes all four.) The uninitialized memory may happen to be zero, so the
+// test may pass without the fix; the ctest test TestsUninitializedUpscale runs it with the allocator filling new
+// memory (MallocScribble on macOS, MALLOC_PERTURB_ on Linux), which makes it fail without the fix.
+TEST_F(RotoRenderTest, FullScaleThenDownscaleBgStartsOnOddPixel)
+{
+    if (!_havePlugins) {
+        return;
+    }
+    NodePtr bg = makeRoto();
+    ASSERT_TRUE( bool(bg) );
+    ASSERT_TRUE( bool( makePolygon(bg->getRotoContext(), { {251., 450.}, {451., 450.}, {451., 50.}, {251., 50.} }, 0.) ) );
+    const RectD bgRoD = regionOfDefinition(bg);
+    ASSERT_EQ(251., bgRoD.x1);
+
+    NodePtr roto = makeRoto();
+    ASSERT_TRUE( bool(roto) );
+    ASSERT_TRUE( bool( makePolygon(roto->getRotoContext(), kSquare, 0.) ) );
+    ASSERT_TRUE( roto->connectInput(bg, 0) );
+    roto->getEffectInstance()->setSupportsRenderScaleMaybe(EffectInstance::eSupportsNo);
+    KnobDoublePtr mix = std::dynamic_pointer_cast<KnobDouble>( roto->getKnobByName("hostMix") );
+    ASSERT_TRUE( bool(mix) );
+    mix->setValue(0.5);
+
+    // a window inside the RoD of the Roto node (100..451 x 50..450 at full scale), starting at x = 250 at full scale;
+    // small, so that its temporary images often reuse freed memory, and MallocScribble fills them
+    const RectI window(125, 50, 130, 60);
+    const Alpha alpha( renderFrame(roto, 1, window) );
+    for (int y = window.y1; y < window.y2; ++y) {
+        for (int x = window.x1; x < window.x2; ++x) {
+            // the red channels of the Roto node and of Bg (or nothing, at x = 250 at full scale) are 0
+            ASSERT_EQ(0., alpha.firstChannelAt(x, y)) << "x=" << x << " y=" << y;
+        }
+    }
+    EXPECT_GT(alpha.at(window.x1, window.y1), 0.); // the window was rendered
 }

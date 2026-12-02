@@ -768,8 +768,10 @@ Settings::initializeKnobsColorManagement()
         _customOcioConfigFile->setDefaultAllDimensionsEnabled(false);
     }
 
-    _customOcioConfigFile->setHintToolTip( tr("OpenColorIO configuration file (config.ocio) to use when \"%1\" "
-                                              "is selected as the OpenColorIO config.").arg( QString::fromUtf8(NATRON_CUSTOM_OCIO_CONFIG_NAME) ) );
+    _customOcioConfigFile->setHintToolTip( tr("The OpenColorIO configuration used when \"%1\" is selected: the path of a "
+                                              "configuration file (config.ocio), or, if the OpenColorIO plug-ins use "
+                                              "OpenColorIO 2.2 or later, the URI of a built-in configuration, such as "
+                                              "ocio://default (ocio://studio-config-latest needs OpenColorIO 2.3).").arg( QString::fromUtf8(NATRON_CUSTOM_OCIO_CONFIG_NAME) ) );
     _ocioTab->addKnob(_customOcioConfigFile);
 
     _warnOcioConfigKnobChanged = AppManager::createKnob<KnobBool>( this, tr("Warn on OpenColorIO config change") );
@@ -2263,6 +2265,14 @@ Settings::restoreSettings(bool useDefault)
     _restoringSettings = false;
 } // restoreSettings
 
+// The built-in configs of OpenColorIO ("ocio://default" since 2.2, "ocio://studio-config-latest" since 2.3) are not
+// files: the plug-ins give the URI to OCIO::Config::CreateFromFile(), which resolves it.
+static bool
+isOcioBuiltinConfigUri(const QString& config)
+{
+    return config.startsWith( QString::fromUtf8("ocio://") );
+}
+
 bool
 Settings::tryLoadOpenColorIOConfig()
 {
@@ -2284,7 +2294,7 @@ Settings::tryLoadOpenColorIOConfig()
         configFile = QString::fromUtf8( file.c_str() );
     }
     if ( !configFile.isEmpty() ) {
-        if ( !QFile::exists(configFile) )  {
+        if ( !isOcioBuiltinConfigUri(configFile) && !QFile::exists(configFile) )  {
             Dialogs::errorDialog( "OpenColorIO", tr("%1: No such file.").arg(configFile).toStdString() );
 
             return false;
@@ -2336,9 +2346,14 @@ Settings::tryLoadOpenColorIOConfig()
     std::string stdConfigFile = configFile.toStdString();
     qputenv( NATRON_OCIO_ENV_VAR_NAME, stdConfigFile.c_str() );
 
-    std::string configPath = SequenceParsing::removePath(stdConfigFile);
-    if ( !configPath.empty() && (configPath[configPath.size() - 1] == '/') ) {
-        configPath.erase(configPath.size() - 1, 1);
+    std::string configPath;
+    // a built-in config has no folder: the projects keep the value of their [OCIO] path variable
+    // (Project::onOCIOConfigPathChanged())
+    if ( !isOcioBuiltinConfigUri(configFile) ) {
+        configPath = SequenceParsing::removePath(stdConfigFile);
+        if ( !configPath.empty() && (configPath[configPath.size() - 1] == '/') ) {
+            configPath.erase(configPath.size() - 1, 1);
+        }
     }
     appPTR->onOCIOConfigPathChanged(configPath);
 
@@ -2902,22 +2917,43 @@ Settings::makeHTMLDocumentation(bool genHTML) const
 
 void
 Settings::populateSystemFonts(const QSettings& settings,
-                              const std::vector<std::string>& fonts)
+                              const std::vector<std::string>& fonts,
+                              const std::vector<std::string>& scriptEditorFonts,
+                              const std::string& fixedPitchFamily)
 {
     std::vector<ChoiceOption> options(fonts.size());
     for (std::size_t i = 0; i < fonts.size(); ++i) {
         options[i].id = fonts[i];
     }
     _systemFontChoice->populateChoices(options);
-    _scriptEditorFontChoice->populateChoices(options);
+    std::vector<ChoiceOption> scriptEditorOptions(scriptEditorFonts.size());
+    for (std::size_t i = 0; i < scriptEditorFonts.size(); ++i) {
+        scriptEditorOptions[i].id = scriptEditorFonts[i];
+    }
+    _scriptEditorFontChoice->populateChoices(scriptEditorOptions);
 
     for (U32 i = 0; i < fonts.size(); ++i) {
         if (fonts[i] == NATRON_FONT) {
             _systemFontChoice->setDefaultValue(i);
         }
-        if (fonts[i] == NATRON_SCRIPT_FONT) {
-            _scriptEditorFontChoice->setDefaultValue(i);
+    }
+    int scriptFont = -1;
+    int fixedPitchFont = -1;
+    for (U32 i = 0; i < scriptEditorFonts.size(); ++i) {
+        if (scriptEditorFonts[i] == NATRON_SCRIPT_FONT) {
+            scriptFont = i;
         }
+        if ( !fixedPitchFamily.empty() && (scriptEditorFonts[i] == fixedPitchFamily) ) {
+            fixedPitchFont = i;
+        }
+    }
+    // without NATRON_SCRIPT_FONT (most Linux systems), the first family of the list would be the default,
+    // often a proportional font: the fixed-pitch family of the system is used instead
+    if (scriptFont < 0) {
+        scriptFont = fixedPitchFont;
+    }
+    if (scriptFont >= 0) {
+        _scriptEditorFontChoice->setDefaultValue(scriptFont);
     }
     ///Now restore properly the system font choice
     {
@@ -2936,8 +2972,8 @@ Settings::populateSystemFonts(const QSettings& settings,
         QString name = QString::fromUtf8( _scriptEditorFontChoice->getName().c_str() );
         if ( settings.contains(name) ) {
             std::string value = settings.value(name).toString().toStdString();
-            for (U32 i = 0; i < fonts.size(); ++i) {
-                if (fonts[i] == value) {
+            for (U32 i = 0; i < scriptEditorFonts.size(); ++i) {
+                if (scriptEditorFonts[i] == value) {
                     _scriptEditorFontChoice->setValue(i);
                     break;
                 }
@@ -3386,7 +3422,7 @@ Settings::doOCIOStartupCheckIfNeeded()
                 // ignore exceptions
             }
             QString customFile = QString::fromUtf8( file.c_str() );
-            if ( !customFile.isEmpty() && QFile::exists(customFile) ) {
+            if ( !customFile.isEmpty() && ( isOcioBuiltinConfigUri(customFile) || QFile::exists(customFile) ) ) {
                 return;
             }
             if ( customFile.isEmpty() ) {

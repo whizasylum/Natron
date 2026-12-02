@@ -185,10 +185,6 @@ static void removeFromLayersList(const std::list<ImagePlaneDesc>& toRemove,
 const std::vector<std::string>&
 EffectInstance::getUserPlanes() const
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getOrCreateTLSData();
-    assert(tls);
-    tls->userPlaneStrings.clear();
-
     std::list<ImagePlaneDesc> projectLayers = getApp()->getProject()->getProjectDefaultLayers();
 
 
@@ -196,11 +192,21 @@ EffectInstance::getUserPlanes() const
     getNode()->getUserCreatedComponents(&userCreatedLayers);
     mergeLayersList(userCreatedLayers, &projectLayers);
 
-
+    std::vector<std::string> planes;
+    planes.reserve( projectLayers.size() );
     for (std::list<ImagePlaneDesc>::iterator it = projectLayers.begin(); it != projectLayers.end(); ++it) {
-        std::string ofxPlane = ImagePlaneDesc::mapPlaneToOFXPlaneString(*it);
-        tls->userPlaneStrings.push_back(ofxPlane);
+        planes.push_back( ImagePlaneDesc::mapPlaneToOFXPlaneString(*it) );
     }
+
+    // The values of kNatronOfxExtraCreatedPlanes point into these strings: replace them only when the planes changed,
+    // so that the strings a plug-in got from an earlier read stay valid when it reads the property again (#2030).
+    // They are per thread, so another thread never replaces them under a plug-in that reads them.
+    EffectTLSDataPtr tls = _imp->getOrCreateTLSData();
+    assert(tls);
+    if (tls->userPlaneStrings != planes) {
+        tls->userPlaneStrings.swap(planes);
+    }
+
     return tls->userPlaneStrings;
 }
 
@@ -223,13 +229,13 @@ EffectInstance::clearPluginMemoryChunks()
 void
 EffectInstance::setCanSetValue(bool can)
 {
-    _imp->tlsData->getOrCreateTLSData()->canSetValue.push_back(can);
+    _imp->getOrCreateTLSData()->canSetValue.push_back(can);
 }
 
 void
 EffectInstance::invalidateCanSetValueFlag()
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
 
     assert(tls);
     assert( !tls->canSetValue.empty() );
@@ -239,7 +245,7 @@ EffectInstance::invalidateCanSetValueFlag()
 bool
 EffectInstance::isDuringActionThatCanSetValue() const
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
 
     if (!tls) {
         return true;
@@ -256,7 +262,7 @@ EffectInstance::isDuringActionThatCanSetValue() const
 void
 EffectInstance::setNodeRequestThreadLocal(const NodeFrameRequestPtr & nodeRequest)
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
 
     if (!tls) {
         assert(false);
@@ -292,7 +298,7 @@ EffectInstance::setParallelRenderArgsTLS(double time,
                                          bool draftMode,
                                          const RenderStatsPtr & stats)
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getOrCreateTLSData();
+    EffectTLSDataPtr tls = _imp->getOrCreateTLSData();
     std::list<ParallelRenderArgsPtr>& argsList = tls->frameArgs;
     ParallelRenderArgsPtr args = std::make_shared<ParallelRenderArgs>();
 
@@ -328,7 +334,7 @@ EffectInstance::setParallelRenderArgsTLS(double time,
 bool
 EffectInstance::getThreadLocalRotoPaintTreeNodes(NodesList* nodes) const
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
 
     if (!tls) {
         return false;
@@ -344,7 +350,7 @@ EffectInstance::getThreadLocalRotoPaintTreeNodes(NodesList* nodes) const
 void
 EffectInstance::setDuringPaintStrokeCreationThreadLocal(bool duringPaintStroke)
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getOrCreateTLSData();
+    EffectTLSDataPtr tls = _imp->getOrCreateTLSData();
 
     tls->frameArgs.back()->isDuringPaintStrokeCreation = duringPaintStroke;
 }
@@ -352,7 +358,7 @@ EffectInstance::setDuringPaintStrokeCreationThreadLocal(bool duringPaintStroke)
 void
 EffectInstance::invalidateParallelRenderArgsTLS()
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
 
     if (!tls) {
         return;
@@ -369,7 +375,7 @@ EffectInstance::invalidateParallelRenderArgsTLS()
 ParallelRenderArgsPtr
 EffectInstance::getParallelRenderArgsTLS() const
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
 
     if ( !tls || tls->frameArgs.empty() ) {
         return ParallelRenderArgsPtr();
@@ -389,7 +395,7 @@ EffectInstance::getHash() const
 U64
 EffectInstance::getRenderHash() const
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
 
     if ( !tls || tls->frameArgs.empty() ) {
         //No tls: get the GUI hash
@@ -481,7 +487,7 @@ EffectInstance::aborted() const
 
     if ( !isAbortableThread || !isAbortableThread->getAbortInfo(&isRenderUserInteraction, &abortInfo, &treeRoot) ) {
         // If this thread is not abortable or we did not set the abort info for this render yet, retrieve them from the TLS of this node.
-        EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+        EffectTLSDataPtr tls = _imp->getTLSData();
         if (!tls) {
             return false;
         }
@@ -673,7 +679,7 @@ EffectInstance::retrieveGetImageDataUponFailure(const double time,
 void
 EffectInstance::getThreadLocalInputImages(InputImagesMap* images) const
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
 
     if (!tls) {
         return;
@@ -684,7 +690,7 @@ EffectInstance::getThreadLocalInputImages(InputImagesMap* images) const
 bool
 EffectInstance::getThreadLocalRegionsOfInterests(RoIMap & roiMap) const
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
 
     if (!tls) {
         return false;
@@ -697,7 +703,10 @@ EffectInstance::getThreadLocalRegionsOfInterests(RoIMap & roiMap) const
 const OpenGLFrameLease*
 EffectInstance::getThreadLocalOpenGLFrameLease() const
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    // the OpenGL context of the frame is taken with the render args of the tree, also when this is the root
+    ParallelRenderArgsSetter::setUpPendingTree();
+
+    EffectTLSDataPtr tls = _imp->getTLSData();
 
     if ( !tls || tls->frameArgs.empty() ) {
         return nullptr;
@@ -709,7 +718,7 @@ EffectInstance::getThreadLocalOpenGLFrameLease() const
 void
 EffectInstance::setThreadLocalOpenGLInputTextureFailed()
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
 
     if ( tls && tls->currentRenderArgs.validArgs && tls->currentRenderArgs.isDoingOpenGLRender ) {
         tls->currentRenderArgs.openGLInputTextureFailed = true;
@@ -740,7 +749,7 @@ EffectInstance::getImage(int inputNb,
 
     //Check for transform redirections
     InputMatrixMapPtr transformRedirections;
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
     if (tls && tls->currentRenderArgs.validArgs) {
         transformRedirections = tls->currentRenderArgs.transformRedirections;
         if (transformRedirections) {
@@ -2035,11 +2044,11 @@ EffectInstance::Implementation::tiledRenderingFunctor(const RectToRender & rectT
     ///There cannot be the same thread running 2 concurrent instances of renderRoI on the same effect.
 #ifdef DEBUG
     {
-        EffectTLSDataPtr tls = tlsData->getTLSData();
+        EffectTLSDataPtr tls = getTLSData();
         assert(!tls || !tls->currentRenderArgs.validArgs);
     }
 #endif
-    EffectTLSDataPtr tls = tlsData->getOrCreateTLSData();
+    EffectTLSDataPtr tls = getOrCreateTLSData();
 
     if ( rectToRender.rect.isNull() ) {
         // should never happen, but crashes when loading
@@ -2127,11 +2136,33 @@ EffectInstance::Implementation::tiledRenderingFunctor(const RectToRender & rectT
             _publicInterface->getAvailableLayers(time, view, maskInputNb, &availableLayers);
             ImagePlaneDesc maskLayer;
             const int maskChannel = _publicInterface->getMaskChannel(maskInputNb, availableLayers, &maskLayer);
-            maskImage = (maskChannel == -1) ? ImagePtr() : EffectInstance::convertPlanesFormatsIfNeeded(_publicInterface->getApp(), maskImage, renderMappedRectToRender,
+            // the rectangle to render at the mipmap level of the mask (see below)
+            const RectI& maskRect = (maskImage->getMipmapLevel() == renderMappedMipmapLevel) ? renderMappedRectToRender : downscaledRectToRender;
+            maskImage = (maskChannel == -1) ? ImagePtr() : EffectInstance::convertPlanesFormatsIfNeeded(_publicInterface->getApp(), maskImage, maskRect,
                                                                                        ImagePlaneDesc::getAlphaComponents(), maskImage->getBitDepth(),
                                                                                        false /*useAlpha0ForRGBToRGBAConversion*/,
                                                                                        eImagePremultiplicationOpaque, maskChannel);
         }
+    }
+    // When the effect renders at full scale and the result is downscaled, the host masking applies to the full-scale
+    // render (see renderHandler()): a mask at the requested mipmap level is upscaled, as the original input image is
+    // there (#2038).
+    if ( renderFullScaleThenDownscale && maskImage && (maskImage->getMipmapLevel() != renderMappedMipmapLevel) ) {
+        assert(maskImage->getMipmapLevel() == mipmapLevel && renderMappedMipmapLevel == 0);
+        ImagePtr fullScaleMask = std::make_shared<Image>(maskImage->getComponents(),
+                                                         maskImage->getRoD(),
+                                                         renderMappedRectToRender,
+                                                         0,
+                                                         maskImage->getPixelAspectRatio(),
+                                                         maskImage->getBitDepth(),
+                                                         maskImage->getPremultiplication(),
+                                                         maskImage->getFieldingOrder(),
+                                                         false);
+        // upscaleMipmap() only writes the part covered by the mask image: the mask is 0 elsewhere, as outside the
+        // bounds of a mask (see Image::applyMaskMix())
+        fullScaleMask->fillZero(renderMappedRectToRender);
+        maskImage->upscaleMipmap( downscaledRectToRender, maskImage->getMipmapLevel(), 0, fullScaleMask.get() );
+        maskImage = fullScaleMask;
     }
 
 #ifndef NDEBUG
@@ -2610,11 +2641,10 @@ EffectInstance::Implementation::renderHandler(const EffectTLSDataPtr& tls,
                                                 it->second.tmpImage->getPremultiplication(),
                                                 it->second.tmpImage->getFieldingOrder(),
                                                 false);
-                        if ( !originalInputImage->getBounds().contains(downscaledRectToRender) ) {
-                            // upscaleMipmap only writes the part of tmp covered by originalInputImage,
-                            // and copyUnProcessedChannels reads all of renderMappedRectToRender.
-                            tmp->fillZero(renderMappedRectToRender);
-                        }
+                        // upscaleMipmap only writes the part of tmp covered by originalInputImage and by its RoD
+                        // at full scale, which may start or end inside an upscaled pixel (an odd or fractional
+                        // RoD, #2199), and copyUnProcessedChannels and applyMaskMix read all of renderMappedRectToRender.
+                        tmp->fillZero(renderMappedRectToRender);
                         originalInputImage->upscaleMipmap( downscaledRectToRender, originalInputImage->getMipmapLevel(), 0, tmp.get() );
                         mappedOriginalInputImage = tmp;
                     }
@@ -2717,7 +2747,7 @@ EffectInstance::allocateImagePlaneAndSetInThreadLocalStorage(const ImagePlaneDes
      * to render and mark that we're a plane allocated on the fly so that the tiledRenderingFunctor can know this is a plane
      * to handle specifically.
      */
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
 
     if (!tls || !tls->currentRenderArgs.validArgs) {
         return ImagePtr();
@@ -3783,7 +3813,7 @@ EffectInstance::getRegionOfDefinition_public(U64 hash,
         ///If this is running on a render thread, attempt to find the RoD in the thread-local storage.
 
         if ( QThread::currentThread() != qApp->thread() ) {
-            EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+            EffectTLSDataPtr tls = _imp->getTLSData();
             if (tls && tls->currentRenderArgs.validArgs) {
                 *rod = tls->currentRenderArgs.rod;
                 if (isProjectFormat) {
@@ -3912,7 +3942,7 @@ EffectInstance::getFrameRange_public(U64 hash,
     } else {
         ///If this is running on a render thread, attempt to find the info in the thread-local storage.
         if ( QThread::currentThread() != qApp->thread() ) {
-            EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+            EffectTLSDataPtr tls = _imp->getTLSData();
             if (tls && tls->currentRenderArgs.validArgs) {
                 *first = tls->currentRenderArgs.firstFrame;
                 *last = tls->currentRenderArgs.lastFrame;
@@ -3952,7 +3982,7 @@ EffectInstance::beginSequenceRender_public(double first,
 {
     NON_RECURSIVE_ACTION();
     REPORT_CURRENT_THREAD_ACTION( kOfxImageEffectActionBeginSequenceRender, getNode() );
-    EffectTLSDataPtr tls = _imp->tlsData->getOrCreateTLSData();
+    EffectTLSDataPtr tls = _imp->getOrCreateTLSData();
     assert(tls);
     ++tls->beginEndRenderCount;
 
@@ -3975,7 +4005,7 @@ EffectInstance::endSequenceRender_public(double first,
 {
     NON_RECURSIVE_ACTION();
     REPORT_CURRENT_THREAD_ACTION( kOfxImageEffectActionEndSequenceRender, getNode() );
-    EffectTLSDataPtr tls = _imp->tlsData->getOrCreateTLSData();
+    EffectTLSDataPtr tls = _imp->getOrCreateTLSData();
     assert(tls);
     --tls->beginEndRenderCount;
     assert(tls->beginEndRenderCount >= 0);
@@ -4496,7 +4526,7 @@ EffectInstance::getThreadLocalRenderedPlanes(std::map<ImagePlaneDesc, EffectInst
                                              ImagePlaneDesc* planeBeingRendered,
                                              RectI* renderWindow) const
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
 
     if (tls && tls->currentRenderArgs.validArgs) {
         assert( !tls->currentRenderArgs.outputPlanes.empty() );
@@ -4513,7 +4543,7 @@ EffectInstance::getThreadLocalRenderedPlanes(std::map<ImagePlaneDesc, EffectInst
 bool
 EffectInstance::getThreadLocalNeededComponents(ComponentsNeededMapPtr* neededComps) const
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
 
     if (tls && tls->currentRenderArgs.validArgs) {
         assert( !tls->currentRenderArgs.outputPlanes.empty() );
@@ -4529,7 +4559,7 @@ void
 EffectInstance::updateThreadLocalRenderTime(double time)
 {
     if ( QThread::currentThread() != qApp->thread() ) {
-        EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+        EffectTLSDataPtr tls = _imp->getTLSData();
         if (tls && tls->currentRenderArgs.validArgs) {
             tls->currentRenderArgs.time = time;
         }
@@ -4539,7 +4569,7 @@ EffectInstance::updateThreadLocalRenderTime(double time)
 bool
 EffectInstance::isDuringPaintStrokeCreationThreadLocal() const
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
 
     if ( tls && !tls->frameArgs.empty() ) {
         return tls->frameArgs.back()->isDuringPaintStrokeCreation;
@@ -5066,7 +5096,7 @@ EffectInstance::abortAnyEvaluation(bool keepOldestRender)
 double
 EffectInstance::getCurrentTime() const
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
     AppInstancePtr app = getApp();
     if (!app) {
         return 0.;
@@ -5089,7 +5119,7 @@ EffectInstance::getCurrentTime() const
 ViewIdx
 EffectInstance::getCurrentView() const
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
 
     if (!tls) {
         return ViewIdx(0);
@@ -5107,7 +5137,7 @@ EffectInstance::getCurrentView() const
 SequenceTime
 EffectInstance::getFrameRenderArgsCurrentTime() const
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
 
     if ( !tls || tls->frameArgs.empty() ) {
         return getApp()->getTimeLine()->currentFrame();
@@ -5119,7 +5149,7 @@ EffectInstance::getFrameRenderArgsCurrentTime() const
 ViewIdx
 EffectInstance::getFrameRenderArgsCurrentView() const
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
 
     if ( !tls || tls->frameArgs.empty() ) {
         return ViewIdx(0);
@@ -5890,7 +5920,7 @@ EffectInstance::assertActionIsNotRecursive() const
 void
 EffectInstance::incrementRecursionLevel()
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getOrCreateTLSData();
+    EffectTLSDataPtr tls = _imp->getOrCreateTLSData();
 
     assert(tls);
     ++tls->actionRecursionLevel;
@@ -5899,7 +5929,7 @@ EffectInstance::incrementRecursionLevel()
 void
 EffectInstance::decrementRecursionLevel()
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
 
     assert(tls);
     --tls->actionRecursionLevel;
@@ -5908,7 +5938,7 @@ EffectInstance::decrementRecursionLevel()
 int
 EffectInstance::getRecursionLevel() const
 {
-    EffectTLSDataPtr tls = _imp->tlsData->getTLSData();
+    EffectTLSDataPtr tls = _imp->getTLSData();
 
     if (!tls) {
         return 0;

@@ -119,7 +119,7 @@ The repository is built in MSYS2 UCRT64, and in CLANGARM64 for Windows on ARM64 
 | `natron_openimageio` 3.1.17.0 | OIIO, the same version as Natron's macOS build, built against `natron_libraw-gpl2` and MSYS2's OpenColorIO, OpenEXR, Imath and libjxl (JPEG XL, #980), without FFmpeg, for openfx-io. |
 | `natron_seexpr-git` 2.11 | SeExpr 2.11 (the SeExpr 1 API), with Natron's build patches, for openfx-io. |
 | `natron_imagemagick` 7.1.2-36 | ImageMagick 7, static, Q32 HDRI, no modules, with Magick++ and OpenMP (libgomp on UCRT64, libomp on CLANGARM64), with only the coders and delegates openfx-arena uses. MSYS2's imagemagick is a shared Q16 build with modules. |
-| `osmesa` (Mesa 25.0.7) | Off-screen Mesa (llvmpipe) and GLU, from [osmesa-install](https://github.com/devernay/osmesa-install), in `${MINGW_PREFIX}/osmesa`. MSYS2's Mesa no longer has OSMesa. Only static libraries are shipped (on UCRT64, also LLVM's headers and `llvm-config.exe`). On UCRT64 it is osmesa-install's prebuilt archive (release `osmesa-mesa-25.0.7-llvm-19.1.7`, tag and sha256 pinned in the PKGBUILD) with its own static LLVM 19.1.7 in `${MINGW_PREFIX}/llvm`, so it doesn't depend on MSYS2's llvm (#2042); `tools/jenkins/common.sh` uses that LLVM. On CLANGARM64, which has no archive yet (#2141), it is still built from source against MSYS2's static LLVM and pins that exact LLVM version: **rebuild it there on every MSYS2 LLVM update**. |
+| `osmesa` (Mesa 25.0.7) | Off-screen Mesa (llvmpipe) and GLU, from [osmesa-install](https://github.com/devernay/osmesa-install), in `${MINGW_PREFIX}/osmesa`. MSYS2's Mesa no longer has OSMesa. It is osmesa-install's prebuilt archive (tag and sha256 of each environment pinned in the PKGBUILD: release `osmesa-mesa-25.0.7-llvm-19.1.7` on UCRT64, `osmesa-mesa-25.0.7-llvm-19.1.7-r2` on CLANGARM64): static libraries, with its own static LLVM 19.1.7 (libraries, headers and `llvm-config.exe`) in `${MINGW_PREFIX}/llvm`, so it doesn't depend on MSYS2's llvm (#2042, #2141). `tools/jenkins/common.sh` uses that LLVM, and `build-plugins.sh` links Shadertoy with the archive's `link-flags.txt` (`${MINGW_PREFIX}/osmesa/link-flags.txt`). |
 | `natron-build-deps-common`, `-qt5`, `-qt6` | Meta-packages that install everything needed to build Natron, the plug-ins and the installer. |
 
 OpenColorIO, OpenEXR, Imath, poppler (with the private headers that ReadPDF uses) and SoX now come from MSYS2. The Breakpad tools (`dump_syms`, `breakdown`) are gone: releases ship no crash reporter until #1183.
@@ -150,7 +150,25 @@ For CLANGARM64, run the workflow with `msystem` set to `CLANGARM64` (or `both`):
 1. On a branch, bump `windows_pacman_repo_version.txt` to a new version, e.g. today's date: `20261116-1` (increment the last number for a second build on the same day). Bump the `pkgrel` of any PKGBUILD whose output changes.
 2. Run the "Build pacman repo" workflow on that branch (Actions → Build pacman repo → Run workflow; it also runs on `v*` tags). It runs `build_natron_package_repo.sh` on a clean runner and uploads the repository as the artifact `natron_package_repo-<version>`, named after the version read from `windows_pacman_repo_version.txt`. Check that the run passes: the job continues after a package failure so that its cache is saved, then fails in its last step.
 3. Download the artifact. GitHub serves it as `natron_package_repo-<version>.zip`, with the repository files (`*.pkg.tar.*` and the repository database) at the top level, which is the layout that `install_natron_pacman_repo.sh` expects.
-4. Upload it to the `windows-mingw-package-repo` release (maintainers only), e.g. `gh release upload windows-mingw-package-repo natron_package_repo-<version>.zip -R NatronGitHub/Natron`. A fork can upload it to a release with the same tag on the fork. Don't delete the zips of older versions: older branches and tags still use them.
+4. Upload it to the `windows-mingw-package-repo` release (maintainers only), with its `.sha256`, then apply the retention rule of the SDK releases (#2156; "The SDK releases" in `Documentation/source/maintainers/github-builds.rst`): the zips older than 30 days are deleted, except the two newest of each environment and the ones given with `-k` (the versions that RB-2.6 and RB-2.7 pin). `prune -n` only prints what it would delete.
+
+   ```sh
+   .github/workflows/sdk_release.sh -R NatronGitHub/Natron upload windows-mingw-package-repo natron_package_repo-<version>.zip
+   .github/workflows/sdk_release.sh -R NatronGitHub/Natron prune -u '[0-9]+-[0-9]+' \
+       -k natron_package_repo-<pinned version> -k natron_package_repo-clangarm64-<pinned version> \
+       windows-mingw-package-repo natron_package_repo- natron_package_repo-clangarm64-
+   ```
+
+   A run of the workflow on RB-2.6 applies the same rule (its `prune` job). A zip without its `.sha256` counts as an incomplete upload: it is never one of the two newest, and it is deleted after 30 days unless `-k` keeps it. **Once, before the first prune**, upload the `.sha256` of the zips published before #2156 (by hand: they had none):
+
+   ```sh
+   d=$(mktemp -d) && cd "$d"
+   gh release download windows-mingw-package-repo -R NatronGitHub/Natron -p 'natron_package_repo-*.zip'
+   for z in natron_package_repo-*.zip; do sha256sum "$z" > "$z.sha256"; done
+   gh release upload windows-mingw-package-repo -R NatronGitHub/Natron natron_package_repo-*.zip.sha256
+   ```
+
+   A fork can upload the zip to a release with the same tag on the fork. A branch or tag that pins a version older than 30 days, and not among the two newest, loses its zip: it then needs a rebuilt one (RB-2.5's `20240516-1` was already missing on 2026-11-30).
 5. Run "Build Installer" on the branch and check that it finds the zip and that the plug-ins load. Then merge the branch.
 
 Until the new zip is published, every installer run on that branch fails, unless it is given the artifact of step 2 with `pacman_repo_run_id`. Publish the zip before merging: the weekly run (below) can't take an artifact.

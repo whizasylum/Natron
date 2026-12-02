@@ -27,14 +27,15 @@ Natron binaries include components from the following libraries:
 
 ## openfx-misc
 
-* Mesa (MIT) http://www.mesa3d.org
+* Mesa (MIT) http://www.mesa3d.org (OSMesa and its GLU, linked statically into Shadertoy; GLU is under the SGI Free Software License B, see libtess)
+* LLVM (Apache 2.0 with LLVM Exceptions) https://llvm.org (linked statically into Shadertoy, used by Mesa's llvmpipe driver)
 * TinyThread++ (libpng/zlib License) http://tinythreadpp.bitsnbites.eu/
 * CImg (CeCILL-C, LGPL-like) http://cimg.eu/
 
 ## openfx-io
 
 * OpenImageIO (Modified BSD) https://openimageio.org
-* OpenColorIO (Modified BSD) http://opencolorio.org/License.html
+* OpenColorIO (Modified BSD) http://opencolorio.org/License.html (uses yaml-cpp, pystring, minizip-ng, Expat and Imath, and sse2neon on arm64)
 * FFmpeg (GPL 2.0 or later in GPL builds, LGPL 2.1 or later in COMMERCIAL builds) https://www.ffmpeg.org/legal.html
 * SeExpr (modified Apache 2.0) http://www.disneyanimation.com/technology/seexpr.html
 * pstream (Boost Software License) http://pstreams.sourceforge.net
@@ -51,12 +52,14 @@ Natron binaries include components from the following libraries:
 * libmodplug (Public Domain) http://modplug-xmms.sourceforge.net/ (used by openfx-io via FFmpeg) 
 * libmp3lame (LGPL 2.1) http://lame.sourceforge.net/ (used by openfx-io via FFmpeg) 
 * openh264 (BSD) http://www.openh264.org/ (used by openfx-io via FFmpeg)
-* orc (BSD) http://code.entropywave.com/orc/ (used by openfx-io via FFmpeg and schroedinger) 
 * Snappy (3-clause BSD) http://diracvideo.org/ (used by openfx-io via FFmpeg) 
 
 ### Image formats
 
-* OpenEXR & IlmBase (Modified BSD)  http://www.openexr.com/license.html (used by openfx-io via OpenImageIO) 
+* OpenEXR (Modified BSD) https://openexr.com/en/latest/license.html (used by openfx-io directly and via OpenImageIO)
+* Imath (Modified BSD) https://github.com/AcademySoftwareFoundation/Imath (used by openfx-io via OpenEXR, OpenImageIO and OpenColorIO)
+* libdeflate (MIT) https://github.com/ebiggers/libdeflate (used by openfx-io via OpenEXR)
+* OpenJPH (2-clause BSD) https://github.com/aous72/OpenJPH (used by openfx-io via OpenEXR)
 * libtiff (Modified BSD) http://www.remotesensing.org/libtiff (used by openfx-io via OpenImageIO) 
 * JBIG-KIT (GPL 2.0 or later) https://www.cl.cam.ac.uk/~mgk25/jbigkit/ (Windows GPL builds only, used by libtiff; COMMERCIAL builds use a libtiff without it)
 * libpng (libpng/zlib License) http://www.libpng.org (used by openfx-io via OpenImageIO and openfx-arena via ImageMagick)
@@ -98,7 +101,6 @@ Natron binaries include components from the following libraries:
 
 ## Indirect dependencies
 
-* TinyXML (libpng/zlib license) http://www.sourceforge.net/projects/tinyxml (used by openfx-io via OpenColorIO and openfx-arena via OpenColorIO)
 * FreeType (Modified BSD) http://git.savannah.gnu.org/cgit/freetype/freetype2.git/plain/docs/FTL.TXT (used by Natron, openfx-io and openfx-arena via Cairo, ImageMagick and OpenImageIO) 
 * Expat (MITX) http://expat.sourceforge.net/ (used by openfx) 
 * Pixman (MIT) http://www.pixman.org/ (used by Natron and openfx-arena via Cairo)
@@ -106,8 +108,7 @@ Natron binaries include components from the following libraries:
 * OpenSSL 3 (Apache 2.0) https://www.openssl.org (used by Qt and Python). The Apache 2.0 license is compatible with the GPL 3.0 but not with the GPL 2.0 only: since Natron and the openfx-io, openfx-misc and openfx-arena plug-ins are GPL 2.0 or later, the binaries that include OpenSSL 3 are distributed under the GPL 3.0.
 * gdk_pixbuf (LGPL 2.1) https://developer.gnome.org/gdk-pixbuf/stable/ (used by openfx-arena via librsvg)
 * Little CMS (MIT) http://www.littlecms.com/ (used by Qt and openfx-io via libmng and LibRaw)
-* libcroco (LGPL 2.1) https://github.com/GNOME/libcroco (used by openfx-arena via librsvg)
-* GLib (LGPL 2.1) http://www.gtk.org (used by Qt and openfx-arena via libcroco, harfbuzz, Pango, librsvg)
+* GLib (LGPL 2.1) http://www.gtk.org (used by Qt and openfx-arena via harfbuzz, Pango, librsvg)
 * HarfBuzz (MIT) http://www.freedesktop.org/wiki/Software/HarfBuzz/ (used by Qt and openfx-arena via Pango)
 * libffi (MIT) https://sourceware.org/libffi/ (used Python and openfx-arena via GLib)
 * ICU (MIT) http://www.icu-project.org/ (used by Boost and openfx-arena via libcdr)

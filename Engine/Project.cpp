@@ -41,6 +41,7 @@
 #include <cstdlib> // strtoul
 #include <cerrno> // errno
 #include <cassert>
+#include <cctype> // isalpha, isalnum
 #include <cstring> // memcmp
 #include <stdexcept>
 
@@ -2333,10 +2334,23 @@ Project::isGPURenderingEnabledInProject() const
 std::list<ImagePlaneDesc>
 Project::getProjectDefaultLayers() const
 {
+    // This is called several times per node each time the layer menus of the nodes are refreshed (e.g. on
+    // all the nodes downstream of a parameter that changes the metadata): decode the table only when the
+    // value of the parameter is not the one decoded last.
+    const std::string encodedTable = _imp->defaultLayersList->getValue();
+    {
+        QMutexLocker k(&_imp->defaultLayersCacheMutex);
+        // the initial entry is right too: the empty value decodes to no layers
+        if (_imp->defaultLayersCacheKey == encodedTable) {
+            return _imp->defaultLayersCache;
+        }
+    }
+
     std::list<ImagePlaneDesc> ret;
     std::list<std::vector<std::string> > table;
 
-    _imp->defaultLayersList->getTable(&table);
+    ++_imp->defaultLayersDecodeCount;
+    _imp->defaultLayersList->decodeFromKnobTableFormat(encodedTable, &table);
     for (std::list<std::vector<std::string> >::iterator it = table.begin();
          it != table.end(); ++it) {
 
@@ -2383,7 +2397,19 @@ Project::getProjectDefaultLayers() const
         }
     }
 
+    {
+        QMutexLocker k(&_imp->defaultLayersCacheMutex);
+        _imp->defaultLayersCacheKey = encodedTable;
+        _imp->defaultLayersCache = ret;
+    }
+
     return ret;
+}
+
+unsigned int
+Project::takeDefaultLayersDecodeCountForTesting() const
+{
+    return _imp->defaultLayersDecodeCount.exchange(0);
 }
 
 void
@@ -3745,9 +3771,29 @@ Project::fixFilePath(const std::string& projectPathName,
     }
 }
 
+// A URI ("scheme://...", e.g. a built-in OpenColorIO config, ocio://default, #1261) is not a path
+static bool
+isUri(const std::string& str)
+{
+    // the scheme: a letter, then letters, digits, '+', '-' or '.' (RFC 3986), at least two characters, so that a
+    // Windows drive ("C://dir") is not a scheme
+    if ( str.empty() || !std::isalpha( static_cast<unsigned char>(str[0]) ) ) {
+        return false;
+    }
+    std::size_t i = 1;
+    while ( i < str.size() && ( std::isalnum( static_cast<unsigned char>(str[i]) ) || str[i] == '+' || str[i] == '-' || str[i] == '.' ) ) {
+        ++i;
+    }
+
+    return i >= 2 && str.compare(i, 3, "://") == 0;
+}
+
 bool
 Project::isRelative(const std::string& str)
 {
+    if ( isUri(str) ) {
+        return false;
+    }
 #ifdef __NATRON_WIN32__
 
     return ( str.empty() || ( !str.empty() && (str[0] != '/')
@@ -3766,7 +3812,7 @@ Project::canonicalizePath(std::string& str)
 
     expandVariable(envvar, str);
 
-    if ( !str.empty() ) {
+    if ( !str.empty() && !isUri(str) ) {
         ///Now check if the string is relative
 
         if ( isRelative(str) ) {
@@ -3811,6 +3857,9 @@ Project::simplifyPath(std::string& str)
 void
 Project::makeRelativeToProject(std::string& str)
 {
+    if ( isUri(str) ) {
+        return; // not a path
+    }
     std::map<std::string, std::string> envvar;
 
     getEnvironmentVariables(envvar);
@@ -3869,7 +3918,11 @@ Project::onOCIOConfigPathChanged(const std::string& path,
         bool found = false;
         for (std::list<std::vector<std::string> >::iterator it = table.begin(); it != table.end(); ++it) {
             if ( (*it)[0] == NATRON_OCIO_ENV_VAR_NAME ) {
-                (*it)[1] = path;
+                // An empty path: the config has no folder (a built-in OpenColorIO config, ocio://..., #1261), or none
+                // was loaded. Keep the project's own folder, which its [OCIO]/... paths need.
+                if ( !path.empty() ) {
+                    (*it)[1] = path;
+                }
                 found = true;
                 break;
             }

@@ -81,6 +81,7 @@ set(Tests_SOURCES
     OfxParamKeys_Test.cpp
     OfxParamAnimating_Test.cpp
     OfxParamRange_Test.cpp
+    OfxStringValues_Test.cpp
     OfxParamCopy_Test.cpp
     OfxOpenGLSupport_Test.cpp
     OfxOverlayInput_Test.cpp
@@ -108,6 +109,7 @@ set(Tests_SOURCES
     PrecompLoad_Test.cpp
     ProcessHandler_Test.cpp
     ProjectAutoSave_Test.cpp
+    ProjectDefaultLayers_Test.cpp
     PyEffectEquality_Test.cpp
     PyPlugToolset_Test.cpp
     PyExprUtilsNoise_Test.cpp
@@ -116,12 +118,14 @@ set(Tests_SOURCES
     PythonScript_Test.cpp
     QHttpServer_Test.cpp
     ProjectFileFormat_Test.cpp
+    ProjectPythonRoundTrip_Test.cpp
     PythonExpressionScope_Test.cpp
     ReadNodeInputs_Test.cpp
     ReadNodeOverlay_Test.cpp
     ReadWriteDecoderChoice_Test.cpp
     ReadWriteVersion_Test.cpp
     RenderSetup_Test.cpp
+    RenderStatsFile_Test.cpp
     RenderThreadSafety_Test.cpp
     RenderThreads_Test.cpp
     RotoPaint_Test.cpp
@@ -134,12 +138,17 @@ set(Tests_SOURCES
     LibMVTrackRegion_Test.cpp
     Tracker_Test.cpp
     TrackerHeadless_Test.cpp
+    TransformPrefilter_Test.cpp
     ViewerCache_Test.cpp
     ViewerTexture_Test.cpp
     WriteNodeReadBack_Test.cpp
     WriteNodeViews_Test.cpp
     wmain.cpp
 )
+if(WIN32)
+    # the application manifest: long paths (#2039)
+    list(APPEND Tests_SOURCES ../NatronManifest.rc)
+endif()
 add_executable(Tests ${Tests_HEADERS} ${Tests_SOURCES})
 natron_set_main_thread_stack_size(Tests)
 # NaNGuards_FastMath.cpp checks that MathUtils::isFinite()/isNaN() still work in code
@@ -224,6 +233,18 @@ add_test(NAME TestsOfxCacheCorrupt COMMAND ${CMAKE_COMMAND}
 # cache (OfxHost::writeOFXCache() removes the file, then writes it) would make the copy fail
 set_tests_properties(TestsOfxCache TestsOfxCacheCorrupt PROPERTIES RESOURCE_LOCK NatronTestsOfxCache)
 set_tests_properties(TestsOfxCacheCorrupt PROPERTIES FIXTURES_REQUIRED OfxPluginCache)
+
+# RotoRenderTest.FullScaleThenDownscaleBgStartsOnOddPixel (#2199) checks that memory is cleared before it is read: with
+# the allocator filling new memory with garbage (macOS: MallocScribble; Linux glibc: MALLOC_PERTURB_), it fails without
+# the fix, where in Tests the memory may happen to be zero. On Windows it runs as in Tests. Its own caches, as
+# TestsOfxBundlePyPlugOverride, so that it doesn't rewrite the OFX plug-in cache that TestsOfxCache reads.
+add_test(NAME TestsUninitializedUpscale COMMAND Tests "--gtest_filter=RotoRenderTest.FullScaleThenDownscaleBgStartsOnOddPixel")
+# It fails if the filter matches no test (e.g. after a rename), and shows as not run when the test is skipped (no
+# openfx-misc plug-ins).
+set_tests_properties(TestsUninitializedUpscale PROPERTIES TIMEOUT 600
+    FAIL_REGULAR_EXPRESSION "Running 0 tests"
+    SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]"
+    ENVIRONMENT "MallocScribble=1;MALLOC_PERTURB_=165;NATRON_TESTS_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/tests-cache-uninitialized-upscale")
 
 # A minimal OFX plug-in bundle for the tests (OfxTestPlugin/NatronTestPlugin.cpp, read through
 # OfxTestPlugin.h). It is assembled in the build tree, found by the Tests binary through
@@ -333,7 +354,7 @@ if(Python3_Interpreter_FOUND)
     # NatronRenderer exits with status 1 when the render of a Write node failed
     add_test(NAME RenderFailureStatusTest
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gui/run_render_failure_status_test.py $<TARGET_FILE:NatronRenderer>)
-    set_tests_properties(RenderFailureStatusTest PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1600)
+    set_tests_properties(RenderFailureStatusTest PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
     # natron.quit() from a render callback stops a NatronRenderer render (headless)
     add_test(NAME RendererQuitTest
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gui/run_renderer_quit_test.py $<TARGET_FILE:NatronRenderer>)
@@ -368,6 +389,15 @@ if(Python3_Interpreter_FOUND)
                 --frames 60 --stall-timeout 120 --configs default,1thread,parallel2,lowram
                 --ofx-path "${NATRON_TESTS_OFX_PLUGIN_DIR}")
     set_tests_properties(RenderSoakTest PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+    # the same with multithreading off (noRenderThreads=-1, in which NatronRenderer crashed after a blocking render:
+    # #2019, #2056), in a separate test so that a failure names it: the Python driver (renders from Python, an
+    # abort and a restart) on both graphs. Not in --configs above: run N takes configuration N, and there are four
+    # runs, so a fifth configuration would never run.
+    add_test(NAME RenderSoakNoThreadsTest
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gui/run_render_soak_test.py $<TARGET_FILE:NatronRenderer>
+                --frames 60 --stall-timeout 120 --configs nothreads --drivers python
+                --ofx-path "${NATRON_TESTS_OFX_PLUGIN_DIR}")
+    set_tests_properties(RenderSoakNoThreadsTest PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     # --setting options for the caches and threads, which run before the caches exist (#1571)
     add_test(NAME RendererSettingsTest
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gui/run_renderer_settings_test.py $<TARGET_FILE:NatronRenderer>)

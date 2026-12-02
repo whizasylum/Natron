@@ -114,6 +114,7 @@ SOURCES += \
     OfxParamKeys_Test.cpp \
     OfxParamAnimating_Test.cpp \
     OfxParamRange_Test.cpp \
+    OfxStringValues_Test.cpp \
     OfxParamCopy_Test.cpp \
     OfxOpenGLSupport_Test.cpp \
     OfxOverlayInput_Test.cpp \
@@ -141,6 +142,7 @@ SOURCES += \
     PrecompLoad_Test.cpp \
     ProcessHandler_Test.cpp \
     ProjectAutoSave_Test.cpp \
+    ProjectDefaultLayers_Test.cpp \
     PyEffectEquality_Test.cpp \
     PyPlugToolset_Test.cpp \
     PyExprUtilsNoise_Test.cpp \
@@ -149,12 +151,14 @@ SOURCES += \
     PythonScript_Test.cpp \
     QHttpServer_Test.cpp \
     ProjectFileFormat_Test.cpp \
+    ProjectPythonRoundTrip_Test.cpp \
     PythonExpressionScope_Test.cpp \
     ReadNodeInputs_Test.cpp \
     ReadNodeOverlay_Test.cpp \
     ReadWriteDecoderChoice_Test.cpp \
     ReadWriteVersion_Test.cpp \
     RenderSetup_Test.cpp \
+    RenderStatsFile_Test.cpp \
     RenderThreadSafety_Test.cpp \
     RenderThreads_Test.cpp \
     RotoPaint_Test.cpp \
@@ -167,6 +171,7 @@ SOURCES += \
     LibMVTrackRegion_Test.cpp \
     Tracker_Test.cpp \
     TrackerHeadless_Test.cpp \
+    TransformPrefilter_Test.cpp \
     ViewerCache_Test.cpp \
     ViewerTexture_Test.cpp \
     WriteNodeReadBack_Test.cpp \

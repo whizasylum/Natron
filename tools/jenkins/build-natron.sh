@@ -64,21 +64,11 @@ QMAKE="${QMAKE:-$QTDIR/bin/qmake}"
 cd "$TMP_PATH"
 
 # OpenColorIO-Configs setup
-OCIO_CONFIGS_VERSION=${OCIO_CONFIGS_VERSION:-}
-if [ "$NATRON_BUILD_CONFIG" = "ALPHA" ] || [ "$NATRON_BUILD_CONFIG" = "BETA" ] || [ "$NATRON_BUILD_CONFIG" = "RC" ] || [ "$NATRON_BUILD_CONFIG" = "STABLE" ]; then
-    OCIO_CONFIGS_VERSION=$(echo $NATRON_GIT_BRANCH | sed 's#tags/v##;' | cut -c1-3)
-elif [ "$OCIO_CONFIGS_VERSION" = "" ]; then
-    case "$NATRON_GIT_BRANCH" in
-        *RB-*)
-            OCIO_CONFIGS_VERSION=$(echo $NATRON_GIT_BRANCH | sed 's#.*RB-##;')
-            ;;
-    esac
-fi
-
-if [ "$OCIO_CONFIGS_VERSION" = "" ]; then
-    OCIO_CONFIGS_VERSION="3.0"
-    echo "Warning: No OCIO config version found, setting to $OCIO_CONFIGS_VERSION"
-fi
+# OCIO_CONFIGS_VERSION, else the version of the tag or branch being built, also when a tag is
+# built as a snapshot (release-ref.sh, #2180)
+source "$CWD/release-ref.sh"
+OCIO_CONFIGS_VERSION=${OCIO_CONFIGS_VERSION:-$(natron_ocio_configs_version "${NATRON_GIT_BRANCH:-}")}
+echo "OpenColorIO-Configs: Natron-v$OCIO_CONFIGS_VERSION (NATRON_GIT_BRANCH=${NATRON_GIT_BRANCH:-})"
 
 OCIO_CONFIGS_URL=https://github.com/NatronGitHub/OpenColorIO-Configs/archive/Natron-v${OCIO_CONFIGS_VERSION}.tar.gz
 # sha256 of the tag archive of each version: add the version when a new tag is used
@@ -656,14 +646,15 @@ if [ "$PKGOS" = "Linux" ]; then
     # Note: Several suppression files can be passed to valgrind.
     # There is an automatic tool to generate libc/libstdc++/Qt
     # suppressions at https://github.com/AlekSi/valgrind-suppressions
+    # run_with_backtrace (common.sh): a hung test prints the backtraces of all threads (#2137)
     if [ "${ARCH:-$(uname -m)}" = aarch64 ]; then
         # valgrind is about 10 times slower on aarch64 than on x86_64: the suite doesn't fit in
         # the time limit (the x86_64 build runs it under valgrind)
-        env LD_LIBRARY_PATH="$SDK_HOME/lib:$FFMPEG_PATH/lib:$LIBRAW_PATH/lib:$QTDIR/lib" $TIMEOUT -s KILL 1800 ${TEST_BINARY_TO_RUN}
+        run_with_backtrace 1800 env LD_LIBRARY_PATH="$SDK_HOME/lib:$FFMPEG_PATH/lib:$LIBRAW_PATH/lib:$QTDIR/lib" "${TEST_BINARY_TO_RUN}"
     else
         # DeepGraphRender.VeryDeepChain (a 5000-node graph) takes 7 minutes without valgrind and
         # more than the whole 30-minute limit with it: it runs in CI (ci.yml), without valgrind
-        env GTEST_FILTER=-DeepGraphRender.VeryDeepChain LD_LIBRARY_PATH="$SDK_HOME/lib:$FFMPEG_PATH/lib:$LIBRAW_PATH/lib:$QTDIR/lib" $TIMEOUT -s KILL 1800 valgrind --tool=memcheck --suppressions="$INC_PATH/natron/valgrind-python${PYV}.supp" ${TEST_BINARY_TO_RUN}
+        run_with_backtrace 1800 env GTEST_FILTER=-DeepGraphRender.VeryDeepChain LD_LIBRARY_PATH="$SDK_HOME/lib:$FFMPEG_PATH/lib:$LIBRAW_PATH/lib:$QTDIR/lib" valgrind --tool=memcheck --suppressions="$INC_PATH/natron/valgrind-python${PYV}.supp" "${TEST_BINARY_TO_RUN}"
     fi
     rm -f lib || true
     # ITS NOT POSSIBLE TO RUN THE WIN TESTS HERE, DO IT IN THE INSTALLER SCRIPT

@@ -32,6 +32,7 @@
 
 #include "Global/Macros.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <iostream>
@@ -78,6 +79,7 @@
 #define kTransformParamRotate "rotate"
 #define kTransformParamScale "scale"
 #define kTransformParamCenter "center"
+const int kMotionTypeNone = 0; // eTrackerMotionTypeNone
 const int kMotionTypeMatchMove = 2; // eTrackerMotionTypeMatchMove
 const int kTransformTypeTransform = 0; // eTrackerTransformNodeTransform
 const int kTransformTypeCornerPin = 1; // eTrackerTransformNodeCornerPin
@@ -529,4 +531,87 @@ TEST_F(TrackerHeadlessTest, TracksAKnownMotion)
         _context->removeMarker(track);
     }
     _context->abortTracking_blocking();
+}
+
+// Filter, Clamp, Black Outside and Prefilter Downscaling drive the internal Transform and CornerPin: they are shown
+// with a motion type in both modes. They were hidden in CornerPin mode, where the user could not change them.
+TEST_F(TrackerHeadlessTest, FilteringParametersShownInCornerPinMode)
+{
+    if ( skipped() ) {
+        return;
+    }
+    KnobChoicePtr motionType = knob<KnobChoice>(kTrackerParamMotionType);
+    KnobChoicePtr transformType = knob<KnobChoice>(kTrackerParamTransformType);
+    ASSERT_TRUE(motionType && transformType);
+    std::vector<KnobIPtr> filtering;
+    for (const char* name : { "filter", "clamp", "black_outside", "prefilter" }) {
+        KnobIPtr k = _tracker->getKnobByName(name);
+        if (k) {
+            filtering.push_back(k);
+        } else {
+            // prefilter needs Transform 1.1 and CornerPin 2.1
+            EXPECT_STREQ("prefilter", name) << "no " << name << " on the Tracker";
+        }
+    }
+    motionType->setValue(kMotionTypeMatchMove);
+    for (int type : { kTransformTypeTransform, kTransformTypeCornerPin }) {
+        transformType->setValue(type);
+        for (const KnobIPtr& k : filtering) {
+            EXPECT_FALSE( k->getIsSecret() ) << k->getName() << " hidden in " << (type == kTransformTypeTransform ? "Transform" : "CornerPin") << " mode";
+        }
+    }
+    motionType->setValue(kMotionTypeNone);
+    for (const KnobIPtr& k : filtering) {
+        EXPECT_TRUE( k->getIsSecret() ) << k->getName() << " shown without a motion type";
+    }
+}
+
+// Export creates a Transform or CornerPin node with the filtering parameters of the Tracker: it rendered with the
+// plug-in defaults (e.g. Prefilter Downscaling on while the Tracker had it off)
+TEST_F(TrackerHeadlessTest, ExportCopiesTheFilteringParameters)
+{
+    if ( skipped() ) {
+        return;
+    }
+    ProjectPtr project = _tracker->getApp()->getProject();
+    animateTrack();
+    _context->solveTransformParams();
+    KnobChoicePtr filter = knob<KnobChoice>("filter");
+    KnobBoolPtr clamp = knob<KnobBool>("clamp");
+    KnobBoolPtr blackOutside = knob<KnobBool>("black_outside");
+    KnobBoolPtr prefilter = knob<KnobBool>("prefilter"); // Transform 1.1 and CornerPin 2.1
+    ASSERT_TRUE(filter && clamp && blackOutside);
+    filter->setValue(0); // Impulse
+    clamp->setValue( !clamp->getValue() );
+    blackOutside->setValue( !blackOutside->getValue() );
+    if (prefilter) {
+        prefilter->setValue( !prefilter->getValue() );
+    }
+    for (int type : { kTransformTypeTransform, kTransformTypeCornerPin }) {
+        SCOPED_TRACE(type == kTransformTypeTransform ? "Transform" : "CornerPin");
+        knob<KnobChoice>(kTrackerParamTransformType)->setValue(type);
+        const NodesList before = project->getNodes();
+        _context->exportTrackDataFromExportOptions();
+        NodePtr exported;
+        for (const NodePtr& n : project->getNodes()) {
+            if ( std::find(before.begin(), before.end(), n) == before.end() ) {
+                exported = n;
+            }
+        }
+        ASSERT_TRUE( bool(exported) ) << "no node exported";
+        NatronTest::NodeScope destroyExported;
+        destroyExported.add(exported);
+        KnobChoicePtr exportedFilter = std::dynamic_pointer_cast<KnobChoice>( exported->getKnobByName("filter") );
+        KnobBoolPtr exportedClamp = std::dynamic_pointer_cast<KnobBool>( exported->getKnobByName("clamp") );
+        KnobBoolPtr exportedBlackOutside = std::dynamic_pointer_cast<KnobBool>( exported->getKnobByName("black_outside") );
+        ASSERT_TRUE(exportedFilter && exportedClamp && exportedBlackOutside);
+        EXPECT_EQ( filter->getValue(), exportedFilter->getValue() ) << "filter";
+        EXPECT_EQ( clamp->getValue(), exportedClamp->getValue() ) << "clamp";
+        EXPECT_EQ( blackOutside->getValue(), exportedBlackOutside->getValue() ) << "black_outside";
+        if (prefilter) {
+            KnobBoolPtr exportedPrefilter = std::dynamic_pointer_cast<KnobBool>( exported->getKnobByName("prefilter") );
+            ASSERT_TRUE( bool(exportedPrefilter) );
+            EXPECT_EQ( prefilter->getValue(), exportedPrefilter->getValue() ) << "prefilter";
+        }
+    }
 }

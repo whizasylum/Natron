@@ -31,6 +31,7 @@
 #include <cassert>
 #include <cfloat>
 #include <stdexcept>
+#include <utility> // move
 
 //ofx extension
 #include <nuke/fnPublicOfxExtensions.h>
@@ -64,6 +65,20 @@
 
 NATRON_NAMESPACE_ENTER
 
+// The value a string-valued or bytes parameter returns to the plug-in (paramGetValue, OfxParameterSuiteV1) points
+// into the per-thread string stored: replace it only when the value changed, so that the pointer a plug-in got from
+// an earlier read stays valid when it reads the parameter again (#2183, as #2030 did for kNatronOfxExtraCreatedPlanes).
+// It is per thread, so another thread never replaces it under a plug-in that reads it.
+static const std::string&
+storeReturnedString(std::string& stored,
+                    std::string&& value)
+{
+    if (stored != value) {
+        stored.swap(value);
+    }
+
+    return stored;
+}
 
 struct OfxKeyFrames_compare
 {
@@ -291,7 +306,8 @@ deleteAllKeys(const KnobIPtr& knob,
 // paramCopy(): copy the value of fromParam to toParam, including its animation, offset by dstOffset, and
 // only the keyframes in frameRange if it is not NULL. The parameters are the dimensions
 // [fromStartDim, fromStartDim + nDims) of the knob from and [toStartDim, toStartDim + nDims) of the knob
-// to (see the rectangle parameters of OfxDouble2DInstance); nDims = -1 means all the dimensions.
+// to (see the rectangle parameters of OfxDouble2DInstance and the matrix rows of OfxDouble3DInstance); nDims = -1
+// means all the dimensions.
 static
 OfxStatus
 copyFrom(const OFX::Host::Param::Instance & fromParam,
@@ -2061,10 +2077,10 @@ OfxStatus
 OfxStrChoiceInstance::getV(va_list arg)
 {
     const char **value = va_arg(arg, const char **);
-    std::string& tls = _imp->tlsData->getOrCreateTLSData()->str;
-    OfxStatus stat = get(tls);
+    std::string str;
+    OfxStatus stat = get(str);
 
-    *value = tls.c_str();
+    *value = storeReturnedString( _imp->tlsData->getOrCreateTLSData()->str, std::move(str) ).c_str();
 
     return stat;
 }
@@ -2077,10 +2093,10 @@ OfxStrChoiceInstance::getV(OfxTime time,
         return kOfxStatErrValue; // as StrChoiceInstance::getV()
     }
     const char **value = va_arg(arg, const char **);
-    std::string& tls = _imp->tlsData->getOrCreateTLSData()->str;
-    OfxStatus stat = get(time, tls);
+    std::string str;
+    OfxStatus stat = get(time, str);
 
-    *value = tls.c_str();
+    *value = storeReturnedString( _imp->tlsData->getOrCreateTLSData()->str, std::move(str) ).c_str();
 
     return stat;
 }
@@ -3064,7 +3080,11 @@ OfxDouble2DInstance::setDefault()
     if (!knob) {
         return;
     }
-    knob->setDefaultValuesWithoutApplying(def[0], def[1]);
+    // a rectangle's position and size share a knob: its own dimensions (setDefaultValuesWithoutApplying() sets the
+    // first ones)
+    for (int i = 0; i < 2; ++i) {
+        knob->setDefaultValueWithoutApplying(def[i], _startIndex + i);
+    }
 }
 
 // callback which should set enabled state as appropriate
@@ -3446,7 +3466,11 @@ OfxInteger2DInstance::setDefault()
     if (!knob) {
         return;
     }
-    knob->setDefaultValuesWithoutApplying(def[0], def[1]);
+    // a rectangle's position and size share a knob: its own dimensions (setDefaultValuesWithoutApplying() sets the
+    // first ones)
+    for (int i = 0; i < 2; ++i) {
+        knob->setDefaultValueWithoutApplying(def[i], _startIndex + i);
+    }
 }
 
 void
@@ -3688,7 +3712,11 @@ OfxDouble3DInstance::setDefault()
     if (!knob) {
         return;
     }
-    knob->setDefaultValuesWithoutApplying(_properties.getDoubleProperty(kOfxParamPropDefault, 0), _properties.getDoubleProperty(kOfxParamPropDefault, 1), _properties.getDoubleProperty(kOfxParamPropDefault, 2));
+    // the rows of a 3x3 matrix share a knob: the row's own dimensions (setDefaultValuesWithoutApplying() sets the
+    // first ones)
+    for (int i = 0; i < 3; ++i) {
+        knob->setDefaultValueWithoutApplying(_properties.getDoubleProperty(kOfxParamPropDefault, i), _startIndex + i);
+    }
 }
 
 // callback which should set enabled state as appropriate
@@ -3802,7 +3830,7 @@ OfxDouble3DInstance::isAnimated(int dimension) const
 {
     KnobDoublePtr knob = _knob.lock();
 
-    return knob->isAnimated( dimension, ViewSpec::current() );
+    return knob->isAnimated( dimension + _startIndex, ViewSpec::current() );
 }
 
 bool
@@ -3851,9 +3879,14 @@ OfxDouble3DInstance::copyFrom(const OFX::Host::Param::Instance &instance,
                               OfxTime offset,
                               const OfxRangeD* range)
 {
-    const OfxParamToKnob & other = dynamic_cast<const OfxParamToKnob &>(instance);
+    const OfxDouble3DInstance* other = dynamic_cast<const OfxDouble3DInstance*>(&instance);
 
-    return OfxKeyFrame::copyFrom(instance, *this, other.getKnob(), getKnob(), offset, range);
+    if (!other) {
+        return kOfxStatErrBadHandle;
+    }
+
+    // the knob of a 3x3 matrix parameter (kNatronOfxParamPropDoubleTypeMatrix3x3) holds its three rows
+    return OfxKeyFrame::copyFrom(instance, *this, other->getKnob(), getKnob(), offset, range, other->_startIndex, _startIndex, 3);
 }
 
 ////////////////////////// OfxInteger3DInstance /////////////////////////////////////////////////
@@ -4524,12 +4557,10 @@ OfxStatus
 OfxStringInstance::getV(va_list arg)
 {
     const char **value = va_arg(arg, const char **);
-    OfxStatus stat;
-    std::string& tls = _imp->tlsData->getOrCreateTLSData()->str;
+    std::string str;
+    OfxStatus stat = get(str);
 
-    stat = get(tls);
-
-    *value = tls.c_str();
+    *value = storeReturnedString( _imp->tlsData->getOrCreateTLSData()->str, std::move(str) ).c_str();
 
     return stat;
 }
@@ -4539,11 +4570,10 @@ OfxStringInstance::getV(OfxTime time,
                         va_list arg)
 {
     const char **value = va_arg(arg, const char **);
-    OfxStatus stat;
-    std::string& tls = _imp->tlsData->getOrCreateTLSData()->str;
+    std::string str;
+    OfxStatus stat = get(time, str);
 
-    stat = get( time, tls);
-    *value = tls.c_str();
+    *value = storeReturnedString( _imp->tlsData->getOrCreateTLSData()->str, std::move(str) ).c_str();
 
     return stat;
 }
@@ -4918,10 +4948,10 @@ OfxStatus
 OfxCustomInstance::getV(va_list arg)
 {
     const char **value = va_arg(arg, const char **);
-    std::string& s = _imp->tlsData->getOrCreateTLSData()->str;
-    OfxStatus stat = get(s);
+    std::string str;
+    OfxStatus stat = get(str);
 
-    *value = s.c_str();
+    *value = storeReturnedString( _imp->tlsData->getOrCreateTLSData()->str, std::move(str) ).c_str();
 
     return stat;
 }
@@ -4931,10 +4961,10 @@ OfxCustomInstance::getV(OfxTime time,
                         va_list arg)
 {
     const char **value = va_arg(arg, const char **);
-    std::string& s = _imp->tlsData->getOrCreateTLSData()->str;
-    OfxStatus stat = get( time, s);
+    std::string str;
+    OfxStatus stat = get(time, str);
 
-    *value = s.c_str();
+    *value = storeReturnedString( _imp->tlsData->getOrCreateTLSData()->str, std::move(str) ).c_str();
 
     return stat;
 }
@@ -5147,8 +5177,9 @@ OfxBytesInstance::set(OfxTime /*time*/,
     return set(data, length);
 }
 
-// The data returned to the plug-in is per thread: render threads may read the param at the same time
-// (BytesInstance::getV uses a member of the instance).
+// The data returned to the plug-in is per thread: render threads may read the param at the same time. (It
+// overrides HostSupport's BytesInstance::getV, per thread too since NatronGitHub/openfx#422, to read the knob's
+// value.)
 OfxStatus
 OfxBytesInstance::getAtTime(bool atTime,
                             OfxTime time,
@@ -5162,8 +5193,8 @@ OfxBytesInstance::getAtTime(bool atTime,
         return kOfxStatErrValue;
     }
     KnobBytesPtr knob = _imp->knob.lock();
-    std::string& data = _imp->tlsData->getOrCreateTLSData()->bytes;
-    data = atTime ? knob->getValueAtTime(time) : knob->getValue();
+    std::string bytes = atTime ? knob->getValueAtTime(time) : knob->getValue();
+    const std::string& data = storeReturnedString( _imp->tlsData->getOrCreateTLSData()->bytes, std::move(bytes) );
     value->data = data.empty() ? NULL : (const unsigned char*)data.data();
     value->length = data.size();
 
