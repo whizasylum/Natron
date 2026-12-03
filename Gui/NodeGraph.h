@@ -117,6 +117,13 @@ public:
 
     void centerOnItem(QGraphicsItem* item);
 
+    /// Creates a Teleport node of each of the given nodes at the given position of the scene, and selects them.
+    /// Returns the number of nodes created. The Teleport of a Teleport reads the source of that Teleport.
+    int createTeleports(const NodesGuiList& sources, const QPointF& scenePos);
+
+    /// Asks for a node of this graph by its name and creates a Teleport of it at the given position of the scene
+    void popTeleportDialog(const QPointF& scenePos);
+
     void setUndoRedoStackLimit(int limit);
 
     void deleteNodePermanantly(const NodeGuiPtr& n);
@@ -226,6 +233,12 @@ public Q_SLOTS:
     void onCreateNodeDialogFinished(bool accepted);
 
     void popFindDialog( const QPoint& pos = QPoint(0, 0) );
+
+    /// Creates a Teleport node of each selected node, at the centre of the view
+    void createTeleportsOfSelection();
+
+    /// Asks for a node of this graph by its name and creates a Teleport of it at the centre of the view
+    void popTeleportDialog();
 
     void renameNode();
 

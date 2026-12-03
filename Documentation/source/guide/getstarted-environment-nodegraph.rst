@@ -121,6 +121,36 @@ that it is clear where their input comes from.
 
 .. image:: _images/Environment/environment-nodes-hide_input.gif
 
+Teleport
+::::::::
+
+A Teleport brings the image of a node to another part of the graph without a
+connection drawn across it. It is a node that only passes its input through,
+like a Dot, and whose input connection is hidden: the connection is drawn with
+long dashes while the Teleport or its source is selected, and the Teleport
+shows the name of its source under its own name.
+
+To create a Teleport:
+
+- select one or more nodes, right-click where the Teleports must go and
+  choose :menuselection:`Teleport of Selected Node`;
+- or right-click and choose :menuselection:`Teleport of Node...`, then type
+  the name of the source node, or a part of it, and pick it in the list;
+- or choose :menuselection:`Other --> Teleport` in the toolbar and connect
+  its input by hand.
+
+To go back to the source of a Teleport, select the Teleport and choose
+:menuselection:`Jump to Teleport Source` in the context menu, or click
+*Jump to source* in its properties. Check *Show inputs* in the properties of
+a Teleport to always draw its connection.
+
+A Teleport that is copied and pasted alone keeps its source. Copied together
+with its source, the pasted Teleport reads the pasted source.
+
+.. note:: Unlike *Hide inputs*, which hides the connections of a node that
+   stays where it is, a Teleport is a node of its own: several Teleports can
+   read the same source, each one placed where the image is needed.
+
 Nodes placement convention
 --------------------------
 

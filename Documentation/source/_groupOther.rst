@@ -18,4 +18,5 @@ The following sections contain documentation about every node in the Other group
     plugins/net.sf.openfx.NoOpPlugin.rst
     plugins/fr.inria.built-in.Output.rst
     plugins/fr.inria.built-in.Precomp.rst
+    plugins/fr.inria.built-in.Teleport.rst
 

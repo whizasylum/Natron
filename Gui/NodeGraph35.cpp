@@ -33,12 +33,16 @@ GCC_DIAG_UNUSED_PRIVATE_FIELD_OFF
 CLANG_DIAG_OFF(deprecated)
 CLANG_DIAG_OFF(uninitialized)
 #include <QAction>
+#include <QCompleter>
+#include <QDialog>
+#include <QVBoxLayout>
 #include <QFileSystemModel>
 #include <QMenu>
 GCC_DIAG_UNUSED_PRIVATE_FIELD_ON
 CLANG_DIAG_ON(deprecated)
 CLANG_DIAG_ON(uninitialized)
 
+#include "Engine/CreateNodeArgs.h"
 #include "Engine/KnobSerialization.h" // createDefaultValueForParam
 #include "Engine/Node.h"
 #include "Engine/Project.h"
@@ -46,6 +50,9 @@ CLANG_DIAG_ON(uninitialized)
 #include "Engine/FileSystemModel.h"
 
 #include "Gui/ActionShortcuts.h"
+#include "Gui/DialogButtonBox.h"
+#include "Gui/Label.h"
+#include "Gui/LineEdit.h"
 #include "Gui/Gui.h"
 #include "Gui/GuiAppInstance.h"
 #include "Gui/GuiApplicationManager.h"
@@ -495,6 +502,15 @@ NodeGraph::showMenu(const QPoint & pos)
         jumpToSourceAction = new QAction(tr("Jump to Teleport Source"), _imp->_menu);
         _imp->_menu->addAction(jumpToSourceAction);
     }
+    // a Teleport of the selected nodes, or of a node picked by its name, where the menu was opened
+    QAction* teleportSelectionAction = 0;
+    if ( !_imp->_selection.empty() ) {
+        teleportSelectionAction = new QAction(_imp->_selection.size() == 1 ? tr("Teleport of Selected Node") :
+                                              tr("Teleports of Selected Nodes"), _imp->_menu);
+        _imp->_menu->addAction(teleportSelectionAction);
+    }
+    QAction* teleportByNameAction = new QAction(tr("Teleport of Node..."), _imp->_menu);
+    _imp->_menu->addAction(teleportByNameAction);
 
     _imp->_menu->addSeparator();
 
@@ -510,6 +526,11 @@ NodeGraph::showMenu(const QPoint & pos)
     }
     if (ret == jumpToSourceAction) {
         selectedTeleport->jumpToTeleportSource();
+    } else if (ret == teleportSelectionAction) {
+        NodesGuiList sources = _imp->_selection;
+        createTeleports( sources, mapToScene( mapFromGlobal(pos) ) );
+    } else if (ret == teleportByNameAction) {
+        popTeleportDialog( mapToScene( mapFromGlobal(pos) ) );
     } else if (ret == findAction) {
         popFindDialog();
     } else if (ret == createNode) {
@@ -528,5 +549,136 @@ NodeGraph::showMenu(const QPoint & pos)
         pasteNodeClipBoards(scenePos);
     }
 } // NodeGraph::showMenu
+
+int
+NodeGraph::createTeleports(const NodesGuiList& sources,
+                           const QPointF& scenePos)
+{
+    NodesGuiList created;
+    double x = scenePos.x();
+
+    for (NodesGuiList::const_iterator it = sources.begin(); it != sources.end(); ++it) {
+        NodePtr source = (*it)->getNode();
+        if ( source && (source->getPluginID() == PLUGINID_NATRON_TELEPORT) && source->getGuiInput(0) ) {
+            // one hop is enough: the new Teleport reads what that Teleport reads
+            source = source->getGuiInput(0);
+        }
+        if ( !source || !source->isActivated() || !source->canOthersConnectToThisNode() ) {
+            continue;
+        }
+        CreateNodeArgs args( PLUGINID_NATRON_TELEPORT, _imp->group.lock() );
+        args.setProperty<bool>(kCreateNodeArgsPropAutoConnect, false);
+        args.setProperty<bool>(kCreateNodeArgsPropSettingsOpened, false);
+        args.setProperty<double>(kCreateNodeArgsPropNodeInitialPosition, x, 0);
+        args.setProperty<double>(kCreateNodeArgsPropNodeInitialPosition, scenePos.y(), 1);
+        NodePtr teleport = getGui()->getApp()->createNode(args);
+        if (!teleport) {
+            continue;
+        }
+        getGui()->getApp()->getProject()->connectNodes(0, source, teleport);
+        NodeGuiPtr teleportGui = std::dynamic_pointer_cast<NodeGui>( teleport->getNodeGui() );
+        if (teleportGui) {
+            created.push_back(teleportGui);
+            x += teleportGui->getSize().width() + 20;
+        }
+    }
+    if ( !created.empty() ) {
+        deselect();
+        for (NodesGuiList::const_iterator it = created.begin(); it != created.end(); ++it) {
+            selectNode(*it, true);
+        }
+    }
+
+    return (int)created.size();
+}
+
+void
+NodeGraph::createTeleportsOfSelection()
+{
+    NodesGuiList sources = _imp->_selection;
+
+    createTeleports( sources, visibleSceneRect().center() );
+}
+
+static NodeGuiPtr
+findNodeByName(const NodesGuiList& nodes,
+               const QString& name)
+{
+    const std::string wanted = name.trimmed().toStdString();
+
+    for (int pass = 0; pass < 2; ++pass) {
+        for (NodesGuiList::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
+            NodePtr node = (*it)->getNode();
+            if ( node && node->isActivated() && ( (pass == 0 ? node->getLabel() : node->getScriptName_mt_safe()) == wanted ) ) {
+                return *it;
+            }
+        }
+    }
+
+    return NodeGuiPtr();
+}
+
+void
+NodeGraph::popTeleportDialog()
+{
+    popTeleportDialog( visibleSceneRect().center() );
+}
+
+void
+NodeGraph::popTeleportDialog(const QPointF& scenePos)
+{
+    // the names of the nodes that a Teleport can read, sorted
+    QStringList names;
+    const NodesGuiList& nodes = getAllActiveNodes();
+
+    for (NodesGuiList::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
+        NodePtr node = (*it)->getNode();
+        if ( node && node->isActivated() && node->canOthersConnectToThisNode() && (node->getPluginID() != PLUGINID_NATRON_TELEPORT) ) {
+            names.push_back( QString::fromUtf8( node->getLabel().c_str() ) );
+        }
+    }
+    names.sort(Qt::CaseInsensitive);
+    names.removeDuplicates();
+
+    QDialog dialog(this);
+    dialog.setWindowTitle( tr("Teleport of Node") );
+    QVBoxLayout* layout = new QVBoxLayout(&dialog);
+    layout->addWidget( new Label(tr("Name of the node to bring here (type a part of it):"), &dialog) );
+    LineEdit* field = new LineEdit(&dialog);
+    QCompleter* completer = new QCompleter(names, field);
+    completer->setCaseSensitivity(Qt::CaseInsensitive);
+    completer->setFilterMode(Qt::MatchContains);
+    completer->setMaxVisibleItems(20);
+    field->setCompleter(completer);
+    field->setMinimumWidth(320);
+    layout->addWidget(field);
+    DialogButtonBox* buttons = new DialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, Qt::Horizontal, &dialog);
+    QObject::connect( buttons, SIGNAL(accepted()), &dialog, SLOT(accept()) );
+    QObject::connect( buttons, SIGNAL(rejected()), &dialog, SLOT(reject()) );
+    layout->addWidget(buttons);
+    field->setFocus();
+
+    if ( (dialog.exec() != QDialog::Accepted) || field->text().trimmed().isEmpty() ) {
+        return;
+    }
+    QString name = field->text().trimmed();
+    NodeGuiPtr source = findNodeByName(nodes, name);
+    if (!source) {
+        // not a full name: taken when one name only holds what was typed
+        QStringList matches = names.filter(name, Qt::CaseInsensitive);
+        if (matches.size() == 1) {
+            source = findNodeByName( nodes, matches.front() );
+        }
+    }
+    if (!source) {
+        Dialogs::warningDialog( tr("Teleport of Node").toStdString(),
+                                tr("No node, or more than one, is named like \"%1\".").arg(name).toStdString() );
+
+        return;
+    }
+    NodesGuiList sources;
+    sources.push_back(source);
+    createTeleports(sources, scenePos);
+}
 
 NATRON_NAMESPACE_EXIT

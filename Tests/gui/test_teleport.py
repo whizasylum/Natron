@@ -86,6 +86,8 @@ wait_idle()
 
 import os
 
+import NatronGuiTest
+
 
 def teleports(a):
     return [n for n in a.getChildren() if n.getPluginID() == TELEPORT]
@@ -145,6 +147,81 @@ if paste_checked:
     check_link_hidden(pasted2[0], "pasted with its source")
 else:
     print("teleport: the system clipboard is not available, copy and paste NOT checked")
+
+# the entries of the node graph menu: "Teleport of Selected Node" and "Teleport of Node..." (its slot, by name)
+def graph_view():
+    for view in QtWidgets.QApplication.allWidgets():
+        if view.metaObject().className().endswith("NodeGraph") and view.isVisible():
+            return view
+    return None
+
+
+def new_teleports(known):
+    return [n for n in teleports(app) if not any(same_node(n, k) for k in known)]
+
+
+view = graph_view()
+check(view is not None, "no node graph")
+known = teleports(app)
+app.clearSelection()
+app.selectNode(gen, True)
+wait_idle()
+check(QtCore.QMetaObject.invokeMethod(view, "createTeleportsOfSelection"), "createTeleportsOfSelection: no such slot")
+wait_idle()
+made = new_teleports(known)
+check(len(made) == 1, "Teleport of Selected Node: %d new Teleport nodes" % len(made))
+check(source_name(made[0]) == gen.getScriptName(), "Teleport of Selected Node has the source %r" % source_name(made[0]))
+sel = app.getSelectedNodes()
+check(len(sel) == 1 and same_node(sel[0], made[0]), "the new Teleport is not the selection: %r" % [n.getScriptName() for n in sel])
+check_link_hidden(made[0], "made from the selection")
+# of a Teleport: it reads the source of that Teleport, not the Teleport
+known = teleports(app)
+app.clearSelection()
+app.selectNode(tp, True)
+wait_idle()
+QtCore.QMetaObject.invokeMethod(view, "createTeleportsOfSelection")
+wait_idle()
+made2 = new_teleports(known)
+check(len(made2) == 1 and source_name(made2[0]) == gen.getScriptName(),
+      "Teleport of a Teleport: %r" % [source_name(n) for n in made2])
+# by the name of the node, typed in the dialog
+def teleport_dialog(text, accept):
+    seen = []
+
+    def handler(title, dialog_text, class_name):
+        dialog = QtWidgets.QApplication.activeModalWidget()
+        check(dialog is not None, "no modal dialog (%s)" % class_name)
+        fields = dialog.findChildren(QtWidgets.QLineEdit)
+        seen.append(len(fields))
+        if fields:
+            fields[0].setText(text)
+        if accept:
+            dialog.accept()
+        else:
+            dialog.reject()
+        return None
+    NatronGuiTest.setDialogAnswers([handler])
+    QtCore.QMetaObject.invokeMethod(view, "popTeleportDialog")
+    wait_idle()
+    check(seen == [1], "the Teleport of Node dialog was not shown with its name field: %r" % seen)
+
+
+made3 = []
+for typed in ("bg_plate", "G_PLA"):     # the whole name, then a part of it that one node only has
+    known = teleports(app)
+    app.clearSelection()
+    wait_idle()
+    teleport_dialog(typed, True)
+    new = new_teleports(known)
+    check(len(new) == 1 and source_name(new[0]) == gen.getScriptName(),
+          "Teleport of the node named %s: %r" % (typed, [source_name(n) for n in new]))
+    made3 += new
+known = teleports(app)
+teleport_dialog("bg_plate", False)
+check(not new_teleports(known), "a Teleport was made though the dialog was cancelled")
+for n in made + made2 + made3:
+    n.destroy()
+wait_idle()
 
 if os.environ.get("TELEPORT_SHOT"):
     app.saveScreenshot(os.environ["TELEPORT_SHOT"], "nodeGraph")
