@@ -249,6 +249,7 @@ NodeGui::initialize(NodeGraph* dag,
     QObject::connect( internalNode.get(), SIGNAL(nodeExtraLabelChanged(QString)), this, SLOT(refreshNodeText(QString)) );
     QObject::connect( internalNode.get(), SIGNAL(outputLayerChanged()), this, SLOT(onOutputLayerChanged()) );
     QObject::connect( internalNode.get(), SIGNAL(hideInputsKnobChanged(bool)), this, SLOT(onHideInputsKnobValueChanged(bool)) );
+    QObject::connect( internalNode.get(), SIGNAL(jumpToTeleportSourceRequested()), this, SLOT(jumpToTeleportSource()) );
     QObject::connect( internalNode.get(), SIGNAL(availableViewsChanged()), this, SLOT(onAvailableViewsChanged()) );
     QObject::connect( internalNode.get(), SIGNAL(rightClickMenuKnobPopulated()), this, SLOT(onRightClickMenuKnobPopulated()) );
     QObject::connect( internalNode.get(), SIGNAL(inputEdgeLabelChanged(int, QString)), this, SLOT(onInputLabelChanged(int,QString)) );
@@ -4073,6 +4074,20 @@ void
 NodeGui::onHideInputsKnobValueChanged(bool /*hidden*/)
 {
     refreshEdgesVisility();
+}
+
+void
+NodeGui::jumpToTeleportSource()
+{
+    NodePtr node = getNode();
+    NodePtr source = node ? node->getGuiInput(0) : NodePtr();
+    NodeGuiPtr sourceGui = source ? std::dynamic_pointer_cast<NodeGui>( source->getNodeGui() ) : NodeGuiPtr();
+
+    if (!sourceGui || !_graph) {
+        return;
+    }
+    _graph->selectNode(sourceGui, false);
+    _graph->centerOnItem( sourceGui.get() );
 }
 
 class NodeUndoRedoCommand

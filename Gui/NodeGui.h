@@ -447,6 +447,9 @@ public Q_SLOTS:
 
     void onHideInputsKnobValueChanged(bool hidden);
 
+    /// Selects the source of this Teleport node and centres the node graph on it
+    void jumpToTeleportSource();
+
     void onAvailableViewsChanged();
 
     void onOutputLayerChanged();

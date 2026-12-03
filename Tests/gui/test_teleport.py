@@ -74,6 +74,16 @@ check(len(edge_items()) == hidden, "the link is still drawn with Show inputs unc
 gen.setLabel("bg_plate")
 wait_idle()
 check(any("bg_plate" in t and t != "bg_plate" for t in node_texts()), "the Teleport did not follow the new name: %r" % node_texts())
+# "Jump to source" selects the source
+app.clearSelection()
+wait_idle()
+tp.getParam("jumpToSource").trigger()
+wait_idle()
+sel = app.getSelectedNodes()
+check(len(sel) == 1 and same_node(sel[0], gen), "Jump to source selected %r" % [n.getScriptName() for n in sel])
+app.clearSelection()
+wait_idle()
+
 import os
 
 
@@ -98,32 +108,43 @@ def check_link_hidden(node, what):
     check(len(edge_items()) == n0, "%s: the link is still drawn after the Teleport was deselected" % what)
 
 
-# a Teleport copied alone keeps its source when it is pasted
-app.selectNode(tp, True)
-wait_idle()
-app.copySelectedNodes()
-app.clearSelection()
-app.pasteNodes()
-wait_idle()
-pasted = [n for n in teleports(app) if not same_node(n, tp)]
-check(len(pasted) == 1, "paste of a Teleport: %d new Teleport nodes" % len(pasted))
-check(source_name(pasted[0]) == gen.getScriptName(), "the Teleport pasted alone has the source %r" % source_name(pasted[0]))
-check_link_hidden(pasted[0], "pasted alone")
+def clipboard_works():
+    """Copy and paste of nodes go through the system clipboard, which is not available in a locked session."""
+    cb = QtWidgets.QApplication.clipboard()
+    cb.setText("natron_test_teleport")
+    return cb.text() == "natron_test_teleport"
 
-# copied with its source, the pasted Teleport reads the pasted source
-app.selectNode(gen, True)
-app.selectNode(tp, False)
-wait_idle()
-app.copySelectedNodes()
-app.clearSelection()
-app.pasteNodes()
-wait_idle()
-known = [tp] + pasted
-pasted2 = [n for n in teleports(app) if not any(same_node(n, k) for k in known)]
-check(len(pasted2) == 1, "paste of a source and its Teleport: %d new Teleport nodes" % len(pasted2))
-src2 = source_name(pasted2[0])
-check(src2 is not None and src2 != gen.getScriptName(), "the Teleport pasted with its source has the source %r" % src2)
-check_link_hidden(pasted2[0], "pasted with its source")
+
+paste_checked = clipboard_works()
+if paste_checked:
+    # a Teleport copied alone keeps its source when it is pasted
+    app.selectNode(tp, True)
+    wait_idle()
+    app.copySelectedNodes()
+    app.clearSelection()
+    app.pasteNodes()
+    wait_idle()
+    pasted = [n for n in teleports(app) if not same_node(n, tp)]
+    check(len(pasted) == 1, "paste of a Teleport: %d new Teleport nodes" % len(pasted))
+    check(source_name(pasted[0]) == gen.getScriptName(), "the Teleport pasted alone has the source %r" % source_name(pasted[0]))
+    check_link_hidden(pasted[0], "pasted alone")
+
+    # copied with its source, the pasted Teleport reads the pasted source
+    app.selectNode(gen, True)
+    app.selectNode(tp, False)
+    wait_idle()
+    app.copySelectedNodes()
+    app.clearSelection()
+    app.pasteNodes()
+    wait_idle()
+    known = [tp] + pasted
+    pasted2 = [n for n in teleports(app) if not any(same_node(n, k) for k in known)]
+    check(len(pasted2) == 1, "paste of a source and its Teleport: %d new Teleport nodes" % len(pasted2))
+    src2 = source_name(pasted2[0])
+    check(src2 is not None and src2 != gen.getScriptName(), "the Teleport pasted with its source has the source %r" % src2)
+    check_link_hidden(pasted2[0], "pasted with its source")
+else:
+    print("teleport: the system clipboard is not available, copy and paste NOT checked")
 
 if os.environ.get("TELEPORT_SHOT"):
     app.saveScreenshot(os.environ["TELEPORT_SHOT"], "nodeGraph")
@@ -135,7 +156,7 @@ loaded = app.loadProject(path) or app
 wait_idle()
 after = sorted((n.getScriptName(), source_name(n)) for n in teleports(loaded))
 check(after == before, "after save and load the Teleport nodes are %r, expected %r" % (after, before))
-check(sum(1 for t in node_texts() if "bg_plate" in t and not t.startswith("bg_plate")) == 3,
+check(sum(1 for t in node_texts() if "bg_plate" in t and not t.startswith("bg_plate")) == len(before),
       "after load the Teleport nodes do not show their sources: %r" % [t.encode("ascii", "replace") for t in node_texts()])
 n0 = len(edge_items())
 teleports(loaded)[0].getParam("showInputs").setValue(True)

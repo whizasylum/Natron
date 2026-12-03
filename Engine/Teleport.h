@@ -35,6 +35,7 @@
 NATRON_NAMESPACE_ENTER
 
 #define kTeleportParamShowInputs "showInputs"
+#define kTeleportParamJumpToSource "jumpToSource"
 
 /**
  * @brief A pass-through node whose input link is not drawn in the node graph (unless the node or its source is
@@ -85,6 +86,7 @@ private:
                              bool originatedFromMainThread) OVERRIDE FINAL;
 
     KnobBoolWPtr _showInputs;
+    KnobButtonWPtr _jumpToSource;
 };
 
 NATRON_NAMESPACE_EXIT

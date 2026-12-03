@@ -6710,6 +6710,11 @@ Node::getDefaultColor(double* r,
         settings->getReaderColor(&fr, &fg, &fb);
     } else if ( dynamic_cast<Backdrop*>( effect.get() ) ) {
         settings->getDefaultBackdropColor(&fr, &fg, &fb);
+    } else if ( dynamic_cast<Teleport*>( effect.get() ) ) {
+        // a colour of its own, so that the Teleport nodes are found at a glance
+        fr = 0.42f;
+        fg = 0.30f;
+        fb = 0.62f;
     } else if ( effect && effect->isWriter() ) {
         settings->getWriterColor(&fr, &fg, &fb);
     } else if ( effect && effect->isGenerator() ) {

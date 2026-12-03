@@ -56,6 +56,14 @@ Teleport::initializeKnobs()
                                    "When unchecked, it is drawn only when this node or its input is selected.") );
     page->addKnob(showInputs);
     _showInputs = showInputs;
+
+    KnobButtonPtr jump = AppManager::createKnob<KnobButton>( this, tr("Jump to source") );
+    jump->setName(kTeleportParamJumpToSource);
+    jump->setEvaluateOnChange(false);
+    jump->setIsPersistent(false);
+    jump->setHintToolTip( tr("Selects the input of this node and centres the node graph on it.") );
+    page->addKnob(jump);
+    _jumpToSource = jump;
 }
 
 bool
@@ -75,6 +83,11 @@ Teleport::knobChanged(KnobI* k,
 {
     if (k == _showInputs.lock().get() ) {
         getNode()->notifyHideInputsChanged();
+
+        return true;
+    }
+    if (k == _jumpToSource.lock().get() ) {
+        getNode()->requestJumpToTeleportSource();
 
         return true;
     }

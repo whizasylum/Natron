@@ -87,6 +87,7 @@ struct EdgePrivate
     bool enoughSpaceToShowLabel;
     bool isRotoMask;
     bool isMask;
+    bool isTeleportLink; // the link to the input of a Teleport node: drawn with long dashes, fainter
     QPointF middlePoint; //updated only when dest && source are valid
 
 
@@ -113,6 +114,7 @@ struct EdgePrivate
         , enoughSpaceToShowLabel(true)
         , isRotoMask(false)
         , isMask(false)
+        , isTeleportLink(false)
         , middlePoint()
     {
     }
@@ -371,6 +373,7 @@ Edge::refreshState(bool hovered)
         if (_imp->isMask) {
             _imp->paintWithDash = true;
         }
+        _imp->isTeleportLink = !_imp->isOutputEdge && dynamic_cast<Teleport*>( effect.get() );
         bool visible = computeVisibility(hovered);
         if (isVisible() != visible) {
             setVisible(visible);
@@ -773,7 +776,11 @@ Edge::paint(QPainter *painter,
         }
     }
 
-    if (_imp->paintWithDash) {
+    if (_imp->isTeleportLink) {
+        QVector<qreal> dashStyle;
+        dashStyle << 8 << 6;
+        myPen.setDashPattern(dashStyle);
+    } else if (_imp->paintWithDash) {
         QVector<qreal> dashStyle;
         qreal space = 4;
         dashStyle << 3 << space;
@@ -794,6 +801,10 @@ Edge::paint(QPainter *painter,
         if (_imp->optional && !_imp->paintWithDash) {
             color.setAlphaF(0.4);
         }
+    }
+    if (_imp->isTeleportLink) {
+        color.setAlphaF(0.55);
+        arrowColor.setAlphaF(0.55);
     }
     myPen.setColor(color);
     painter->setPen(myPen);

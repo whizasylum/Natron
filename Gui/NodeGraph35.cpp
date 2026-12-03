@@ -483,6 +483,19 @@ NodeGraph::showMenu(const QPoint & pos)
     viewMenu->addAction(frameAllNodes);
 
 
+    // with one Teleport node selected: go to its source
+    NodeGuiPtr selectedTeleport;
+    if ( (_imp->_selection.size() == 1) && _imp->_selection.front()->getNode() &&
+         (_imp->_selection.front()->getNode()->getPluginID() == PLUGINID_NATRON_TELEPORT) &&
+         _imp->_selection.front()->getNode()->getGuiInput(0) ) {
+        selectedTeleport = _imp->_selection.front();
+    }
+    QAction* jumpToSourceAction = 0;
+    if (selectedTeleport) {
+        jumpToSourceAction = new QAction(tr("Jump to Teleport Source"), _imp->_menu);
+        _imp->_menu->addAction(jumpToSourceAction);
+    }
+
     _imp->_menu->addSeparator();
 
     std::list<ToolButton*> orederedToolButtons = getGui()->getToolButtonsOrdered();
@@ -492,7 +505,12 @@ NodeGraph::showMenu(const QPoint & pos)
     }
 
     QAction* ret = _imp->_menu->exec(pos);
-    if (ret == findAction) {
+    if (!ret) {
+        return;
+    }
+    if (ret == jumpToSourceAction) {
+        selectedTeleport->jumpToTeleportSource();
+    } else if (ret == findAction) {
         popFindDialog();
     } else if (ret == createNode) {
             popCreateNodeDialog();

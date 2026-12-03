@@ -1404,6 +1404,12 @@ public:
         Q_EMIT hideInputsKnobChanged( getHideInputsKnobValue() );
     }
 
+    /// Asks the GUI to select the source of this Teleport node and to centre the node graph on it
+    void requestJumpToTeleportSource()
+    {
+        Q_EMIT jumpToTeleportSourceRequested();
+    }
+
     int getFrameStepKnobValue() const;
 
     void refreshFormatParamChoice(const std::vector<ChoiceOption>& entries, int defValue, bool loadingProject);
@@ -1550,6 +1556,8 @@ Q_SIGNALS:
     void s_refreshPreviewsAfterProjectLoadRequested();
 
     void hideInputsKnobChanged(bool hidden);
+
+    void jumpToTeleportSourceRequested();
 
     void refreshIdentityStateRequested();
 
