@@ -33,6 +33,7 @@
 #include <string>
 #include <utility>
 #include <limits>
+#include <optional>
 #include <cstddef>              // for NULL
 
 #include <QtGlobal>      // for Q_UNUSED
@@ -414,6 +415,21 @@ public:
      **/
     bool computeHashAfterNodeTreeCreation(const NodePtr& node) WARN_UNUSED_RETURN;
 
+    /**
+     * @brief Tell the effects whose inputs were connected while the last node tree was created (a paste, a clone, a
+     * PyPlug instance, a Python project), when Node::onInputChanged() doesn't call their action, that their inputs are
+     * connected, as after a project load (Node::onInputsRestoredAfterProjectLoad(), #1100). Call it once the input
+     * related data of the tree are computed: NodeCollection::forceComputeInputDependentDataOnAllTrees() does. Does
+     * nothing while a node tree is created.
+     **/
+    void notifyInputsConnectedInNodeTree();
+
+    /**
+     * @brief Forget the nodes that notifyInputsConnectedInNodeTree() would tell: their tree creation failed, or the
+     * project is reset. Does nothing while a node tree is created.
+     **/
+    void discardInputsConnectedInNodeTree();
+
     virtual void appendToScriptEditor(const std::string& str);
     // Same as appendToScriptEditor(), for plain text (e.g. Python output), which must not be taken for HTML
     virtual void appendPlainTextToScriptEditor(const std::string& str);
@@ -475,7 +491,22 @@ public:
     bool saveTemp(const std::string& filename, ProjectFileFormatEnum format = eProjectFileFormatNone);
     virtual bool save(const std::string& filename, ProjectFileFormatEnum format = eProjectFileFormatNone);
     virtual bool saveAs(const std::string& filename, ProjectFileFormatEnum format = eProjectFileFormatNone);
-    virtual AppInstancePtr loadProject(const std::string& filename);
+    // Loads filename in place of the current project (with a GUI, see GuiAppInstance::loadProject()).
+    // missingPluginsAction: what to do with its nodes whose plug-in is missing or unsupported, none to ask
+    // chooseMissingPluginsAction() (see Project::loadProject()).
+    virtual AppInstancePtr loadProject(const std::string& filename,
+                                       const std::optional<MissingPluginsActionEnum>& missingPluginsAction = std::nullopt);
+
+    /**
+     * @brief What to do with the nodes of the project file projectFile whose plug-in is missing or unsupported, for a
+     * load that wasn't told (see Project::loadProject()). They are placeholders until the load applies the answer.
+     * In background mode, the --missing-plugins option of the command line (eMissingPluginsActionFail without it).
+     * *listShown: set to true if the user saw the list and chose eMissingPluginsActionFail (Cancel): the load then
+     * fails without an error dialog.
+     **/
+    virtual MissingPluginsActionEnum chooseMissingPluginsAction(const QString& projectFile,
+                                                                const std::list<MissingPluginNode>& nodes,
+                                                                bool* listShown);
 
     ///Close the current project but keep the window
     virtual bool resetProject();
@@ -611,6 +642,37 @@ public:
             a->setIsCreatingNodeTree(false);
         }
     }
+};
+
+/**
+ * @brief Unless keep() was called, discards on destruction the nodes that the node tree creations during its lifetime
+ * queued for AppInstance::notifyInputsConnectedInNodeTree(): the tree creation failed (a Python error, a paste error),
+ * and nothing will tell them (#1100). keep() leaves them to the caller's refresh
+ * (NodeCollection::forceComputeInputDependentDataOnAllTrees(), which tells them). Declare it before the
+ * CreatingNodeTreeFlag_RAII, so that it is destroyed after it. Does nothing within a larger node tree creation: the
+ * outermost one queues them.
+ **/
+class InputsConnectedInNodeTree_RAII
+{
+public:
+    explicit InputsConnectedInNodeTree_RAII(AppInstance* app)
+        : _app(app)
+    {
+    }
+
+    InputsConnectedInNodeTree_RAII(const InputsConnectedInNodeTree_RAII&) = delete;
+    InputsConnectedInNodeTree_RAII& operator=(const InputsConnectedInNodeTree_RAII&) = delete;
+
+    ~InputsConnectedInNodeTree_RAII();
+
+    void keep()
+    {
+        _keep = true;
+    }
+
+private:
+    AppInstance* const _app;
+    bool _keep = false;
 };
 
 /**

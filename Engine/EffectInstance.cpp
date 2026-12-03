@@ -28,6 +28,7 @@
 
 #include <map>
 #include <set>
+#include <unordered_set>
 #include <vector>
 #include <sstream> // stringstream
 #include <algorithm> // min, max
@@ -1983,16 +1984,9 @@ EffectInstance::Implementation::tiledRenderingFunctor(EffectInstance::Implementa
                                                       const RectToRender & specificData,
                                                       QThread* callingThread)
 {
-    ///Make the thread-storage live as long as the render action is called if we're in a newly launched thread in eRenderSafetyFullySafeFrame mode
-    QThread* curThread = QThread::currentThread();
-
-    if (callingThread != curThread) {
-        ///We are in the case of host frame threading, see kOfxImageEffectPluginPropHostFrameThreading
-        ///We know that in the renderAction, TLS will be needed, so we do a deep copy of the TLS from the caller thread
-        ///to this thread
-        appPTR->getAppTLS()->copyTLS(callingThread, curThread);
-    }
-
+    // Host frame threading (kOfxImageEffectPluginPropHostFrameThreading): the render action needs the thread-local
+    // storage of the calling thread, copied to this thread while the tile renders, if it is another thread
+    const CopiedTLS_RAII copiedTLS(callingThread);
 
     EffectInstance::RenderingFunctorRetEnum ret = tiledRenderingFunctor(specificData,
                                                                         args.renderFullScaleThenDownscale,
@@ -2013,9 +2007,6 @@ EffectInstance::Implementation::tiledRenderingFunctor(EffectInstance::Implementa
                                                                         args.compsNeeded,
                                                                         args.processChannels,
                                                                         args.planes);
-
-    //Exit of the host frame threading thread
-    appPTR->getAppTLS()->cleanupTLSForThread();
 
     return ret;
 }
@@ -2886,8 +2877,7 @@ EffectInstance::evaluate(bool isSignificant,
 
 
     double time = getCurrentTime();
-    std::list<ViewerInstance* > viewers;
-    node->hasViewersConnected(&viewers);
+    std::list<ViewerInstance* > viewers = node->getConnectedViewers();
     for (std::list<ViewerInstance* >::iterator it = viewers.begin();
          it != viewers.end();
          ++it) {
@@ -3709,13 +3699,10 @@ EffectInstance::getRegionOfDefinitionFromCache(U64 hash,
     return eStatusFailed;
 }
 
-namespace {
-// The RoD failures found on this thread during the outermost getRegionOfDefinition_public() call in progress.
-// A failure is not kept in the actions cache (#1602, #1649), so without this an effect whose RoD fails (a Read
-// without its file) is asked again each time a node downstream asks for it. An OFX effect that replies default
-// asks for the RoD of its Source twice (in HostSupport's default RoD, then in
-// OfxEffectInstance::getRegionOfDefinition()), so a chain of n such effects asked the failing node 2^n times.
-struct RoDFailureKey
+// Without the failures of a RoDFailureScope, an effect whose RoD fails is asked again each time a node downstream asks
+// for it. An OFX effect that replies default asks for the RoD of its Source twice (in HostSupport's default RoD, then
+// in OfxEffectInstance::getRegionOfDefinition()), so a chain of n such effects asked the failing node 2^n times (#1834).
+struct RoDFailureScope::Key
 {
     const EffectInstance* effect;
     U64 hash;
@@ -3723,70 +3710,60 @@ struct RoDFailureKey
     int view;
     unsigned int mipmapLevel;
 
-    bool operator<(const RoDFailureKey& other) const
+    bool operator<(const Key& other) const
     {
         return std::tie(effect, hash, time, view, mipmapLevel) <
                std::tie(other.effect, other.hash, other.time, other.view, other.mipmapLevel);
     }
 };
 
-using RoDFailureSet = std::set<RoDFailureKey>;
-
-// The failures of the outermost RoDFailureScope of this thread, null outside any scope. A plain pointer, so the
-// thread_local needs no dynamic initialisation (see GraphDepthGuard).
-thread_local RoDFailureSet* tRoDFailures = nullptr;
-
-// The outermost scope of a thread owns the set of failures, the nested ones use it. The failures are forgotten
-// when the outermost scope ends: the next request asks again (the missing file may be there now).
-class RoDFailureScope
+struct RoDFailureScope::Failures
 {
-public:
-    RoDFailureScope()
-        : _outermost(tRoDFailures == nullptr)
-    {
-        if (_outermost) {
-            tRoDFailures = &_failures;
-        }
-    }
-
-    ~RoDFailureScope()
-    {
-        if (_outermost) {
-            tRoDFailures = nullptr;
-        }
-    }
-
-    RoDFailureScope(const RoDFailureScope&) = delete;
-    RoDFailureScope& operator=(const RoDFailureScope&) = delete;
-
-    bool hasFailed(const RoDFailureKey& key) const
-    {
-        return tRoDFailures->count(key) != 0;
-    }
-
-    void setFailed(const RoDFailureKey& key)
-    {
-        tRoDFailures->insert(key);
-    }
-
-private:
-    const bool _outermost;
-    RoDFailureSet _failures; // used by the outermost scope only
+    std::set<Key> keys;
 };
+
+namespace {
+// The outermost RoDFailureScope of this thread, null outside any scope. A plain pointer, so the thread_local needs no
+// dynamic initialisation (see GraphDepthGuard).
+thread_local RoDFailureScope* tOutermostRoDFailureScope = nullptr;
 } // anon namespace
 
-struct RoDFailuresMemo::Implementation
+RoDFailureScope::RoDFailureScope()
+    : _failures()
 {
-    RoDFailureScope scope;
-};
-
-RoDFailuresMemo::RoDFailuresMemo()
-    : _imp( new Implementation() )
-{
+    if (!tOutermostRoDFailureScope) {
+        tOutermostRoDFailureScope = this;
+    }
 }
 
-RoDFailuresMemo::~RoDFailuresMemo()
+RoDFailureScope::~RoDFailureScope()
 {
+    if (tOutermostRoDFailureScope == this) {
+        tOutermostRoDFailureScope = nullptr;
+    }
+}
+
+bool
+RoDFailureScope::hasFailed(const Key& key)
+{
+    const RoDFailureScope* outermost = tOutermostRoDFailureScope;
+
+    return outermost && outermost->_failures && (outermost->_failures->keys.count(key) != 0);
+}
+
+void
+RoDFailureScope::setFailed(const Key& key)
+{
+    RoDFailureScope* outermost = tOutermostRoDFailureScope;
+
+    assert(outermost);
+    if (!outermost) {
+        return;
+    }
+    if (!outermost->_failures) {
+        outermost->_failures = std::make_unique<Failures>();
+    }
+    outermost->_failures->keys.insert(key);
 }
 
 StatusEnum
@@ -3810,7 +3787,7 @@ EffectInstance::getRegionOfDefinition_public(U64 hash,
 
     unsigned int mipmapLevel = scale.toMipmapLevel();
     RoDFailureScope failureScope;
-    const RoDFailureKey failureKey = { this, hash, time, view, mipmapLevel };
+    const RoDFailureScope::Key failureKey = { this, hash, time, view, mipmapLevel };
     if ( failureScope.hasFailed(failureKey) ) {
         // already failed during this request
         return eStatusFailed;
@@ -4461,6 +4438,7 @@ EffectInstance::getAvailableLayers(double time, ViewIdx view, int inputNb, std::
         std::bitset<4> processChannels;
         bool processAll = false;
         // if the getClipComponents action of the effect fails, it has no layers
+        // the key is the hash of effect: the actions cache is its own, and onNodeHashChanged() invalidates it
         ignore_result( effect->getComponentsNeededAndProduced_public(effect->getRenderHash(), time, view, &comps, &passThroughLayers, &processAll, &passThroughTime, &passThroughView, &processChannels, &passThroughInputNb) );
 
         // Merge pass-through planes produced + pass-through available planes and make it as the pass-through planes for this node
@@ -4715,9 +4693,11 @@ EffectInstance::onKnobValueChanged_public(KnobI* k,
         QMutexLocker l(&_imp->mustSyncPrivateDataMutex);
         _imp->mustSyncPrivateData = true;
     } else if (kh && kh->isDeclaredByPlugin() && !wasFormatKnobCaught) {
-        ////We set the thread storage render args so that if the instance changed action
-        ////tries to call getImage it can render with good parameters.
-        ParallelRenderArgsSetterPtr setter;
+        // The render args of the tree, so that if the instance changed action reads its inputs (their region of
+        // definition, an image), they are computed with the right parameters. Only this node gets them at once: the
+        // rest of the tree when the action first uses an input (eTreeSetupWhenUsed), so that a parameter change costs
+        // O(1) instead of O(size of the tree upstream), as for the "input changed" action (#1845, #2185).
+        std::unique_ptr<ParallelRenderArgsSetter> setter;
         if (reason != eValueChangedReasonTimeChanged) {
             AbortableRenderInfoPtr abortInfo = AbortableRenderInfo::create(false, 0);
             const bool isRenderUserInteraction = true;
@@ -4726,7 +4706,7 @@ EffectInstance::onKnobValueChanged_public(KnobI* k,
             if (isAbortable) {
                 isAbortable->setAbortInfo( isRenderUserInteraction, abortInfo, node->getEffectInstance() );
             }
-            setter = std::make_shared<ParallelRenderArgsSetter>( time,
+            setter = std::make_unique<ParallelRenderArgsSetter>( time,
                                                                   viewIdx, //view
                                                                   isRenderUserInteraction, // isRenderUserInteraction
                                                                   isSequentialRender, // isSequential
@@ -4737,7 +4717,10 @@ EffectInstance::onKnobValueChanged_public(KnobI* k,
                                                                   NodePtr(), // activeRotoPaintNode
                                                                   true, // isAnalysis
                                                                   false, // draftMode
-                                                                  RenderStatsPtr() );
+                                                                  RenderStatsPtr(),
+                                                                  FrameOrderRenderPtr(),
+                                                                  false, // isFrameRender
+                                                                  ParallelRenderArgsSetter::TreeSetupEnum::eTreeSetupWhenUsed );
         }
         {
             RECURSIVE_ACTION();
@@ -5078,7 +5061,7 @@ EffectInstance::abortAnyEvaluation(bool keepOldestRender)
         NodesList inputOutputs;
         isGroup->getInputsOutputs(&inputOutputs, false);
         for (NodesList::iterator it = inputOutputs.begin(); it != inputOutputs.end(); ++it) {
-            (*it)->hasOutputNodesConnected(&outputNodes);
+            outputNodes.splice( outputNodes.end(), (*it)->getConnectedOutputNodes() );
         }
     } else {
         RotoDrawableItemPtr attachedStroke = getNode()->getAttachedRotoItem();
@@ -5089,11 +5072,11 @@ EffectInstance::abortAnyEvaluation(bool keepOldestRender)
             if (context) {
                 NodePtr rotonode = context->getNode();
                 if (rotonode) {
-                    rotonode->hasOutputNodesConnected(&outputNodes);
+                    outputNodes = rotonode->getConnectedOutputNodes();
                 }
             }
         } else {
-            node->hasOutputNodesConnected(&outputNodes);
+            outputNodes = node->getConnectedOutputNodes();
         }
     }
     for (std::list<OutputEffectInstance*>::const_iterator it = outputNodes.begin(); it != outputNodes.end(); ++it) {
@@ -5623,34 +5606,72 @@ EffectInstance::getFieldingOrder() const
 }
 
 bool
-EffectInstance::refreshMetadata_recursive(std::list<Node*> & markedNodes)
+EffectInstance::refreshMetadata_recursive()
 {
-    NodePtr node = getNode();
-    std::list<Node*>::iterator found = std::find( markedNodes.begin(), markedNodes.end(), node.get() );
+    // The former recursion
+    //     bool refresh(n) {
+    //         if (n is marked || n runs its clip preferences) return false;
+    //         ClipPreferencesRunning_RAII guard(n);
+    //         ret = n->refreshMetadata_public(false); refresh its identity state and channel selectors; mark n;
+    //         for (output : outputs of n, in order) refresh(output);
+    //         return ret;
+    //     }
+    // without its stack frame per node, which overflowed the stack in a very deep chain (#1988), and with the outputs of
+    // the walks of the input-related data, which visit the Group, Input and Output nodes that
+    // getOutputsWithGroupRedirection() jumped over, so that they and the nodes after them in nested Groups kept stale
+    // metadata (#2100). A frame of the explicit stack keeps the guard of its node until its outputs are refreshed, as
+    // the recursion did: the nodes on the path from this one are skipped by the nested refresh that the project format
+    // auto-set from a Reader starts (see refreshMetadata_internal()).
+    struct Frame
+    {
+        // Keep the effect of the guard alive, as the recursion did: Node::destroyNode() resets the effect of a node
+        // that lives on, and a Python callback run by the refresh may destroy a node of the path
+        NodePtr node;
+        EffectInstancePtr effect;
+        std::unique_ptr<ClipPreferencesRunning_RAII> guard; // declared after effect: released before it
+        std::vector<NodePtr> outputs;
+        std::size_t next; // the next output to refresh
+    };
+    std::vector<Frame> path; // the nodes being refreshed, from this one
+    std::unordered_set<const Node*> marked;
+    // Refreshes the metadata of node, and pushes its frame. Returns whether its metadata changed.
+    const auto refresh = [&path, &marked](const NodePtr& node) -> bool {
+        EffectInstancePtr effect = node->getEffectInstance();
+        if ( !effect || (marked.count( node.get() ) != 0) || effect->_imp->runningClipPreferences ) {
+            return false;
+        }
+        Frame frame;
+        frame.node = node;
+        frame.effect = effect;
+        frame.guard = std::make_unique<ClipPreferencesRunning_RAII>( effect.get() );
+        const bool ret = effect->refreshMetadata_public(false);
+        node->refreshIdentityState();
 
-    if ( found != markedNodes.end() ) {
-        return false;
-    }
+        if ( !node->duringInputChangedAction() ) {
+            ///The channels selector refreshing is already taken care of in the inputChanged action
+            node->refreshChannelSelectors();
+        }
 
-    if (_imp->runningClipPreferences) {
-        return false;
-    }
+        marked.insert( node.get() );
 
-    ClipPreferencesRunning_RAII runningflag_(this);
-    bool ret = refreshMetadata_public(false);
-    node->refreshIdentityState();
+        NodesList outputs;
+        node->getInputRelatedDataOutputs(outputs);
+        frame.outputs.assign( outputs.begin(), outputs.end() );
+        frame.next = 0;
+        path.push_back( std::move(frame) );
 
-    if ( !node->duringInputChangedAction() ) {
-        ///The channels selector refreshing is already taken care of in the inputChanged action
-        node->refreshChannelSelectors();
-    }
+        return ret;
+    };
 
-    markedNodes.push_back( node.get() );
-
-    NodesList outputs;
-    node->getOutputsWithGroupRedirection(outputs);
-    for (NodesList::const_iterator it = outputs.begin(); it != outputs.end(); ++it) {
-        (*it)->getEffectInstance()->refreshMetadata_recursive(markedNodes);
+    const bool ret = refresh( getNode() );
+    while ( !path.empty() ) {
+        Frame& top = path.back();
+        if ( top.next == top.outputs.size() ) {
+            path.pop_back(); // releases its guard
+            continue;
+        }
+        const NodePtr output = top.outputs[top.next++]; // a copy: refresh() may reallocate path
+        refresh(output);
     }
 
     return ret;
@@ -5731,11 +5752,7 @@ EffectInstance::refreshMetadata_public(bool recurse)
 
     if (recurse) {
 
-        {
-            std::list<Node*> markedNodes;
-
-            return refreshMetadata_recursive(markedNodes);
-        }
+        return refreshMetadata_recursive();
     } else {
         bool ret = refreshMetadata_internal();
         if (ret) {

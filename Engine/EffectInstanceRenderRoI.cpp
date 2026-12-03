@@ -596,6 +596,33 @@ GPURenderAction::refuseWait()
     }
     throw GPURenderWouldWait();
 }
+
+/**
+ * @brief In renderRoI(): restores the transform concatenations of the thread-local render args of the effect when
+ * renderRoI() returns. They hold the effects upstream, which the thread-local storage must not keep alive after the
+ * render (#1861).
+ **/
+class ScopedTransformRedirections
+{
+public:
+    explicit ScopedTransformRedirections(const EffectInstance::EffectTLSDataPtr& tls)
+        : _tls(tls)
+        , _saved(tls->currentRenderArgs.transformRedirections)
+    {
+    }
+
+    ~ScopedTransformRedirections()
+    {
+        _tls->currentRenderArgs.transformRedirections = std::move(_saved);
+    }
+
+    ScopedTransformRedirections(const ScopedTransformRedirections&) = delete;
+    ScopedTransformRedirections& operator=(const ScopedTransformRedirections&) = delete;
+
+private:
+    const EffectInstance::EffectTLSDataPtr _tls;
+    InputMatrixMapPtr _saved; // of the renderRoI() of this effect that called this one on this thread, if any
+};
 } // anonymous namespace
 
 bool
@@ -647,6 +674,7 @@ EffectInstance::renderRoI(const RenderRoIArgs & args,
     //Create the TLS data for this node if it did not exist yet
     EffectTLSDataPtr tls = _imp->getOrCreateTLSData();
     assert(tls);
+    const ScopedTransformRedirections transformsGuard(tls);
     // the OpenGL context of this render, if it renders with OpenGL (OpenGLFrameLease::contextForThisThread())
     OFX::Host::OpenGL::Context* glContext = nullptr;
     const OpenGLFrameLease* glLease = nullptr;
@@ -2517,7 +2545,9 @@ EffectInstance::renderRoIInternal(EffectInstance* self,
             tiledArgs->compsNeeded = compsNeeded;
 
             std::function<RenderingFunctorRetEnum(const RectToRender&)> render = [&](const RectToRender& rect) {
-                const OpenGLParallelWork parallelWork; // (also when QtConcurrent runs a tile on this thread)
+                // on a thread of the pool: QtConcurrent::mapped() (Qt 5.15 and Qt 6) gives its future no runnable that
+                // waitForFinished() could run on this thread, which only waits (#2235)
+                const OpenGLParallelWork parallelWork;
 
                 return self->_imp->tiledRenderingFunctor(*tiledArgs, rect, currentThread);
             };

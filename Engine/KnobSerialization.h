@@ -28,6 +28,7 @@
 
 #include "Global/Macros.h"
 
+#include <algorithm>
 #include <iostream>
 #include <map>
 #include <stdexcept>
@@ -282,6 +283,9 @@ struct ValueSerialization
     MasterSerialization _master;
     std::string _expression;
     bool _exprHasRetVar;
+    // saved as "HasMaster": the state of the knob when it was saved from one (initForSave()), as the file has it when
+    // it was loaded, so that a loaded serialization saved again keeps its link (see PlaceholderNode)
+    bool _hasMaster = false;
 
     ValueSerialization();
 
@@ -304,6 +308,14 @@ struct ValueSerialization
                      const std::string& expr);
 
     void setChoiceExtraLabel(const std::string& label);
+
+    // The link and the expression of the dimension of knob, as initForSave() takes them; the values stay
+    void setLinkAndExpressionFrom(const KnobIPtr & knob, int dimension);
+
+private:
+    void setMasterFrom(const KnobIPtr & knob, int dimension);
+
+public:
 
 
     template<class Archive>
@@ -377,7 +389,7 @@ struct ValueSerialization
             ar & ::boost::serialization::make_nvp("Default", defV);
         }
 
-        bool hasMaster = _knob->isSlave(_dimension);
+        bool hasMaster = _hasMaster;
         ar & ::boost::serialization::make_nvp("HasMaster", hasMaster);
         if (hasMaster) {
             ar & ::boost::serialization::make_nvp("Master", _master);
@@ -522,6 +534,7 @@ struct ValueSerialization
         ///We cannot restore the master yet. It has to be done in another pass.
         bool hasMaster;
         ar & ::boost::serialization::make_nvp("HasMaster", hasMaster);
+        _hasMaster = hasMaster;
         if (hasMaster) {
             ar & ::boost::serialization::make_nvp("Master", _master);
         }
@@ -605,9 +618,10 @@ private:
         KnobParametric* isParametric = dynamic_cast<KnobParametric*>( _knob.get() );
         KnobDouble* isDouble = dynamic_cast<KnobDouble*>( _knob.get() );
         // A KnobBytes is saved as a non-animated String knob whose value is the text of
-        // KnobBytes::encodeForSerialization(), with the same elements as a String knob: Natron 2.5 and older,
-        // which have no Bytes knobs, read it without getting out of step (they don't skip the elements of a
-        // knob of an unknown type), and load() turns it back into a KnobBytes.
+        // KnobBytes::encodeForSerialization(), with the same elements as a String knob, which Natron 2.5 and
+        // older, which have no Bytes knobs, read without getting out of step (they don't skip the elements of a
+        // knob of an unknown type); load() turns it back into a KnobBytes. Natron 2.5 can't open the projects of
+        // Natron 2.6 any more (NodeSerialization version 16, #1754), but the knob keeps this layout.
         KnobBytes* isBytes = dynamic_cast<KnobBytes*>( _knob.get() );
         std::string name = _knob->getName();
         ar & ::boost::serialization::make_nvp("Name", name);
@@ -1042,6 +1056,21 @@ public:
     void restoreExpressions(const KnobIPtr & knob,
                             const std::map<std::string, std::string>& oldNewScriptNamesMapping);
 
+    /**
+     * @brief For a serialization that was loaded and is saved again (see PlaceholderNode): the links and the
+     * expressions of each dimension become those that knob, which was restored from it, has now (e.g. after a
+     * rename of the node that they name). The values stay as loaded.
+     **/
+    void setLinksAndExpressionsFrom(const KnobIPtr & knob)
+    {
+        const int n = std::min( (int)_values.size(), knob->getDimension() );
+
+        for (int i = 0; i < n; ++i) {
+            _values[i].setLinkAndExpressionFrom(knob, i);
+        }
+        _masterIsAlias = knob->getAliasMaster().get() != 0;
+    }
+
     virtual KnobIPtr getKnob() const OVERRIDE FINAL
     {
         return _knob;
@@ -1252,7 +1281,8 @@ private:
     void save(Archive & ar,
               const unsigned int /*version*/) const
     {
-        assert(_knob);
+        // no _knob for a page loaded from a file and saved again (the user pages of a PlaceholderNode): the save only
+        // writes the members
         ar & ::boost::serialization::make_nvp("Name", _name);
         ar & ::boost::serialization::make_nvp("Label", _label);
         ar & ::boost::serialization::make_nvp("Secret", _secret);

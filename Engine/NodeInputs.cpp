@@ -674,6 +674,10 @@ Node::isNodeUpstream(const Node* input,
 
     // No lock: the inputs are only written by the main thread, which this runs on.
 
+    // The inputs of both graphs: the GUI inputs, which a connection made during a render of their node goes to (it
+    // reaches the render inputs when the render ends, #2233), and the render inputs, which may still differ from them
+    // when another node connects (a connection to a node that doesn't render goes to both). A path that mixes them
+    // counts as well (it may not be a path once the renders end: a cautious refusal).
     // Each upstream node is visited once (a recursion without the set visits a node once per path to it,
     // which is exponential on chains of diamonds).
     *ok = false;
@@ -682,18 +686,20 @@ Node::isNodeUpstream(const Node* input,
     NodePtr current; // keeps the visited node alive
     const Node* node = this;
     for (;;) {
-        for (U32 i = 0; i < node->_imp->inputs.size(); ++i) {
-            NodePtr in = node->_imp->inputs[i].lock();
-            if (!in) {
-                continue;
-            }
-            if (in.get() == input) {
-                *ok = true;
+        for ( const InputsV* inputs : {&node->_imp->guiInputs, &node->_imp->inputs} ) {
+            for (const NodeWPtr& inputWeak : *inputs) {
+                NodePtr in = inputWeak.lock();
+                if (!in) {
+                    continue;
+                }
+                if (in.get() == input) {
+                    *ok = true;
 
-                return;
-            }
-            if ( visited.insert( in.get() ).second ) {
-                toVisit.push_back(in);
+                    return;
+                }
+                if ( visited.insert( in.get() ).second ) {
+                    toVisit.push_back(in);
+                }
             }
         }
         if ( toVisit.empty() ) {
@@ -1714,8 +1720,7 @@ Node::endInputEdition(bool triggerRender)
         triggerRender = triggerRender && hasChanged;
 
         if (triggerRender) {
-            std::list<ViewerInstance* > viewers;
-            hasViewersConnected(&viewers);
+            std::list<ViewerInstance* > viewers = getConnectedViewers();
             for (std::list<ViewerInstance* >::iterator it2 = viewers.begin(); it2 != viewers.end(); ++it2) {
                 (*it2)->renderCurrentFrame(true);
             }
@@ -1751,9 +1756,26 @@ Node::onInputChanged(int inputNb,
                                 _imp->effect->isRotoPaintNode();
 
     if (shouldDoInputChanged) {
-        ///When loading a group (or project) just wait until everything is setup to actually compute input
-        ///related data such as clip preferences
-        ///Exception for the Rotopaint node which needs to setup its own graph internally
+        // While a node tree is created (project load, paste, PyPlug instance), the action waits: the input-related
+        // data, such as the clip preferences, are refreshed once the tree is complete. Exception: the RotoPaint node,
+        // which runs it to set up its internal graph.
+
+        /*
+         * The action may fetch an image of the input: "Images may be fetched from an attached clip in the following
+         * situations... in the kOfxActionInstanceChanged and kOfxActionEndInstanceChanged actions with a
+         * kOfxPropChangeReason of kOfxChangeUserEdited" (ofxImageClip.rst, OFX 1.5.1 and openfx main), which is the
+         * reason OfxEffectInstance::onInputChanged() gives. The clip preferences give the components of the image, so
+         * they are those of the new input first: "This should be called once after creation of an instance, each time
+         * an input clip is changed" (kOfxImageEffectActionGetClipPreferences, ofxImageEffect.h) (#2286). This node and
+         * its dirty inputs only: endInputEdition() refreshes this node and the nodes downstream after the action, which
+         * may change the parameters they depend on. Not for the RotoPaint node while a node tree is created (see
+         * above): the tree is refreshed once complete, as in endInputEdition().
+         */
+        if ( !getApp()->isCreatingNodeTree() ) {
+            markAllInputRelatedDataDirty();
+            InputRelatedDataRefresh refresh;
+            refreshInputRelatedDataInternal(refresh);
+        }
 
         /**
          * The plug-in might call getImage, set a valid thread storage on the tree. On the tree upstream of this node
@@ -1783,8 +1805,6 @@ Node::onInputChanged(int inputNb,
                                                   false, // isFrameRender
                                                   ParallelRenderArgsSetter::TreeSetupEnum::eTreeSetupWhenUsed );
 
-
-        ///Don't do clip preferences while loading a project, they will be refreshed globally once the project is loaded.
         _imp->effect->onInputChanged(inputNb);
         _imp->inputsModified.insert(inputNb);
 

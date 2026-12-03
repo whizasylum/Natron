@@ -143,6 +143,21 @@ General options
    project enables GPU rendering), or ``foreground`` (only when not using NatronRenderer and when
    rendering runs in the foreground). This is a shortcut for the ``enableOpenGLRendering`` setting.
 
+.. option:: --missing-plugins <fail|delete|placeholder>
+
+   What to do when a project has nodes whose plug-in is missing or unsupported on this machine
+   (not installed, or it needs OpenGL rendering, which is not available): ``fail`` (the default:
+   the project does not load, the error lists these nodes, and NatronRenderer exits with status
+   1), ``delete`` (they are deleted, and the rest of the project is loaded), or ``placeholder``
+   (each one is a placeholder node, which keeps the parameters and the connections of the node,
+   so that saving the project keeps them, and always fails to render). It also applies to the
+   projects that a script loads with :meth:`app.loadProject()<NatronEngine.App.loadProject>`
+   without its *missingPlugins* argument. Without this option, Natron (with a GUI) asks, with a
+   dialog that lists these nodes and offers the placeholders, the deletion, or not to load the
+   project.
+
+   .. versionadded:: 2.6
+
 .. option:: --clear-cache
 
    Clear the image cache on startup.
@@ -324,12 +339,15 @@ In background mode, Natron does the following, in this order:
 6. apply the :option:`-w` and :option:`-o` options, then the :option:`-i` file names;
 7. render (in interpreter mode, read commands from the standard input instead).
 
+.. _cl-exit-status:
+
 Exit status
 -----------
 
 NatronRenderer exits with status 0 when it succeeds (and after :option:`-h` or :option:`-v`),
 and with status 1 when the command line is wrong, when the project can't be loaded
-(for example when a node given to :option:`-w` or :option:`-i` doesn't exist), or when a
+(for example when a node given to :option:`-w` or :option:`-i` doesn't exist, or when a node's
+plug-in is missing, see :option:`--missing-plugins`), or when a
 Python script raises an exception: Natron prints the error, and the Write nodes (those given
 with :option:`-w`, or all the Write nodes of the graph) are not rendered. Renders that the
 script started itself with :func:`app.render()<NatronEngine.App.render>` before the error
@@ -342,7 +360,7 @@ have already run. This applies to:
 
 A script can also call ``sys.exit(status)`` to exit with its own status.
 Up to Natron 2.5, a Python error in these scripts did not set status 1, and the Write nodes
-were still rendered (`issue #1276 <https://github.com/NatronGitHub/Natron/issues/1276>`_).
+were still rendered.
 
 In interpreter mode (:option:`-t`), a Python error in the script is printed, and the
 interpreter still starts, so that the error can be inspected.
@@ -486,8 +504,8 @@ with the following changes to the script::
 Example: converting a project between the binary, text and Python formats
 --------------------------------------------------------------------------
 
-Projects are saved in a binary format, in a text (XML) format that Natron 2.5 and earlier
-can read (both are ``.ntp`` files, see :meth:`App.getProjectFormat<NatronEngine.App.getProjectFormat>`),
+Projects are saved in a binary format, in a human-readable text (XML) format (both are
+``.ntp`` files, see :meth:`App.getProjectFormat<NatronEngine.App.getProjectFormat>`),
 or as a Python script (a ``.py`` file, see :ref:`pythonProjects`). The
 ``natron_convert_project`` Python module, installed in the ``Plugins`` directory of Natron
 (``Natron.app/Contents/Plugins`` on macOS, ``/usr/share/Natron/Plugins`` in a Linux
@@ -509,10 +527,11 @@ arguments, raises an exception instead, and doesn't quit; end the script with
 converted if it loads with errors (see :meth:`App.projectLoadedWithErrors<NatronEngine.App.projectLoadedWithErrors>`).
 NatronRenderer keeps the GUI data of the project (see
 :meth:`App.projectFileHasGuiData<NatronEngine.App.projectFileHasGuiData>`) that the destination
-format can hold, except its Viewer nodes in a conversion to or from the Python format (which has
-no viewer settings or window layout): a project with Viewers is not converted to or from the
-Python format, unless ``discard_gui=True``; convert those projects with *Save Project As..* in
-Natron. The module finds the Viewers in the project file, by their plug-in ID.
+format can hold (the Python format has no viewer settings or window layout). A *.ntp* project
+converted to Python keeps its Viewer nodes, but NatronRenderer doesn't create the Viewers of a
+Python project: a Python project with Viewers is not converted, unless ``discard_gui=True``;
+convert those projects with *Save Project As..* in Natron. The module finds the Viewers in the
+project file, by their plug-in ID.
 
 The Python format doesn't save everything (see the limitations in :ref:`pythonProjects`). A
 Python project is converted by running it, which builds the project, then saving that project:

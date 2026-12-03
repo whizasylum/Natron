@@ -143,6 +143,7 @@
 #include "Engine/OfxEffectInstance.h"
 #include "Engine/OfxHost.h"
 #include "Engine/OneViewNode.h"
+#include "Engine/PlaceholderNode.h"
 #include "Engine/ProcessHandler.h" // ProcessInputChannel
 #include "Engine/Project.h"
 #include "Engine/PrecompNode.h"
@@ -910,6 +911,7 @@ AppManager::loadInternal(const CLArgs& cl)
     setApplicationLocale();
     
     _imp->dialogsDisabled = cl.areDialogsDisabled();
+    _imp->missingPluginsAction = cl.getMissingPluginsAction();
 
     Log::instance(); //< enable logging
 
@@ -1736,6 +1738,8 @@ AppManager::loadBuiltinNodePlugins(IOPluginsMap* /*readersMap*/,
     registerBuiltInPlugin<TrackerNode>(QString::fromUtf8(NATRON_IMAGES_PATH "trackerNodeIcon.png"), false, false);
     registerBuiltInPlugin<JoinViewsNode>(QString::fromUtf8(NATRON_IMAGES_PATH "joinViewsNode.png"), false, false);
     registerBuiltInPlugin<OneViewNode>(QString::fromUtf8(NATRON_IMAGES_PATH "oneViewNode.png"), false, false);
+    // the nodes of a project whose plug-in is missing (NodeCollectionSerialization::restoreFromSerialization())
+    registerBuiltInPlugin<PlaceholderNode>(QString(), false, true);
 #ifdef NATRON_ENABLE_IO_META_NODES
     registerBuiltInPlugin<ReadNode>(QString::fromUtf8(NATRON_IMAGES_PATH "readImage.png"), false, false);
     registerBuiltInPlugin<WriteNode>(QString::fromUtf8(NATRON_IMAGES_PATH "writeImage.png"), false, false);
@@ -1869,6 +1873,13 @@ AppManager::getAllNonOFXPluginsPaths() const
             }
         }
     }
+
+    // After all the others, those of natron.appendToNatronPath(): loadPythonGroups() collects their PyPlugs last, and
+    // the first PyPlug module found wins, so that this order is their real precedence
+    {
+        QMutexLocker k(&_imp->sessionPyPlugsPathsMutex);
+        templatesSearchPath.append(_imp->sessionPyPlugsPaths);
+    }
     qDebug() << "templatesSearchPath: " << templatesSearchPath;
     
     return templatesSearchPath;
@@ -1950,14 +1961,17 @@ AppManager::findAllScriptsRecursive(const QDir& directory,
     QStringList filters;
     filters << QString::fromUtf8("*.py");
     QStringList files = directory.entryList(filters, QDir::Files | QDir::NoDotAndDotDot);
-    bool ok = findAndRunScriptFile( directory.absolutePath() + QChar::fromLatin1('/'), files, QString::fromUtf8("init.py") );
-    if (ok) {
-        foundInit->append( directory.absolutePath() + QString::fromUtf8("/init.py") );
-    }
-    if ( !appPTR->isBackground() ) {
-        ok = findAndRunScriptFile( directory.absolutePath() + QChar::fromLatin1('/'), files, QString::fromUtf8("initGui.py") );
+    // without foundInit, the init scripts are not run
+    if (foundInit) {
+        bool ok = findAndRunScriptFile( directory.absolutePath() + QChar::fromLatin1('/'), files, QString::fromUtf8("init.py") );
         if (ok) {
-            foundInitGui->append( directory.absolutePath() + QString::fromUtf8("/initGui.py") );
+            foundInit->append( directory.absolutePath() + QString::fromUtf8("/init.py") );
+        }
+        if ( foundInitGui && !appPTR->isBackground() ) {
+            ok = findAndRunScriptFile( directory.absolutePath() + QChar::fromLatin1('/'), files, QString::fromUtf8("initGui.py") );
+            if (ok) {
+                foundInitGui->append( directory.absolutePath() + QString::fromUtf8("/initGui.py") );
+            }
         }
     }
 
@@ -2083,7 +2097,17 @@ AppManager::loadPythonGroups()
             QDir d(diffDir);
 
             operateOnPathRecursive(&addToPythonPathFunctor, d);
+            // and load their PyPlugs in this session, not from the next start (#1271); their init.py and initGui.py
+            // are not run (one of them could add a path again)
+            findAllScriptsRecursive(d, allPlugins, 0, 0);
         }
+        // a directory may be in another one of the search path, which is searched recursively
+        allPlugins.removeDuplicates();
+    }
+    {
+        // from now on, appendToNatronPath() no longer loads PyPlugs
+        QMutexLocker k(&_imp->sessionPyPlugsPathsMutex);
+        _imp->pyPlugsSearched = true;
     }
 
     appPTR->setLoadingStatus( tr("Loading PyPlugs...") );
@@ -3055,6 +3079,12 @@ AppManager::setDialogsDisabled(bool disabled)
     _imp->dialogsDisabled = disabled;
 }
 
+std::optional<MissingPluginsActionEnum>
+AppManager::getMissingPluginsAction() const
+{
+    return _imp->missingPluginsAction;
+}
+
 void
 AppManager::requestQuit(int exitCode)
 {
@@ -3873,7 +3903,33 @@ AppManager::getNatronPath()
 void
 AppManager::appendToNatronPath(const std::string& path)
 {
-    appPTR->getCurrentSettings()->appendPythonGroupsPath(path);
+    // Not in the "PyPlugs search path" preference: that would save it when the preferences are saved, and a path
+    // added by a script would stay after the script stops adding it (#1271)
+    const QString dir = QString::fromUtf8( path.c_str() );
+    if ( dir.isEmpty() ) {
+        return;
+    }
+    bool afterStartup;
+    {
+        QMutexLocker k(&_imp->sessionPyPlugsPathsMutex);
+        if ( !_imp->sessionPyPlugsPaths.contains(dir) ) {
+            _imp->sessionPyPlugsPaths.push_back(dir);
+        }
+        afterStartup = _imp->pyPlugsSearched;
+    }
+    if (afterStartup) {
+        // e.g. from the Script Editor: a script that "installed" a path this way in Natron 2.5 now changes nothing
+        // that lasts. The Script Editor doesn't show std::cerr.
+        const QString message = tr("Warning: natron.appendToNatronPath(\"%1\") after startup: the path is only used in this "
+                                   "session, its PyPlugs are not loaded, and it is not saved. To keep it, add it to the "
+                                   "\"PyPlugs search path\" in the Preferences.").arg(dir);
+        AppInstancePtr app = isBackground() ? AppInstancePtr() : getTopLevelInstance();
+        if (app) {
+            app->appendPlainTextToScriptEditor( message.toStdString() ); // plain text: a path may have < or &
+        } else {
+            std::cerr << message.toStdString() << std::endl;
+        }
+    }
 }
 
 #ifdef __NATRON_WIN32__
@@ -4036,7 +4092,7 @@ QString
 AppManager::getMd4cVersion() const
 {
     // md4c has no version macro or function: NATRON_MD4C_VERSION is defined
-    // by the build system (libs/md4c/CMakeLists.txt, libs.pri)
+    // by the build system (libs/md4c/CMakeLists.txt)
     return QString::fromUtf8(NATRON_MD4C_VERSION);
 }
 

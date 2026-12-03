@@ -2830,8 +2830,8 @@ Node::getEffectInstance() const
 }
 
 /**
- * @brief Appends to found the effects downstream of root (root included) that are a T for which isFound() is true, in
- * the order of the former recursion
+ * @brief Returns the effects downstream of root (root included) that are a T for which isFound() is true, in the order
+ * of the former recursion
  *     void visit(n) {
  *         if (n is marked) return;
  *         mark n;
@@ -2840,38 +2840,40 @@ Node::getEffectInstance() const
  * without its stack frame per node, which overflowed the stack on every connection in a deep chain (#1950)
  **/
 template <typename T, typename IsFound>
-static void
+static std::list<T*>
 findEffectsDownstream(const Node* root,
-                      std::list<T*>* found,
                       IsFound isFound)
 {
+    std::list<T*> found;
     std::unordered_set<const Node*> visited;
 
-    visitNodesDepthFirst( root, visited, [found, &isFound](const Node* node) {
+    visitNodesDepthFirst( root, visited, [&found, &isFound](const Node* node) {
         NodesList outputs;
         T* effect = dynamic_cast<T*>( node->getEffectInstance().get() );
         if ( effect && isFound(effect) ) {
-            found->push_back(effect);
+            found.push_back(effect);
         } else {
             node->getOutputsWithGroupRedirection(outputs);
         }
 
         return outputs;
     } );
+
+    return found;
 }
 
-void
-Node::hasOutputNodesConnected(std::list<OutputEffectInstance* >* writers) const
+std::list<OutputEffectInstance*>
+Node::getConnectedOutputNodes() const
 {
-    findEffectsDownstream( this, writers, [](const OutputEffectInstance* writer) {
+    return findEffectsDownstream<OutputEffectInstance>( this, [](const OutputEffectInstance* writer) {
         return writer->isOutput() && !dynamic_cast<const GroupOutput*>(writer);
     } );
 }
 
-void
-Node::hasViewersConnected(std::list<ViewerInstance* >* viewers) const
+std::list<ViewerInstance*>
+Node::getConnectedViewers() const
 {
-    findEffectsDownstream( this, viewers, [](const ViewerInstance*) {
+    return findEffectsDownstream<ViewerInstance>( this, [](const ViewerInstance*) {
         return true;
     } );
 }
@@ -7679,7 +7681,10 @@ Node::refreshChannelSelectors()
         // The default, the 5th entry, is Color.A for an RGBA input only. Until the user or a script
         // chooses an entry, select Color.A by ID when the menu has it, e.g. the 2nd entry of
         // None, Color.A for an alpha-only input, where the 5th entry does not exist and the mask
-        // selected nothing (#1685).
+        // selected nothing (#1685). The modification flag is computed again first: when the user or
+        // a script chooses an entry, this runs in the handler of that value change, before the knob's
+        // holder computes the flag (KnobHolder::endChanges()), so that the choice was replaced by Color.A.
+        channelKnob->computeHasModifications();
         if ( !channelKnob->hasModifications() ) {
             const ChoiceOption alpha = ImagePlaneDesc::getRGBAComponents().getChannelOption(3);
             for (std::size_t c = 0; c < choices.size(); ++c) {

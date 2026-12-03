@@ -50,6 +50,7 @@
 #include "Engine/AppManager.h"
 #include "Engine/GPUContextPool.h"
 #include "Engine/Image.h"
+#include "Engine/ImagePlaneDesc.h"
 #include "Engine/KnobTypes.h"
 #include "Engine/Node.h"
 #include "Engine/ParallelRenderArgs.h"
@@ -68,6 +69,7 @@ NATRON_NAMESPACE_USING
 #define kGLDrawXY "net.natron.test.GLDrawXY"
 #define kGLDrawNeeded "net.natron.test.GLDrawNeeded"
 #define kTileFetcher "net.natron.test.TileFetcher"
+#define kGLDrawMasked "net.natron.test.GLDrawMasked"
 
 namespace {
 bool
@@ -115,6 +117,39 @@ counter(const std::string& name)
 {
     return NatronTestPlugin::counter(name);
 }
+
+// The preference "System RAM to keep free (% of total RAM)" for the lifetime of the object. Before it creates an image,
+// the cache evicts the images not in use while the free RAM is below that part of the total RAM
+// (AppManager::checkCacheFreeMemoryIsGoodEnough()); on Linux, where the free RAM leaves out the page cache (#2226),
+// this can happen on CI runners. At 0 %, nothing is evicted for that reason (#2225).
+class ScopedRAMToKeepFree
+{
+public:
+    explicit ScopedRAMToKeepFree(int percent)
+        : _knob( std::dynamic_pointer_cast<KnobInt>( appPTR->getCurrentSettings()->getKnobByName("unreachableRAMPercent") ) )
+        , _old( _knob ? _knob->getValue() : 0 )
+    {
+        if (_knob) {
+            _knob->setValue(percent);
+        }
+    }
+
+    ~ScopedRAMToKeepFree()
+    {
+        if (_knob) {
+            _knob->setValue(_old);
+        }
+    }
+
+    ScopedRAMToKeepFree(const ScopedRAMToKeepFree&) = delete;
+    ScopedRAMToKeepFree& operator=(const ScopedRAMToKeepFree&) = delete;
+
+    bool isValid() const { return bool(_knob); }
+
+private:
+    const KnobIntPtr _knob;
+    const int _old;
+};
 
 // the largest difference between two RGBA float images in window (both must cover it), -1 if they can't be compared
 double
@@ -202,6 +237,104 @@ TEST(OpenGLRender, ChainMatchesTheCPURender)
     const double d = maxDifference(gl, cpu, window);
     EXPECT_GE(d, 0.);
     EXPECT_LT(d, kTolerance) << "the OpenGL render differs from the CPU render";
+}
+
+// Host masking of an OpenGL render, with the R channel of an RGBA mask selected (#2196): Generator (0.5) -> GLDrawMasked
+// (the gradient of mode 2), whose Mask input is another gradient, R = (x + 0.5) / 4096 and A = 1. The masking blends
+// Source and the OpenGL render with the R channel, as on the CPU (#2037: the OpenGL mask shader always read A, which
+// gave the unmasked gradient; since #2153, the masking runs on the RAM images, through the mask channel extraction)
+TEST(OpenGLRender, HostMaskingWithTheRChannel)
+{
+    if ( !canRunTest() || !NatronTestPlugin::requireTestPlugins({ kGLDrawMasked }) ) {
+        return;
+    }
+    NatronTest::ScopedOpenGLRendering enabler;
+    NatronTest::NodeScope nodes;
+    NodePtr generator = nodes.create(kNatronTestPluginGenerator);
+    NodePtr masked = nodes.create(kGLDrawMasked);
+    NodePtr maskGenerator = nodes.create(kNatronTestPluginGenerator);
+    NodePtr mask = nodes.create(kGLDraw);
+    ASSERT_TRUE( connect(generator, masked) );
+    ASSERT_TRUE( connect(maskGenerator, mask) );
+    ASSERT_TRUE( setMode(masked, 2) );
+    ASSERT_TRUE( setMode(mask, 2) );
+    int maskInput = -1;
+    for (int i = 0; i < masked->getNInputs(); ++i) {
+        if (masked->getInputLabel(i) == "Mask") {
+            maskInput = i;
+        }
+    }
+    ASSERT_NE(-1, maskInput) << "no Mask input";
+    ASSERT_TRUE( masked->connectInput(mask, maskInput) );
+    KnobBoolPtr enableMask = std::dynamic_pointer_cast<KnobBool>( masked->getKnobByName("enableMask_Mask") );
+    KnobChoicePtr maskChannel = std::dynamic_pointer_cast<KnobChoice>( masked->getKnobByName("maskChannel_Mask") );
+    ASSERT_TRUE(enableMask && maskChannel);
+    enableMask->setValue(true);
+    // None, Color.R, Color.G, Color.B, Color.A
+    ASSERT_EQ( 5, maskChannel->getNumEntries() );
+    maskChannel->setValue(1);
+    ASSERT_EQ( ImagePlaneDesc::getRGBAComponents().getChannelOption(0).id, maskChannel->getActiveEntry().id );
+
+    const RectI window(900, 100, 964, 164);
+    const int glRenders = counter("GLDrawMasked.glRenders");
+    ImagePtr gl = NatronTestPlugin::renderFrame(masked, 1., true, AbortableRenderInfoPtr(), &window);
+    ASSERT_TRUE(gl);
+    EXPECT_EQ( 1, counter("GLDrawMasked.glRenders") - glRenders ) << "not rendered with OpenGL";
+    // the mask m = R of the mask gradient: m * gradient + (1 - m) * Source; with A (m = 1) the gradient
+    const double m = 900.5 / 4096.;
+    EXPECT_NEAR( m * m + (1. - m) * 0.5, value(gl, 900, 100, 0), kTolerance ) << "not masked with the R channel";
+    EXPECT_NEAR( m * (100.5 / 4096.) + (1. - m) * 0.5, value(gl, 900, 100, 1), kTolerance );
+    EXPECT_NEAR( m * 0.25 + (1. - m) * 0.5, value(gl, 900, 100, 2), kTolerance );
+
+    // the same on the CPU
+    ImagePtr cpu;
+    {
+        NatronTest::ScopedOpenGLRendering disabler(Settings::eEnableOpenGLDisabled);
+        cpu = NatronTestPlugin::renderFrame(masked, 2., false, AbortableRenderInfoPtr(), &window);
+    }
+    ASSERT_TRUE(cpu);
+    const double d = maxDifference(gl, cpu, window);
+    EXPECT_GE(d, 0.);
+    EXPECT_LT(d, kTolerance) << "the OpenGL render differs from the CPU render";
+}
+
+// The "input changed" action of InputFetcher fetches the image of its input, GLDrawNeeded: connecting the input sets
+// up the render args of the tree when the action first uses them (ParallelRenderArgsSetter, eTreeSetupWhenUsed, #1845),
+// and the render of GLDrawNeeded gets the OpenGL context of that set-up (#2201), as for the "instance changed" action
+// of a parameter, whose render args are set up at once. On the main thread, they take a free context. GLDrawNeeded
+// renders again for the parameter change: an OpenGL render is not kept in the RAM cache. Source is connected for the
+// first time: its clip preferences are known in the action (#2286).
+TEST(OpenGLRender, InputChangedActionRendersUpstreamWithOpenGL)
+{
+    if ( !canRunTest() || !NatronTestPlugin::requireTestPlugins({ kNatronTestPluginInputFetcher }) ) {
+        return;
+    }
+    NatronTest::ScopedOpenGLRendering enabler;
+    NatronTest::NodeScope nodes;
+    NodePtr generator = nodes.create(kNatronTestPluginGenerator);
+    NodePtr needed = nodes.create(kGLDrawNeeded);
+    NodePtr fetcher = nodes.create(kNatronTestPluginInputFetcher);
+    ASSERT_TRUE( connect(generator, needed) );
+    ASSERT_TRUE( setMode(needed, 2) );
+    KnobIntPtr fetch = std::dynamic_pointer_cast<KnobInt>( fetcher->getKnobByName("fetch") );
+    ASSERT_TRUE(fetch);
+    for (int connecting = 1; connecting >= 0; --connecting) {
+        SCOPED_TRACE(connecting ? "input changed: set up when used" : "parameter changed: set up at once");
+        const int fetched = counter("InputFetcher.fetched");
+        const int failed = counter("InputFetcher.fetchFailed");
+        const int glRenders = counter("GLDrawNeeded.glRenders");
+        const int cpuRenders = counter("GLDrawNeeded.cpuRenders");
+        if (connecting) {
+            ASSERT_TRUE( connect(needed, fetcher) );
+        } else {
+            fetch->setValue(fetch->getValue() + 1, ViewSpec::all(), 0, eValueChangedReasonUserEdited, NULL);
+        }
+        EXPECT_EQ( 1, counter("InputFetcher.fetched") - fetched ) << "the action got no image of its input";
+        EXPECT_EQ( 0, counter("InputFetcher.fetchFailed") - failed );
+        EXPECT_LE( 1, counter("GLDrawNeeded.glRenders") - glRenders ) << "the input was not rendered with OpenGL";
+        EXPECT_EQ( 0, counter("GLDrawNeeded.cpuRenders") - cpuRenders );
+        EXPECT_FALSE( needed->hasPersistentMessage() );
+    }
 }
 
 // Generator -> gradient (GLDraw mode 2) -> GLDraw mode 1, with OpenGL: the OpenGL action fetches a CPU image of its
@@ -295,8 +428,14 @@ TEST(OpenGLRender, TilesRenderUpstreamOnTheCPU)
     ASSERT_TRUE( connect(generator, gradient) );
     ASSERT_TRUE( connect(gradient, tiles) );
     ASSERT_TRUE( setMode(gradient, 2) );
-    // Natron renders the rectangles left to render of a cached image as tiles in parallel: the middle first, cached
+    // Natron renders the rectangles left to render of a cached image as tiles in parallel: the middle first, cached,
+    // and kept in the cache (#2225): the cache removes no image for lack of free RAM, and the removals of the images
+    // of the nodes destroyed before, done by the cache's threads, are over before it is cached (they could remove it:
+    // an identical node has the same image hash)
     ASSERT_TRUE( forceCaching(tiles) );
+    ScopedRAMToKeepFree noEviction(0);
+    ASSERT_TRUE( noEviction.isValid() );
+    appPTR->waitForCacheThreads();
     const RectI middle(400, 200, 600, 300);
     ASSERT_TRUE( NatronTestPlugin::renderFrame(tiles, 1., true, AbortableRenderInfoPtr(), &middle) );
     NatronTestPlugin::setCounter("TileFetcher.threads", 0);
@@ -335,8 +474,12 @@ TEST(OpenGLRender, TilesWithNeededUpstreamRenderOnTheFrameThread)
     ASSERT_TRUE( connect(gradient, tiles) );
     ASSERT_TRUE( setMode(gradient, 2) );
     ASSERT_EQ( ePluginOpenGLRenderSupportNeeded, gradient->getCurrentOpenGLRenderSupport() );
-    // the middle first, cached: the rest are several rectangles, which would be tiles rendered in parallel
+    // the middle first, cached (and kept, as above, #2225): the rest are several rectangles, which would be tiles
+    // rendered in parallel
     ASSERT_TRUE( forceCaching(tiles) );
+    ScopedRAMToKeepFree noEviction(0);
+    ASSERT_TRUE( noEviction.isValid() );
+    appPTR->waitForCacheThreads();
     const RectI middle(400, 200, 600, 300);
     ASSERT_TRUE( NatronTestPlugin::renderFrame(tiles, 1., true, AbortableRenderInfoPtr(), &middle) );
     NatronTestPlugin::setCounter("TileFetcher.threads", 0);

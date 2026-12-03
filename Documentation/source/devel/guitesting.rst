@@ -117,9 +117,9 @@ Tips
   (``QTimer.singleShot()``), as in the example above, rather than with such loops.
 - In the GUI, the output of the script (``print``) goes to the Script Editor. To see it in the
   terminal, write to ``sys.__stderr__``.
-- With some OpenFX plug-ins, Natron may crash at exit, after the projects were closed, which
-  changes the exit status (see `issue #1253 <https://github.com/NatronGitHub/Natron/issues/1253>`_).
-  To be safe, also write the result of the test to a file before calling
+- A crash at exit, after the projects were closed, changes the exit status (139 for a
+  segmentation fault): run the test under a debugger to get the backtrace, or also write the
+  result of the test to a file before calling
   :meth:`natron.quit()<NatronEngine.PyCoreApplication.quit>`.
 - :meth:`natron.quit()<NatronEngine.PyCoreApplication.quit>` also works with
   *NatronRenderer*, e.g. to make a rendering script exit with an error status.
@@ -150,7 +150,9 @@ step); a test that needs another plug-in (e.g. openfx-misc's Transform) is skipp
 when that plug-in is not found.
 
 A test that needs no user interface is a headless test instead: ``Tests/gui/headless_<name>.py``,
-run by ``NatronRenderer -t`` and registered as ``headless.<name>`` with the ``headless`` label. It
+run by ``NatronRenderer --no-settings -t`` (the Natron settings are neither restored from the user's preferences
+nor saved in them; only the cache version is still read and written there) and
+registered as ``headless.<name>`` with the ``headless`` label. It
 uses the helpers of ``natronheadless.py`` (which only import ``NatronEngine``), and runs in CI on
 every platform.
 
@@ -245,8 +247,7 @@ and work as usual. The test mode also isolates the test from the user's session:
   **unexpected**: it is printed, closed so that it does not block, and the test fails, even if it is
   skipped afterwards;
 - the settings are not written to the user's preferences: the Natron settings, the plug-in
-  settings (which are not read either: the plug-ins keep their defaults), the paths added with
-  ``natron.appendToNatronPath()``, the shortcuts, the window geometry, the file dialog state, the Tab dialog's plug-in ranking, the colour palette and the
+  settings (which are not read either: the plug-ins keep their defaults), the shortcuts, the window geometry, the file dialog state, the Tab dialog's plug-in ranking, the colour palette and the
   cache version are not saved, and the other settings (e.g. the recent files) go to a temporary
   directory of the run, removed when Natron exits;
 - the dialogs are recorded (:func:`NatronGuiTest.getDialogLog`).
@@ -264,7 +265,9 @@ The test mode does not isolate everything:
 In debug builds only, ``Natron`` and ``NatronRenderer`` trap floating point exceptions (e.g. a division
 by zero). With the environment variable ``NATRON_NO_FP_TRAPS`` set to ``1``,
 they don't, in any thread, and print a warning at startup. The test mode sets it for its child
-processes, and the *GuiSmokeTest* and *RendererQuitTest* set it (#1537).
+processes, and so do the Python test drivers (``natron_env()`` in ``Tests/gui/natronrunner.py``),
+except for a few checks that pass the caller's value through (e.g. the prompt check of
+*RendererQuitTest*).
 
 A test script runs from the event loop, once the main window is shown: it needs no timer, and
 Natron quits when the script returns, as with
@@ -307,6 +310,15 @@ property for all its widgets), the tab script name (e.g. ``Viewer1``) for a view
 ``PropertiesBin``, and ``nodeCreationDialog`` (with its ``NodeCreationDialogLineEdit``) for the node
 creation dialog.
 
+The tests of the panes and windows use the helpers of ``Tests/gui/natronpanes.py``: the panes and their
+tabs, the header buttons and the menu of a pane (``pane_menu(name, "Split vertical")``), tab drags,
+the menu bar, a file dialog answer that types a path, and the description of the layout.
+
+A widget that Natron deletes with ``QObject::deleteLater()`` (e.g. a closed pane) stays alive until
+the test ends: the test runs from one event of the event loop, and :func:`NatronGuiTest.waitIdle`
+does not delete it. Call ``QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)`` first
+(``process_deferred_deletes()`` in ``natronpanes.py``) to check that it was deleted.
+
 The NatronGuiTest module
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -326,6 +338,11 @@ synthetic Qt events to the widgets; the real mouse cursor and the keyboard are n
 .. function:: isRendering()
 
    Return ``True`` if a render is running or queued.
+
+.. function:: getTimelineKeyframes()
+
+   Return the frames of the timeline's keyframe marks, as a list of integers: one per key of a parameter shown in
+   an open settings panel, so that a frame where two parameters have a key is listed twice.
 
 .. function:: penEvent(target, type, x, y, button='left', modifiers='')
 
@@ -398,6 +415,16 @@ synthetic Qt events to the widgets; the real mouse cursor and the keyboard are n
 .. function:: clearDialogLog()
 
    Clear the list returned by :func:`getDialogLog`.
+
+.. function:: getMessageLog()
+
+   Return the Qt messages (``qDebug()``, ``qWarning()``...) logged by any thread since Natron started or
+   since the last :func:`clearMessageLog`, as a list of strings, without their type: e.g. a test checks
+   that a drag logs no warning. The messages are still printed to the terminal.
+
+.. function:: clearMessageLog()
+
+   Clear the list returned by :func:`getMessageLog`.
 
 .. function:: requireInteractive(reason='needs the real focus or mouse')
 

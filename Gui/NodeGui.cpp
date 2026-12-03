@@ -408,7 +408,10 @@ NodeGui::ensurePanelCreated(bool minimized, bool hideUnmodified)
         QObject::connect( _settingsPanel, SIGNAL(maximized()), this, SLOT(onSettingsPanelMaximized()) );
         QObject::connect( _settingsPanel, SIGNAL(colorChanged(QColor)), this, SLOT(onSettingsPanelColorChanged(QColor)) );
 
-        _graph->getGui()->setNodeViewerInterface(thisShared);
+        // a panel created closed shows its viewer interface when it is opened (onSettingsPanelClosed())
+        if ( isSettingsPanelVisible() ) {
+            _graph->getGui()->setNodeViewerInterface(thisShared);
+        }
     }
 
     gui->addNodeGuiToCurveEditor(thisShared);
@@ -2025,8 +2028,12 @@ NodeGui::showGui()
         if (_panelOpenedBeforeDeactivate) {
             setVisibleSettingsPanel(true);
         }
-        NodeGuiPtr thisShared = shared_from_this();
-        _graph->getGui()->setNodeViewerInterface(thisShared);
+        // The viewer interface is shown only with the settings panel: a node whose panel is closed or minimized
+        // would take the place of the one whose panel is open
+        if ( isSettingsPanelVisible() ) {
+            NodeGuiPtr thisShared = shared_from_this();
+            _graph->getGui()->setNodeViewerInterface(thisShared);
+        }
         // Opening the settings panel again above calls beginEditKnobs() (see onSettingsPanelClosed()). A
         // minimized panel was not closed by hideGui(): it is still open, so begin editing again too.
         if ( _settingsPanel && !_settingsPanel->isClosed() ) {
@@ -2068,8 +2075,7 @@ NodeGui::activate(bool triggerRender)
     //_graph->getGui()->getCurveEditor()->addNode(shared_from_this());
 
     if (!isMultiInstanceChild && triggerRender) {
-        std::list<ViewerInstance* > viewers;
-        node->hasViewersConnected(&viewers);
+        std::list<ViewerInstance* > viewers = node->getConnectedViewers();
         for (std::list<ViewerInstance* >::iterator it = viewers.begin(); it != viewers.end(); ++it) {
             (*it)->renderCurrentFrame(true);
         }
@@ -2156,7 +2162,7 @@ NodeGui::deactivate(bool triggerRender)
     if (!isMultiInstanceChild && triggerRender) {
         std::list<ViewerInstance* > viewers;
         if (node) {
-            node->hasViewersConnected(&viewers);
+            viewers = node->getConnectedViewers();
         }
         for (std::list<ViewerInstance* >::iterator it = viewers.begin(); it != viewers.end(); ++it) {
             (*it)->renderCurrentFrame(true);
@@ -3387,8 +3393,7 @@ NodeGui::onSwitchInputActionTriggered()
 
     if (node && node->getNInputs() >= 2) {
         node->switchInput0And1();
-        std::list<ViewerInstance* > viewers;
-        node->hasViewersConnected(&viewers);
+        std::list<ViewerInstance* > viewers = node->getConnectedViewers();
         for (std::list<ViewerInstance* >::iterator it = viewers.begin(); it != viewers.end(); ++it) {
             (*it)->renderCurrentFrame(true);
         }

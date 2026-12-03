@@ -24,10 +24,13 @@ Natron and OpenFX
 OpenFX version
     Natron implements OpenFX 1.5, and declares it in ``kOfxPropAPIVersion``
     (its own version is in ``kOfxPropVersion``). The reference below describes
-    OpenFX 1.5.1. Natron supports the 1.5 Draw suite and Bytes parameters, but
-    not string choice parameters, color management or GPU rendering (CUDA,
-    Metal, OpenCL). Check the host properties before using them, and keep a
-    fallback.
+    OpenFX 1.5.1. Natron supports the 1.5 Draw suite, Bytes parameters and
+    string choice parameters (not animated), and OpenGL rendering when an
+    OpenGL renderer is available. It doesn't support OpenFX color management,
+    nor CUDA, Metal or OpenCL rendering. Check the
+    host properties before using them, and keep a fallback. The Maintainers
+    Guide's :ref:`ofx-host-conformance` chapter is the reference for what
+    Natron supports.
 
 Where Natron looks for plug-ins
     An OpenFX plug-in is a ``.ofx.bundle`` directory. Natron looks for them,

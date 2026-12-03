@@ -794,7 +794,9 @@ OfxEffectInstance::createOfxImageEffectInstance(OFX::Host::ImageEffect::ImageEff
             }
 #endif
             messageContainer->getPersistentMessage(&message, &type);
-            if (message.isEmpty()) {
+            if ( message.isEmpty() && (stat == kOfxStatUnlicensed) ) {
+                throw std::runtime_error( unlicensedMessage().toStdString() );
+            } else if ( message.isEmpty() ) {
                 throw std::runtime_error("Could not create effect instance for plugin");
             } else {
                 throw std::runtime_error(message.toStdString());
@@ -1688,12 +1690,16 @@ OfxEffectInstance::onInputChanged(int inputNo)
     }
 }
 
-// The kOfxPropChangeReason of the kOfxActionInstanceChanged actions after a project load
-// (onInputsRestoredAfterProjectLoad()). Plug-ins set parameters from an input clip when the user connects it
-// (kOfxChangeUserEdited), so kOfxChangePluginEdited keeps the values loaded from the project (see the plug-in audit
-// in #1447).
-// Non-conformant with the current upstream spec (openfx main, after 1.5.1, from #184/#191), which requires
-// kOfxChangeUserEdited; OFX 1.5.1 itself has no such rule. See https://github.com/AcademySoftwareFoundation/openfx/issues/294.
+// The kOfxPropChangeReason of the kOfxActionInstanceChanged actions after a project load, and after a paste, a clone, a
+// PyPlug instance or a Python project (onInputsRestoredAfterProjectLoad(),
+// AppInstance::notifyInputsConnectedInNodeTree()). Plug-ins set parameters from an input clip when the user connects it
+// (kOfxChangeUserEdited), so kOfxChangePluginEdited keeps the values loaded from the project or the clipboard (see the
+// plug-in audit in #1447).
+// Conformant with openfx main (after 1.5.1): the kOfxActionInstanceChanged doc (ofxCore.h) asks for
+// kOfxChangePluginEdited since upstream ae64194a, although the kOfxActionCreateInstance doc still says
+// kOfxChangeUserEdited (https://github.com/AcademySoftwareFoundation/openfx/issues/294). OFX 1.5.1 has no such rule.
+// The paste, clone, PyPlug and Python project cases are Natron's extension of the "loads a plugin instance from a
+// saved project" rule (#1100).
 static const char* const kProjectLoadChangeReason = kOfxChangePluginEdited;
 
 bool
@@ -1716,8 +1722,8 @@ OfxEffectInstance::onInputsRestoredAfterProjectLoad()
     // openfx main, after 1.5.1 (#184/#191, ofxCore.h, kOfxActionInstanceChanged): "when a host loads a plugin instance
     // from a saved project, if the input clips are not connected at that time, the host must call `instanceChanged`
     // after kOfxActionCreateInstance and after the host has hooked up all clips, with property kOfxPropType =
-    // kOfxTypeClip and kOfxPropChangeReason = ..., and ensure that OfxImageEffectSuiteV1::clipGetRegionOfDefinition
-    // works in this action" (the reason: see kProjectLoadChangeReason).
+    // kOfxTypeClip and kOfxPropChangeReason = kOfxChangePluginEdited, and ensure that
+    // OfxImageEffectSuiteV1::clipGetRegionOfDefinition works in this action" (see kProjectLoadChangeReason).
     // Natron creates the instances of a project before it connects their inputs (ProjectPrivate::restoreFromSerialization()),
     // and does not call onInputChanged() while it connects them: one kOfxActionInstanceChanged per input clip with an
     // input node (which may be a Dot or a GroupInput with nothing upstream), in one bracket (#1107).
@@ -2458,6 +2464,17 @@ OfxEffectInstance::isIdentity(double time,
     //throw std::runtime_error("isIdentity failed");
 } // isIdentity
 
+// OFX after 1.5.1 (openfx main, ofxCore.h): "kOfxStatUnlicensed: OfxStatus returned indicating that the plug-in is
+// unlicensed". Natron does not set kOfxImageEffectPropBehaviourWhenUnlicensed, so a plug-in should then render a
+// watermarked image and return kOfxStatOK ("If kOfxImageEffectPropBehaviourWhenUnlicensed is not set [...] plug-in
+// should render an image (typically watermarked or a placeholder) and return kOfxStatOK", ofxImageEffect.h). An action
+// that returns kOfxStatUnlicensed anyway failed: say why, instead of a generic error (#1142).
+QString
+OfxEffectInstance::unlicensedMessage() const
+{
+    return tr("The plug-in %1 is not licensed.").arg( QString::fromUtf8( getPluginLabel().c_str() ) );
+}
+
 StatusEnum
 OfxEffectInstance::beginSequenceRender(double first,
                                        double last,
@@ -2493,6 +2510,10 @@ OfxEffectInstance::beginSequenceRender(double first,
     }
 
     if ( (stat != kOfxStatOK) && (stat != kOfxStatReplyDefault) ) {
+        if ( (stat == kOfxStatUnlicensed) && !getNode()->hasPersistentMessage() ) {
+            setPersistentMessage( eMessageTypeError, unlicensedMessage().toStdString() );
+        }
+
         return eStatusFailed;
     }
 
@@ -2705,6 +2726,8 @@ OfxEffectInstance::render(const RenderActionArgs& args)
             err = tr("Bad image format was supplied by %1.").arg( QString::fromUtf8(NATRON_APPLICATION_NAME) );
         } else if (stat == kOfxStatErrMemory) {
             err = tr("Out of memory!");
+        } else if (stat == kOfxStatUnlicensed) {
+            err = unlicensedMessage();
         } else if ( !aborted() ) {
             // A plug-in may stop a render that the host aborted (abort() returns "1 if the effect should
             // abort whatever processing it is doing", ofxImageEffect.h) with kOfxStatFailed: not an error.
@@ -2931,44 +2954,8 @@ OfxEffectInstance::onOverlayPenUp(double time,
     return false;
 }
 
-// In the key actions of a modifier key, kNatronOfxInteractPropKeyModifiers holds the state after
-// the event (ofxNatron.h extension 13), whatever the platform reports in the event's modifiers.
-// Qt has a single modifier bit for both sides (Qt::ShiftModifier etc.) and can't tell which one is
-// still down: a key-up of one side (e.g. Key_Shift_L) clears the bit even if the other side
-// (Key_Shift_R) is still held. The next pen or key event brings the right state back.
-static KeyboardModifiers
-keyModifiersAfterKeyEvent(Key key,
-                          KeyboardModifiers modifiers,
-                          bool down)
-{
-    KeyboardModifierEnum m;
-
-    switch (key) {
-    case Key_Shift_L:
-    case Key_Shift_R:
-        m = eKeyboardModifierShift;
-        break;
-    case Key_Control_L:
-    case Key_Control_R:
-        m = eKeyboardModifierControl;
-        break;
-    case Key_Alt_L:
-    case Key_Alt_R:
-        m = eKeyboardModifierAlt;
-        break;
-    case Key_Meta_L:
-    case Key_Meta_R:
-        m = eKeyboardModifierMeta;
-        break;
-    default:
-
-        return modifiers;
-    }
-    modifiers.setFlag(m, down);
-
-    return modifiers;
-}
-
+// keyModifiersAfterKeyEvent() (OfxOverlayInteract.cpp): in the key actions of a modifier key,
+// kNatronOfxInteractPropKeyModifiers holds the state after the event (ofxNatron.h extension 13).
 bool
 OfxEffectInstance::onOverlayKeyDown(double time,
                                     const RenderScale & renderScale,

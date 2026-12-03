@@ -51,8 +51,7 @@ Branches, Qt 5 and Qt 6 (Natron)
 - **Every Qt 5-only section needs its Qt 6 counterpart**, and the other way
   round: a change in code under ``QT_VERSION < QT_VERSION_CHECK(6, 0, 0)`` (or
   the Qt 5 side of an ``#if``/``#else``), CMake code under ``NOT NATRON_QT6``,
-  qmake-only settings, PySide2-only code, typesystem entries or patches, a Qt
-  5-only CI job or an ``aqua/qt5`` port comes, in the same commit, with the
+  PySide2-only code, typesystem entries or patches, a Qt 5-only CI job or an ``aqua/qt5`` port comes, in the same commit, with the
   equivalent change on the Qt 6 side, or with a hard failure there
   (``#error "TODO(Qt6): port <commit> <summary>"``; in CMake,
   ``message(FATAL_ERROR "TODO(Qt6): …")``). Reviewers check every
@@ -63,13 +62,12 @@ Branches, Qt 5 and Qt 6 (Natron)
 Build system: CMake replaces qmake
 ----------------------------------
 
-- **Everything moves to CMake** (#1181): every build, CI job and installer
-  script, for Natron and the plug-ins. qmake is removed on RB-2.7 first.
-- **On RB-2.6, qmake stays** (``NATRON_BUILD_SYSTEM=qmake`` in
-  ``tools/jenkins``; CMake is the default) until each CMake-built installer has
-  been shown to be equivalent. Until then, **keep the source lists in sync**
-  between the ``*.pro``/``*.pri`` files and ``CMakeLists.txt``; CI checks it
-  (``tools/utils/checkQmakeSources.py``).
+- **Everything is built with CMake**: every build, CI job and
+  installer script, for Natron and the plug-ins.
+- **Natron has no qmake build** (decided 2026-12-01):
+  no ``*.pro`` or ``*.pri`` file, and the release scripts in ``tools/jenkins``
+  have no qmake path. A new source or test file goes into ``CMakeLists.txt``
+  only.
 - **Natron builds the plug-ins with CMake only** (decided 2026-11-28): its
   release scripts have no Makefile fallback, and openfx-supportext,
   openfx-misc, openfx-io, openfx-arena and openfx-gmic remove their Makefiles
@@ -110,7 +108,8 @@ Code (Natron)
 - **Style:** astyle, enforced by ``.git-hooks/pre-commit`` (see
   :doc:`building`).
 - **Docs:** don't hand-edit the generated ``_*.rst`` files, ``plugins/``, or
-  ``index.rst`` (except to add a guide to its table of contents).
+  ``index.rst`` (except to add a guide to its table of contents), and don't
+  cite issues or pull requests (see `Descriptions and the CHANGELOG`_).
 - **OpenFX:** see `OpenFX specification and ABI`_.
 
 Code (plug-ins)
@@ -274,13 +273,13 @@ The workflows are described in :doc:`github-builds`; the rules are:
   supports the C++17 that Natron and the plug-ins use (Apple clang 15, from
   Xcode 15 or its Command Line Tools, or later, at the macOS 14.0 target; the
   Qt 6 builds also need its C++20) and has no blocking bug that a newer clang
-  fixes; a MacPorts clang only otherwise (#1134). MacPorts builds some of its
+  fixes; a MacPorts clang only otherwise. MacPorts builds some of its
   own ports with its own clang, ``-fopenmp`` ones included; that's fine, since
   both link with the same system libc++ and are ABI-compatible. The minimum
   versions, the parts of C++17 that need more, and why our code isn't built
   with MacPorts' clang 22 are in :ref:`maint-macos-compiler`.
 - **Windows toolchains:** Natron, openfx-io and openfx-arena are never built
-  with MSVC: MSYS2 UCRT64, and MSYS2 CLANGARM64 for native ARM64 (#1494).
+  with MSVC: MSYS2 UCRT64, and MSYS2 CLANGARM64 for native ARM64.
   openfx, openfx-misc (without OSMesa) and openfx-gmic may use MSVC or UCRT64
   per pull request (one fast C++17 build); their weekly runs use MSVC for
   x86-64 and Arm64X (or, if Arm64X isn't possible, Arm64EC and AArch64).
@@ -300,13 +299,12 @@ Weekly runs, build keys and retention
 
 These rules hold in every repository: Natron, openfx, openfx-supportext,
 openfx-io, openfx-misc, openfx-arena, openfx-gmic and osmesa-install. They
-were agreed on 2026-11-30, and the mechanism is
-`#2156 <https://github.com/NatronGitHub/Natron/issues/2156>`_.
+were agreed on 2026-11-30.
 
 - **Status:** Natron follows these rules (its workflows, the
-  ``sdk_release.sh`` script and the reusable ``weekly_release.yml``: see
-  :doc:`github-builds`). Each other repository switches when it calls
-  ``weekly_release.yml``; until then it keeps its current weekly runs and
+  ``sdk_release.sh`` script and the reusable ``weekly_key.yml`` and
+  ``weekly_release.yml``: see :doc:`github-builds`). Each other repository
+  switches when it calls them; until then it keeps its current weekly runs and
   artifacts: a weekly run is skipped only if the default branch's head is
   the commit that the last scheduled run tested, and never for jobs that
   build against a moving upstream or use a rolling toolchain;
@@ -361,8 +359,7 @@ Xcode.
   rolling. In Natron, the ``package`` job of the Linux packages (Rocky Linux 9
   SDK image) may skip. Its ``test`` and ``test_latest`` jobs install rolling
   packages (dnf, apt); what they do in a week when the ``package`` job skips
-  is an open decision
-  (`#2164 <https://github.com/NatronGitHub/Natron/issues/2164>`_). The
+  is not decided yet, and for now they skip too. The
   Windows packages (MSYS2) always rebuild, and so do the macOS packages (the
   runner's Xcode and image), unless the job pins its Xcode and runner
   image.
@@ -411,8 +408,14 @@ publish weekly packages or SDKs.
 **One shared script.** The key, the upload, the pruning and the SDK lookup
 are done by one script, whose canonical copy is in Natron's
 ``.github/workflows/``. The other repositories call it through Natron's
-reusable workflow, pinned to a commit, and bump the pin when the script
-changes, as they bump a submodule. They never copy it (see `Build
+reusable workflows, pinned to a commit: ``weekly_key.yml`` computes the key
+and records it (read-only, the ``weekly-key`` artifact; a repository that
+publishes nothing passes no ``pattern``, and its key is never "unchanged"),
+``weekly_release.yml`` publishes the ``pkg-*`` artifacts and prunes (the only
+job that needs ``contents: write``; its caller's ``needs`` lists the test
+jobs). They pin a commit of RB-2.6, never one of a pull request (a rebase
+merge rewrites the commit ids), and bump the pin when the script changes, as
+they bump a submodule. They never copy it (see `Build
 system: CMake replaces qmake`_).
 
 Pull requests
@@ -510,6 +513,13 @@ Descriptions and the CHANGELOG
 - **A pull request that fixes several issues** has one "Fixes #a, #b, #c" line
   and a short section per issue. A reference to another repository's issue,
   pull request or commit is a full URL.
+- **The documentation never cites issues or pull requests** (decided
+  2026-12-03): no ``#NNNN`` and no issue or pull-request link, of any
+  repository, in ``Documentation/``. It says what is true now, re-checked
+  against the code, and what is known not to work; never "not re-audited" or
+  "to be re-checked": re-check instead. Issue numbers go in commits, pull
+  request descriptions and issues. *Why: the linked issues close and the text
+  goes stale.*
 - **Pull requests don't edit the changelog file** (``CHANGELOG.md``, or
   openfx-arena's ``ChangeLog.md``). The description ends with a
   ``### CHANGELOG`` section: its lines, each under its target heading (``New
@@ -626,7 +636,7 @@ Issues
   `prio:high <https://github.com/NatronGitHub/Natron/issues?q=is%3Aissue+is%3Aopen+label%3Aprio%3Ahigh>`__,
   `prio:normal <https://github.com/NatronGitHub/Natron/issues?q=is%3Aissue+is%3Aopen+label%3Aprio%3Anormal>`__
   and `prio:low <https://github.com/NatronGitHub/Natron/issues?q=is%3Aissue+is%3Aopen+label%3Aprio%3Alow>`__
-  queries. :doc:`issue-triage` is an older snapshot, kept for its method.
+  queries. :doc:`issue-triage` explains the method.
 
 Tests
 -----
@@ -646,9 +656,8 @@ These rules apply to the unit and script tests of every repository (Natron's
   not a test: it stays at the suite root or in ``common/``. Script- and
   data-driven suites split their case files, not their driver. Natron:
   ``Tests/functional/`` and ``Tests/regression/`` (each with ``gui/`` for the
-  Python GUI drivers), ``Tests/common/`` and ``Tests/plugins/`` (being
-  introduced by #2052: until then, all tests are in ``Tests/`` and
-  ``Tests/gui/``); the
+  Python GUI drivers), ``Tests/common/`` and ``Tests/plugins/`` (which
+  don't exist yet: today all tests are in ``Tests/`` and ``Tests/gui/``); the
   ``TestsFunctional`` and ``TestsRegression`` programs are linked from one
   object library, and special programs (the cache tests, software OpenGL) keep
   their own binaries.
@@ -688,8 +697,6 @@ These rules apply to the unit and script tests of every repository (Natron's
   notice. A sample whose licence doesn't allow redistribution isn't used.
 - **Tests are built and run through CMake and ctest,** never from hand-written
   Makefiles (openfx's exceptions: `Differences between the repositories`_).
-  While RB-2.6 still supports qmake, the test lists of the ``*.pro`` files and
-  of ``CMakeLists.txt`` stay in sync.
 - **Every CI configuration that runs tests runs the full set,** the weekly-only
   ones (Debug, Qt 6, other compilers) included. Only tests that need what the
   runner lacks are left out (the GUI tests where there is no display), and the
@@ -793,10 +800,8 @@ Differences between the repositories
    * - Labels
      - openfx-arena: ``type:`` and ``area:`` labels, no ``func:``.
    * - Tests
-     - openfx: its pytest suites and check programs run outside ctest until
-       `openfx#394 <https://github.com/NatronGitHub/openfx/pull/394>`_ moves
-       its tests under ctest, with functional/regression and backend labels.
-       After it, only what can't run under ctest stays outside: the
+     - openfx: its tests run under ctest, with functional/regression and
+       backend labels. Only what can't run under ctest stays outside: the
        pip-installed ofxh of ``extended.yml`` (no CMake test tree), the
        Makefile build's ``make-build-test.sh`` (no ctest) and Windows'
        ``openglRenderChecks`` on Mesa (run from the runner's Mesa folder).
@@ -849,7 +854,7 @@ and the rule each one replaced, so that the rules themselves need no dates:
    * - 2026-11-25
      - CHANGELOG lines in the pull request descriptions (it replaced editing
        ``CHANGELOG.md`` in each pull request). Fewer pull requests, more
-       issues fixed in each. Drafts run no CI (#1837; it reversed the
+       issues fixed in each. Drafts run no CI (it reversed the
        2026-11-24 decision that drafts run CI). Each review round is posted on
        the pull request. Rebase before marking ready. Never silence
        deprecation warnings. A plug-in's compatible addition (a new parameter
@@ -863,8 +868,8 @@ and the rule each one replaced, so that the rules themselves need no dates:
    * - 2026-11-27
      - A reconcile pass ends each review round.
    * - 2026-11-28
-     - Test rules: functional and regression tests in separate directories
-       (#2052). A declined finding stays open (it replaced resolving every
+     - Test rules: functional and regression tests in separate directories.
+       A declined finding stays open (it replaced resolving every
        answered thread). Marking a pull request ready runs CI on the rebased
        head. The ``Assisted-by`` trailer. openfx moves its tests under ctest.
        A plug-in's new default needs a new major. openfx-arena keeps its
@@ -876,10 +881,9 @@ and the rule each one replaced, so that the rules themselves need no dates:
        by Reviewers A and B, and Reviewer C reconciles. A pull request is
        marked ready only after its push's draft run has finished. Findings
        that a pull request doesn't resolve become issues (``type:bug``, or
-       ``decision-needed`` for anything that needs the maintainer's input)
-       (#2098).
+       ``decision-needed`` for anything that needs the maintainer's input).
    * - 2026-11-30
-     - Weekly build keys, in every repository (#2156): only fully pinned
+     - Weekly build keys, in every repository: only fully pinned
        jobs skip an unchanged key, jobs with a rolling toolchain rebuild
        every week (it replaced "skip only if the head is the one last
        tested"). Weekly assets and SDKs are kept 30 days, the two latest per
@@ -889,4 +893,9 @@ and the rule each one replaced, so that the rules themselves need no dates:
    * - 2026-12-01
      - The macOS DMGs are also tested on macOS 15, in every run that builds
        them: blocking when that test runs and fails, not when it gets no
-       runner.
+       runner. Natron is built with CMake only, on RB-2.6 too (it replaced
+       "on RB-2.6, qmake stays, and the source lists of the ``*.pro`` files
+       and ``CMakeLists.txt`` are kept in sync").
+   * - 2026-12-03
+     - The documentation never cites issues or pull requests, and never
+       says that a statement is waiting for a re-check.

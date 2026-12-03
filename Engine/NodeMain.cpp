@@ -32,6 +32,7 @@
 #include "Engine/AppInstance.h"
 #include "Engine/CreateNodeArgs.h"
 #include "Engine/LibraryBinary.h"
+#include "Engine/PlaceholderNode.h"
 #include "Engine/ReadNode.h"
 #include "Engine/WriteNode.h"
 #include "Engine/EffectInstance.h"
@@ -105,6 +106,10 @@ Node::load(const CreateNodeArgs& args)
          */
         _imp->effect.reset( func.second(thisShared) );
         assert(_imp->effect);
+        if ( PlaceholderNode* placeholder = dynamic_cast<PlaceholderNode*>( _imp->effect.get() ) ) {
+            // its inputs and its knobs follow the node it stands for
+            placeholder->setSavedNode(serialization);
+        }
 
 
 #ifdef NATRON_ENABLE_IO_META_NODES
@@ -139,6 +144,21 @@ Node::load(const CreateNodeArgs& args)
 
             _imp->effect->onKnobsAboutToBeLoaded(serialization);
             loadKnobs(*serialization);
+            // a PyPlug converted to a Group: Export as PyPlug proposes the ID, version, label... of the PyPlug (#1754)
+            if ( !serialization->getConvertedPyPlugID().empty() ) {
+                QMutexLocker k(&_imp->pyPluginInfoMutex);
+                _imp->pyPlugInfo.pyPlugID = serialization->getConvertedPyPlugID();
+                _imp->pyPlugInfo.pyPlugVersion = (int)serialization->getConvertedPyPlugVersion();
+                _imp->pyPlugInfo.pyPlugLabel = serialization->getConvertedPyPlugLabel();
+                _imp->pyPlugInfo.pyPlugDesc = serialization->getConvertedPyPlugDescription();
+                _imp->pyPlugInfo.pyPlugIconFilePath = serialization->getConvertedPyPlugIconFilePath();
+                const QStringList grouping = QString::fromUtf8( serialization->getConvertedPyPlugGrouping().c_str() )
+                                             .split( QLatin1Char('/'), Qt::SkipEmptyParts );
+                _imp->pyPlugInfo.pyPlugGrouping.clear();
+                for (const QString& g : grouping) {
+                    _imp->pyPlugInfo.pyPlugGrouping.push_back( g.toStdString() );
+                }
+            }
         }
         setValuesFromSerialization(args);
 

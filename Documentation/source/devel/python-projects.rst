@@ -70,8 +70,9 @@ Converting projects
     The ``natron_convert_project`` module converts projects to and from the Python format in
     NatronRenderer (see :ref:`natron-convert-project`), e.g.
     ``NatronRenderer -t -c "import natron_convert_project as c; c.convert_and_quit('in.ntp', 'in.py', 'python')"``.
-    It keeps the node positions, sizes and colours, but not the Viewers, which NatronRenderer doesn't
-    create (see the limitations below): it refuses to convert a project with Viewers unless asked to.
+    It keeps the node positions, sizes and colours, and the Viewers of a *.ntp* project, but
+    NatronRenderer doesn't create the Viewers of a Python project (see the limitations below): it
+    refuses to convert a Python project with Viewers unless asked to.
 
 The auto-saves of a Python project are binary, as for every project; a restored auto-save is saved
 as Python again.
@@ -156,8 +157,10 @@ Limitations
   node parameters are saved).
 - The GUI data: the window layout, the viewer settings and the node graph zoom
   (see :meth:`App.projectFileHasGuiData()<NatronEngine.App.projectFileHasGuiData>`). A project saved
-  by NatronRenderer keeps the positions, sizes and colours of the nodes that it loaded, but not its
-  Viewer nodes, which NatronRenderer doesn't create.
+  by NatronRenderer keeps the positions, sizes and colours of the nodes that it loaded, and the
+  Viewer nodes of a *.ntp* file (their name, position and inputs), which the GUI creates when it opens
+  the project. NatronRenderer doesn't create Viewers: a Python project that it loads and saves again
+  loses them.
 - The nodes added or removed from Python inside a PyPlug instance that was never edited: the instance
   is saved as a reference to its PyPlug, which must be installed, with its parameters and the
   parameters of its nodes (editing a PyPlug instance converts it to a Group, which is saved with its
@@ -167,43 +170,30 @@ Limitations
   defaults and pages of the installed version of the PyPlug, and its user parameters (some may have
   been added or removed), where a *.ntp* file keeps the ones it saved. The values of the parameters
   that the installed PyPlug no longer has, and of the nodes inside it that it no longer creates, are
-  left out. So a Python project always follows the installed version of the PyPlug (`#2014
-  <https://github.com/NatronGitHub/Natron/issues/2014>`_).
+  left out. So a Python project always follows the installed version of the PyPlug.
 - The project information that every save changes (*Last Saved On*, *Last Author*, *Saved With*), so
   that saving the same project twice writes the same file.
 - A keyframe whose tangents Natron would compute differently (edited, or computed by an older Natron)
   gets them explicitly, and reloads as a free keyframe: Natron no longer recomputes them when its
-  neighbours change (`#2009 <https://github.com/NatronGitHub/Natron/issues/2009>`_).
+  neighbours change.
 - A missing plug-in or PyPlug stops the load, where a *.ntp* file would load the rest of the project.
 - Saving a reloaded project again writes the same file, except that the tangents of animated Roto shapes
   may change in their last digit (Natron stores them relative to their point).
 
-These losses are known, each tracked by an issue:
+These losses are known:
 
-- Clones: a clone is saved as a copy, which no longer follows its original
-  (`#2016 <https://github.com/NatronGitHub/Natron/issues/2016>`_).
-- The current frame: a Python project opens at frame 1
-  (`#2012 <https://github.com/NatronGitHub/Natron/issues/2012>`_).
+- Clones: a clone is saved as a copy, which no longer follows its original.
 - The visibility and enabled state that some plug-ins give their parameters again when the project
-  loads, e.g. a Read's decoder, which reads its file again once the script has run
-  (`#2006 <https://github.com/NatronGitHub/Natron/issues/2006>`_), and the order of the pages of a
-  node without user pages (`#2018 <https://github.com/NatronGitHub/Natron/issues/2018>`_).
+  loads, e.g. a Read's decoder, which reads its file again once the script has run.
 - The parameters that a Read node's decoder sets from its file when it reads it again once the script
-  has run, e.g. the frame rate of a movie whose saved frame rate is no longer the one of the file
-  (`#2010 <https://github.com/NatronGitHub/Natron/issues/2010>`_). The decoder chosen in the
-  *Decoder* menu is kept since Natron 2.6
-  (`#1783 <https://github.com/NatronGitHub/Natron/issues/1783>`_), and the defaults that the decoders
-  and encoders set from the file (e.g. the first and last frame) too.
+  has run, e.g. the frame rate of a movie whose saved frame rate is no longer the one of the file.
+  The decoder chosen in the *Decoder* menu is kept since Natron 2.6, and the defaults that the
+  decoders and encoders set from the file (e.g. the first and last frame) too.
 - A few parameter values that a plug-in or Natron sets again when the project loads, e.g. the size of a
-  Reformat node, which follows its format
-  (`#2017 <https://github.com/NatronGitHub/Natron/issues/2017>`_).
-- Roto: the control-point curves of the shapes, in their last digits
-  (`#2015 <https://github.com/NatronGitHub/Natron/issues/2015>`_).
+  Reformat node, which follows its format.
+- Roto: the control-point curves of the shapes, in their last digits.
 - The layer choices (e.g. *A Channels*) of older projects, when the images of their inputs are
-  missing (`#2013 <https://github.com/NatronGitHub/Natron/issues/2013>`_).
-- The font of the node labels of projects saved by Natron 2.0 to 2.3, and the automatic part of
-  the labels (e.g. the Merge operation), which is generated again
-  (`#2011 <https://github.com/NatronGitHub/Natron/issues/2011>`_).
+  missing.
 
 Compatibility
 -------------
@@ -212,5 +202,6 @@ Compatibility
 - A Python project is not a PyPlug: a PyPlug starts with ``# Natron PyPlug`` and defines
   ``createInstance(app, group)`` (see :ref:`pyplugWriting`), and the PyPlug scan ignores Python
   projects, also in a PyPlug search path. Natron never takes one for the other.
-- Python projects need Natron 2.6 or later. An older Natron runs the file as a script, which may build
-  the project, but doesn't treat it as one.
+- Python projects need Natron 2.6 or later. An older Natron runs the file as a script, and doesn't
+  treat it as a project; a file saved by Natron 2.6 stops at its first call to a 2.6 function (an
+  ``AttributeError`` on ``app.timelineSetTime()``), before it creates the nodes.

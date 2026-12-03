@@ -163,6 +163,8 @@ mkdir -p "${package}/Contents/Plugins/OFX/Natron"
 
 cp -a "${TMP_BINARIES_PATH}/bin/"* "${package}/Contents/MacOS/"
 cp -a "${TMP_BINARIES_PATH}/OFX/Plugins/"*.ofx.bundle "${package}/Contents/Plugins/OFX/Natron/" || true
+# the package must have every plug-in bundle (#2281)
+"$CWD"/check-plugin-bundles.sh "${package}/Contents/Plugins/OFX/Natron"
 
 
 cp -a "${TMP_BINARIES_PATH}/PyPlugs" "${package}/Contents/Plugins/"
@@ -1012,6 +1014,9 @@ for l in "${alllibs[@]+${alllibs[@]}}"; do
 
     ${GSED} -e "s@${MACPORTS}@${MACPORTSRAND}@g" -e "s@$HOMEBREW@${HOMEBREWRAND}@g" -e "s@${LOCAL}@${LOCALRAND}@g" -e "s@${SDK_HOME}@${SDKRAND}@g" --in-place "${package}/Contents/Frameworks/${lib}"
 done
+
+# every bundled library has a licence entry (#2228)
+"$CWD"/check-licenses.sh "$TMP_PATH/Natron" "${package}/Contents/Frameworks" "${package}/Contents/Plugins/OFX/Natron/"*.ofx.bundle/Contents/Libraries
 
 # and now, obfuscate all the default paths in dynamic libraries
 # and ImageMagick modules and config files

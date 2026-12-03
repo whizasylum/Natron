@@ -889,12 +889,6 @@ public:
         return !_multiLine;
     }
 
-    /**
-     * @brief Relevant for multi-lines with rich text enables. It tells if
-     * the string has content without the html tags
-     **/
-    bool hasContentWithoutHtmlTags();
-
 private:
 
     virtual bool canAnimate() const OVERRIDE FINAL;
@@ -962,7 +956,7 @@ public:
 
     /**
      * @brief The text that holds a value in the project: kSerializationPrefix, then the data in base64. The knob
-     * is saved as a String knob with this value (see KnobSerialization::save()), which Natron 2.5 can read.
+     * is saved as a String knob with this value (see KnobSerialization::save()), the knob layout of Natron 2.5.
      **/
     static std::string encodeForSerialization(const std::string& data);
 

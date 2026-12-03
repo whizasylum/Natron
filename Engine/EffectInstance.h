@@ -126,26 +126,6 @@ public:
 };
 
 /**
- * @brief While one lives on a thread, a region of definition that failed is not asked again on that thread
- * (see RoDFailureScope in EffectInstance.cpp, which does this for the time of one request). For a refresh of many
- * nodes in which nothing that makes a region of definition fail can change.
- **/
-class RoDFailuresMemo
-{
-public:
-    RoDFailuresMemo();
-
-    ~RoDFailuresMemo();
-
-    RoDFailuresMemo(const RoDFailuresMemo&) = delete;
-    RoDFailuresMemo& operator=(const RoDFailuresMemo&) = delete;
-
-private:
-    struct Implementation;
-    std::unique_ptr<Implementation> _imp;
-};
-
-/**
  * @brief This is the base class for visual effects.
  * A live instance is always living throughout the lifetime of a Node and other copies are
  * created on demand when a render is needed.
@@ -804,7 +784,12 @@ protected:
 
     virtual void onMetadataRefreshed(const NodeMetadata& /*metadata*/) {}
 
-    bool refreshMetadata_recursive(std::list<Node*> & markedNodes);
+    /**
+     * @brief Refreshes the metadata of this node and of every node downstream (Node::getInputRelatedDataOutputs()), each
+     * once, in a depth-first walk. As long as the outputs of a node are refreshed, its ClipPreferencesRunning_RAII guard
+     * stays set, and a node whose guard is set is skipped. Returns whether the metadata of this node changed.
+     **/
+    bool refreshMetadata_recursive();
 
     friend class ClipPreferencesRunning_RAII;
     void setClipPreferencesRunning(bool running);
@@ -1811,6 +1796,12 @@ public:
 
     virtual void onKnobsAboutToBeLoaded(const NodeSerializationPtr& /*serialization*/) {}
 
+    /**
+     * @brief A knob named name for a link of slave to this effect, which doesn't have such a knob (see
+     * KnobI::restoreLinks()): none, but a placeholder (PlaceholderNode) makes one.
+     **/
+    virtual KnobIPtr createKnobForLink(const KnobIPtr& /*slave*/, const std::string& /*name*/) { return KnobIPtr(); }
+
     virtual void onKnobsLoaded() {}
 
     /**
@@ -2368,6 +2359,40 @@ public:
     }
 };
 
+
+/**
+ * @brief While an object of this class lives, EffectInstance::getRegionOfDefinition_public() remembers the RoD failures
+ * found on this thread, so that an effect whose RoD fails (a Read without its file) is asked once per hash, time, view
+ * and scale, not once per node downstream that asks for it. A failure is not kept in the actions cache (#1602, #1649):
+ * the failures are forgotten when the outermost scope of the thread ends, so that the next request asks again (the
+ * file may be there now). getRegionOfDefinition_public() opens one per request (#1834), the project loader one around
+ * each of the refresh of the trees and the "inputs restored" actions after a load, which ask again for each node
+ * (#1850). A nested scope uses the
+ * failures of the outermost one. A local variable only: the scopes of a thread must end in the reverse order.
+ **/
+class RoDFailureScope
+{
+public:
+    struct Key;
+
+    RoDFailureScope();
+    ~RoDFailureScope();
+
+    RoDFailureScope(const RoDFailureScope&) = delete;
+    RoDFailureScope& operator=(const RoDFailureScope&) = delete;
+
+    // whether the RoD for key failed since the outermost scope of this thread began (false outside any scope)
+    static bool hasFailed(const Key& key);
+
+    // inside a scope only
+    static void setFailed(const Key& key);
+
+private:
+    struct Failures;
+
+    // the failures, in the outermost scope only, made at the first one (most requests find none)
+    std::unique_ptr<Failures> _failures;
+};
 
 /**
  * @typedef Any plug-in should have a static function called BuildEffect with the following signature.

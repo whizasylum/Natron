@@ -31,6 +31,7 @@
 #include <iostream>
 #include <limits>
 #include <list>
+#include <map>
 #include <set>
 #include <cassert>
 #include <stdexcept>
@@ -39,6 +40,7 @@
 #include <QAbstractEventDispatcher>
 #include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QDateTime>
 #include <QDir>
 #include <QTextStream>
 #include <QtConcurrentMap> // QtConcurrent
@@ -176,6 +178,9 @@ public:
     // The nodes whose inputs changed while the node tree was created: their hashes are computed at the end
     // (see Node::computeHashAfterInputChange()). Protected by creatingGroupMutex.
     std::vector<NodeWPtr> nodesToHashAfterTreeCreation;
+    // The same nodes, once the outermost tree creation ended, until their effects are told that their inputs are
+    // connected (see notifyInputsConnectedInNodeTree()). Protected by creatingGroupMutex.
+    std::vector<NodeWPtr> nodesToNotifyAfterTreeCreation;
     mutable QMutex renderQueueMutex;
     std::list<RenderQueueItem> renderQueue, activeRenders;
     mutable QMutex invalidExprKnobsMutex;
@@ -201,6 +206,7 @@ public:
         , _creatingNodeQueue()
         , _creatingTree(0)
         , nodesToHashAfterTreeCreation()
+        , nodesToNotifyAfterTreeCreation()
         , renderQueueMutex()
         , renderQueue()
         , activeRenders()
@@ -327,6 +333,8 @@ AppInstance::setIsCreatingNodeTree(bool b)
             }
             if (_imp->_creatingTree == 0) {
                 nodesToHash.swap(_imp->nodesToHashAfterTreeCreation);
+                _imp->nodesToNotifyAfterTreeCreation.insert( _imp->nodesToNotifyAfterTreeCreation.end(),
+                                                             nodesToHash.begin(), nodesToHash.end() );
             }
         }
     }
@@ -344,6 +352,92 @@ AppInstance::setIsCreatingNodeTree(bool b)
                 effect->clearActionsCache();
             }
             node->computeHashAfterInputChange();
+        }
+    }
+}
+
+NATRON_NAMESPACE_ANONYMOUS_ENTER
+
+// Append to ordered the nodes of pending that are node or upstream of it, a node after those upstream of it, each node
+// once (visited: the nodes walked through, pending or not).
+void
+appendPendingUpstreamFirst(Node* node,
+                           const std::map<Node*, NodePtr>& pending,
+                           std::set<Node*>* visited,
+                           NodesList* ordered)
+{
+    if ( !visited->insert(node).second ) {
+        return;
+    }
+    for (int i = 0; i < node->getNInputs(); ++i) {
+        const NodePtr input = node->getInput(i);
+        if (input) {
+            appendPendingUpstreamFirst(input.get(), pending, visited, ordered);
+        }
+    }
+    std::map<Node*, NodePtr>::const_iterator found = pending.find(node);
+    if ( found != pending.end() ) {
+        ordered->push_back(found->second);
+    }
+}
+
+NATRON_NAMESPACE_ANONYMOUS_EXIT
+
+InputsConnectedInNodeTree_RAII::~InputsConnectedInNodeTree_RAII()
+{
+    if ( !_keep && !_app->isCreatingNodeTree() ) {
+        _app->discardInputsConnectedInNodeTree();
+    }
+}
+
+void
+AppInstance::discardInputsConnectedInNodeTree()
+{
+    QMutexLocker k(&_imp->creatingGroupMutex);
+    if (_imp->_creatingTree == 0) {
+        _imp->nodesToNotifyAfterTreeCreation.clear();
+    }
+}
+
+void
+AppInstance::notifyInputsConnectedInNodeTree()
+{
+    std::vector<NodeWPtr> nodes;
+    {
+        QMutexLocker k(&_imp->creatingGroupMutex);
+        if (_imp->_creatingTree > 0) {
+            // the outermost tree creation tells them when it ends
+            return;
+        }
+        nodes.swap(_imp->nodesToNotifyAfterTreeCreation);
+    }
+    if ( nodes.empty() ) {
+        return;
+    }
+    // Upstream nodes first, as after a project load (ProjectPrivate::restoreFromSerialization()), so that an effect
+    // sees the metadata of its inputs as refreshed after their own action.
+    std::map<Node*, NodePtr> pending;
+    for (std::vector<NodeWPtr>::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
+        const NodePtr node = it->lock();
+        if ( node && node->isActivated() && (node->getApp().get() == this) ) {
+            pending[node.get()] = node;
+        }
+    }
+    NodesList ordered;
+    std::set<Node*> visited;
+    for (std::map<Node*, NodePtr>::const_iterator it = pending.begin(); it != pending.end(); ++it) {
+        appendPendingUpstreamFirst(it->first, pending, &visited, &ordered);
+    }
+    for (NodesList::const_iterator it = ordered.begin(); it != ordered.end(); ++it) {
+        // an exception from a plug-in action must not keep the next nodes from being told
+        try {
+            (*it)->onInputsRestoredAfterProjectLoad();
+        } catch (const std::exception& e) {
+            std::cerr << (*it)->getFullyQualifiedName() << ": instanceChanged after the node tree creation failed: "
+                      << e.what() << std::endl;
+        } catch (...) {
+            std::cerr << (*it)->getFullyQualifiedName() << ": instanceChanged after the node tree creation failed"
+                      << std::endl;
         }
     }
 }
@@ -888,6 +982,7 @@ AppInstance::loadPythonScript(const QFileInfo& file)
             {
                 std::string output;
                 FlagIncrementer flag(&_imp->_creatingGroup, &_imp->creatingGroupMutex);
+                InputsConnectedInNodeTree_RAII inputsConnected(this);
                 CreatingNodeTreeFlag_RAII createNodeTree( shared_from_this() );
                 if ( !NATRON_PYTHON_NAMESPACE::interpretPythonScript(ss.str(), &err, &output) ) {
                     if ( !err.empty() ) {
@@ -896,6 +991,7 @@ AppInstance::loadPythonScript(const QFileInfo& file)
 
                     return false;
                 } else {
+                    inputsConnected.keep(); // told by forceComputeInputDependentDataOnAllTrees() below
                     if ( !output.empty() ) {
                         if ( appPTR->isBackground() ) {
                             std::cout << output << std::endl;
@@ -960,8 +1056,12 @@ AppInstance::runPythonProjectScript(const QString& filePath,
         // Declared before createNodeTree, so that the previews are refreshed once the tree is created.
         RefreshPreviewsOfCreatedNodes_RAII refreshPreviews( shared_from_this(), getProject() );
         FlagIncrementer flag(&_imp->_creatingGroup, &_imp->creatingGroupMutex);
+        InputsConnectedInNodeTree_RAII inputsConnected(this);
         CreatingNodeTreeFlag_RAII createNodeTree( shared_from_this() );
         ok = NATRON_PYTHON_NAMESPACE::interpretPythonScript(script, error, &output);
+        if (ok) {
+            inputsConnected.keep(); // told by forceComputeInputDependentDataOnAllTrees() below
+        }
     }
     std::string restoreError;
     NATRON_PYTHON_NAMESPACE::interpretPythonScript("app = " + savedApp + "\ndel " + savedApp + "\n", &restoreError, 0);
@@ -1076,6 +1176,7 @@ AppInstance::createNodeFromPythonModule(Plugin* plugin,
             bool createGui = !args.getProperty<bool>(kCreateNodeArgsPropNoNodeGUI) && !args.getProperty<bool>(kCreateNodeArgsPropOutOfProject);
             _imp->_creatingInternalNode = !createGui;
         }
+        InputsConnectedInNodeTree_RAII inputsConnected(this);
         CreatingNodeTreeFlag_RAII createNodeTree( shared_from_this() );
         NodePtr containerNode;
         if (!istoolsetScript) {
@@ -1142,15 +1243,28 @@ AppInstance::createNodeFromPythonModule(Plugin* plugin,
             }
             node = containerNode;
         }
-        if (istoolsetScript) {
-            return NodePtr();
-        }
+        // told by the refresh of the toolset's trees below, by onGroupCreationFinished(), or by the caller (a paste, a
+        // project load)
+        inputsConnected.keep();
 
         // If there's a serialization, restore the serialization of the group node because the Python script probably overridden any state
-        if (serialization) {
+        if (serialization && !istoolsetScript) {
             containerNode->loadKnobs(*serialization);
         }
     } //FlagSetter fs(true,&_imp->_creatingGroup,&_imp->creatingGroupMutex);
+
+    if (istoolsetScript) {
+        // Nothing else refreshes the nodes that the toolset created and connected: refresh their trees, which tells
+        // their effects that their inputs are connected (#1100), once the tree and the PyPlug flag have ended, as for the
+        // other node trees. Within a larger node tree creation (a toolset run from a script that creates one), the
+        // outermost one's refresh does it.
+        if ( !isCreatingNodeTree() ) {
+            const NodeCollectionPtr collection = group ? group : NodeCollectionPtr( getProject() );
+            collection->forceComputeInputDependentDataOnAllTrees();
+        }
+
+        return NodePtr();
+    }
 
     ///Now that the group is created and all nodes loaded, autoconnect the group like other nodes.
     bool autoConnect = args.getProperty<bool>(kCreateNodeArgsPropAutoConnect);
@@ -1467,6 +1581,9 @@ AppInstance::createNodeInternal(CreateNodeArgs& args)
                             + '\n' + e.what(), false);
                 } else {
                     std::cerr << tr("Failed to create an instance of %1:").arg(argsPluginID).toStdString() + '\n' + e.what() << std::endl;
+                    // e.g. a project load, which then says "see the error log" (PlaceholderNode::getMissingPluginReason())
+                    appPTR->writeToErrorLog_mt_safe( tr("Error while creating node"), QDateTime::currentDateTime(),
+                                                     tr("Failed to create an instance of %1:").arg(argsPluginID) + QLatin1Char(' ') + QString::fromUtf8( e.what() ) );
                 }
                 return NodePtr();
             }
@@ -1551,6 +1668,9 @@ AppInstance::createNodeInternal(CreateNodeArgs& args)
             std::cerr << message.c_str() << std::endl;
             if (!isSilentCreation) {
                 errorDialog(title, message, false);
+            } else {
+                // e.g. a project load, which then says "see the error log" (PlaceholderNode::getMissingPluginReason())
+                appPTR->writeToErrorLog_mt_safe( QString::fromUtf8( title.c_str() ), QDateTime::currentDateTime(), QString::fromUtf8( message.c_str() ) );
             }
         }
 
@@ -2797,8 +2917,19 @@ AppInstance::saveAs(const std::string& filename,
     return getProject()->saveProject(QString::fromUtf8( path.c_str() ), QString::fromUtf8( outFile.c_str() ), 0, format);
 }
 
+MissingPluginsActionEnum
+AppInstance::chooseMissingPluginsAction(const QString& /*projectFile*/,
+                                        const std::list<MissingPluginNode>& /*nodes*/,
+                                        bool* listShown)
+{
+    *listShown = false;
+
+    return appPTR->getMissingPluginsAction().value_or(eMissingPluginsActionFail);
+}
+
 AppInstancePtr
-AppInstance::loadProject(const std::string& filename)
+AppInstance::loadProject(const std::string& filename,
+                         const std::optional<MissingPluginsActionEnum>& missingPluginsAction)
 {
     QFileInfo file( QString::fromUtf8( filename.c_str() ) );
 
@@ -2812,7 +2943,7 @@ AppInstance::loadProject(const std::string& filename)
     ProjectPtr project = getProject();
     project->resetProject();
 
-    bool ok  = project->loadProject( path, fileUnPathed);
+    bool ok  = project->loadProject(path, fileUnPathed, false, true, missingPluginsAction);
     if (ok) {
         return shared_from_this();
     }

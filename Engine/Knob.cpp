@@ -310,6 +310,10 @@ findMaster(const KnobIPtr & knob,
                 return otherKnobs[j];
             }
         }
+        // a placeholder (PlaceholderNode) doesn't have the parameters that the project file doesn't save
+        if ( KnobIPtr created = masterNode->getEffectInstance()->createKnobForLink(knob, masterKnobName) ) {
+            return created;
+        }
         qDebug() << "Link slave/master for" << knob->getName().c_str() << "cound not find knob" << masterNodeNameToFind.c_str()  << '/' << masterTrackName.c_str() << '/' << masterKnobName.c_str();
     }
 
@@ -502,7 +506,7 @@ struct KnobHelperPrivate
     MastersMap masters; //from what knob is slaved each curve if any
 
     // False as long as the parameter never had an expression that reads another parameter, nor a master: set (and never
-    // cleared) where a dependency is added (addListener()) and where a master is set (slaveTo()), under the mutex that
+    // cleared) where a dependency is added (addListener()) and where a master is set (slaveToInternal()), under the mutex that
     // protects each. getAllExpressionDependenciesRecursive() reads it first, without a lock: it is called for each
     // parameter of each node upstream each time the render args of a tree are set.
     std::atomic<bool> mayReadOtherParameters;
@@ -4966,6 +4970,12 @@ KnobHelper::getAllExpressionDependenciesRecursive(std::set<NodePtr>& nodes) cons
     getAllExpressionDependenciesRecursiveInternal(nodes, visitedKnobs);
 }
 
+namespace {
+// see KnobHolder::getExpressionDependenciesHoldersWalkedCount()
+std::atomic<unsigned long long> gExpressionDependenciesHoldersWalkedCount(0);
+std::atomic<unsigned long long> gExpressionDependenciesKnobsWalkedCount(0);
+}
+
 void
 KnobHelper::getAllExpressionDependenciesRecursiveInternal(std::set<NodePtr>& nodes,
                                                           std::set<const KnobHelper*>& visitedKnobs) const
@@ -4974,6 +4984,7 @@ KnobHelper::getAllExpressionDependenciesRecursiveInternal(std::set<NodePtr>& nod
     if ( !_imp->mayReadOtherParameters.load() ) {
         return;
     }
+    gExpressionDependenciesKnobsWalkedCount.fetch_add(1, std::memory_order_relaxed);
 
     std::set<KnobIPtr> deps;
     {
@@ -6022,18 +6033,33 @@ KnobHolder::onKnobMayReadOtherParameters()
 void
 KnobHolder::getAllExpressionDependenciesRecursive(std::set<NodePtr>& nodes) const
 {
-    // This is called for each node upstream each time the render args of a tree are set (at each connection, at each
-    // change of a parameter of a plug-in...): do not go through the parameters of a node that has no expression and no
-    // link, which is most of them. On a chain of 2000 nodes, a connection at the end took 74 ms, most of it here.
+    // This is called for each node upstream each time the render args of a tree are set up (ParallelRenderArgsSetter):
+    // do not go through the parameters of a node that has no expression and no link, which is most of them. Each of
+    // them took two locks and allocated a set node, about 70 per node for a Grade.
     if ( !_imp->aKnobMayReadOtherParameters.load() ) {
         return;
     }
+    gExpressionDependenciesHoldersWalkedCount.fetch_add(1, std::memory_order_relaxed);
 
     QMutexLocker k(&_imp->knobsMutex);
 
     for (KnobsVec::const_iterator it = _imp->knobs.begin(); it != _imp->knobs.end(); ++it) {
         (*it)->getAllExpressionDependenciesRecursive(nodes);
     }
+}
+
+// static
+unsigned long long
+KnobHolder::getExpressionDependenciesHoldersWalkedCount()
+{
+    return gExpressionDependenciesHoldersWalkedCount.load(std::memory_order_relaxed);
+}
+
+// static
+unsigned long long
+KnobHolder::getExpressionDependenciesKnobsWalkedCount()
+{
+    return gExpressionDependenciesKnobsWalkedCount.load(std::memory_order_relaxed);
 }
 
 KnobHolder::MultipleParamsEditEnum

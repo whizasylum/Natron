@@ -98,6 +98,9 @@ ProcessHandler::ProcessHandler(const QString & projectPath,
 
     _processArgs << QString::fromUtf8("-b") << QString::fromUtf8("-w") << QString::fromUtf8( _writerScriptName.c_str() );
     _processArgs << QString::fromUtf8("--IPCpipe") <<  tmpFileName;
+    // the project saved for this render has the nodes that this session loaded as placeholders (#2134): load them as
+    // placeholders too, so that the nodes that don't need them still render
+    _processArgs << QString::fromUtf8("--missing-plugins") << QString::fromUtf8("placeholder");
     _processArgs << projectPath;
 
     ///connect the useful slots of the process
@@ -307,6 +310,7 @@ ProcessInputChannel::ProcessInputChannel(const QString & mainProcessServerName)
     , _pendingOutput()
     , _initialized(false)
     , _mustQuit(false)
+    , _abortReceived(false)
 {
     // The sockets are created, used and destroyed by run() only, on this thread (#1887): a QLocalSocket must only be
     // used from its own thread (writing the output pipe from the render threads made Qt warn, e.g. "QSocketNotifier:
@@ -380,6 +384,7 @@ ProcessInputChannel::onInputChannelMessageReceived()
         if ( str.startsWith( QString::fromUtf8(kAbortRenderingStringShort) ) ) {
             qDebug() << "Aborting render!";
             appPTR->abortAnyProcessing();
+            _abortReceived = true;
 
             return true;
         }

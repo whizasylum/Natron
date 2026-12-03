@@ -33,6 +33,7 @@
 #include <QHBoxLayout>
 #include <QPalette>
 #include <QFrame>
+#include <QPointer>
 #include <QUndoStack>
 #include <QUndoCommand>
 #include <ofxKeySyms.h>
@@ -72,9 +73,10 @@ public:
     ViewerTab* viewerTab;
     KnobIsMap knobsMapping;
     QString currentRole, currentTool;
-    QToolBar* toolbar;
+    // The toolbar and the row of parameters are children of the viewer, which may delete them first
+    QPointer<QToolBar> toolbar;
     std::map<QString, ViewerToolButton*> toolButtons;
-    ColoredFrame* mainContainer;
+    QPointer<ColoredFrame> mainContainer;
     QHBoxLayout* mainContainerLayout;
     Label* nodeLabel;
     QWidget* widgetsContainer;
@@ -92,9 +94,9 @@ public:
         , knobsMapping()
         , currentRole()
         , currentTool()
-        , toolbar(0)
+        , toolbar()
         , toolButtons()
-        , mainContainer(0)
+        , mainContainer()
         , mainContainerLayout(0)
         , nodeLabel(0)
         , widgetsContainer(0)
@@ -156,6 +158,15 @@ NodeViewerContext::NodeViewerContext(const NodeGuiPtr& node,
 
 NodeViewerContext::~NodeViewerContext()
 {
+    // The interface goes with its node (or its viewer): delete its widgets, which belong to the viewer and would
+    // otherwise stay there, hidden, until the viewer is deleted
+    for (KnobIsMap::iterator it = _imp->knobsMapping.begin(); it != _imp->knobsMapping.end(); ++it) {
+        if (it->second) {
+            it->second->setGuiRemoved();
+        }
+    }
+    delete _imp->toolbar.data();
+    delete _imp->mainContainer.data();
 }
 
 void
@@ -185,9 +196,16 @@ NodeViewerContext::createWidgetsIfNeeded()
     if (!node || !_imp->viewer) {
         return;
     }
+    // Called when the interface is first shown, which may be long after the node was created: check that its
+    // effect still exists (Node::destroyNode() resets it)
+    NodePtr internalNode = node->getNode();
+    EffectInstancePtr effect = internalNode ? internalNode->getEffectInstance() : EffectInstancePtr();
+    if (!effect) {
+        return;
+    }
     _imp->widgetsCreated = true;
 
-    KnobsVec knobsOrdered = node->getNode()->getEffectInstance()->getViewerUIKnobs();
+    KnobsVec knobsOrdered = effect->getViewerUIKnobs();
 
 
     if ( !knobsOrdered.empty() ) {
@@ -195,8 +213,8 @@ NodeViewerContext::createWidgetsIfNeeded()
         _imp->mainContainerLayout = new QHBoxLayout(_imp->mainContainer);
         _imp->mainContainerLayout->setContentsMargins(0, 0, 0, 0);
         _imp->mainContainerLayout->setSpacing(0);
-        _imp->nodeLabel = new Label(QString::fromUtf8( node->getNode()->getLabel().c_str() ), _imp->mainContainer);
-        QObject::connect( node->getNode().get(), SIGNAL(labelChanged(QString)), _imp->nodeLabel, SLOT(setText(QString)) );
+        _imp->nodeLabel = new Label(QString::fromUtf8( internalNode->getLabel().c_str() ), _imp->mainContainer);
+        QObject::connect( internalNode.get(), SIGNAL(labelChanged(QString)), _imp->nodeLabel, SLOT(setText(QString)) );
         _imp->widgetsContainer = new QWidget(_imp->mainContainer);
         _imp->widgetsContainerLayout = new QVBoxLayout(_imp->widgetsContainer);
         _imp->widgetsContainerLayout->setContentsMargins(0, 0, 0, 0);
@@ -210,7 +228,7 @@ NodeViewerContext::createWidgetsIfNeeded()
         _imp->createKnobs(knobsOrdered);
     }
 
-    const KnobsVec& allKnobs = node->getNode()->getKnobs();
+    const KnobsVec& allKnobs = internalNode->getKnobs();
     KnobPage* toolbarPage = 0;
     for (KnobsVec::const_iterator it = allKnobs.begin(); it != allKnobs.end(); ++it) {
         KnobPage* isPage = dynamic_cast<KnobPage*>( it->get() );

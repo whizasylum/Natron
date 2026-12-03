@@ -2187,6 +2187,11 @@ private:
 
     void initMinMax();
 
+    // Adds the key of a set queued during a render (see isSetValueCurrentlyPossible()) to the GUI curve, on the main
+    // thread; returns true if it did, and *added tells whether the GUI curve had no key at that time
+    bool addQueuedKeyFrameToGuiCurve(const KeyFrame& key, ViewSpec view, int dimension, Natron::ValueChangedReasonEnum reason, bool* added);
+    CurvePtr guiCurveForQueuedKeys(ViewSpec view, int dimension) const;
+
     T clampToMinMax(const T& value, int dimension) const;
 
     void signalMinMaxChanged(const T& mini, const T& maxi, int dimension);
@@ -2287,6 +2292,10 @@ public:
         Natron::ValueChangedReasonEnum reason() const;
 
         bool valueChangesBlocked() const;
+
+        // the key is on the GUI curve too (addQueuedKeyFrameToGuiCurve())
+        bool keyOnGuiCurve() const;
+        void setKeyOnGuiCurve();
 
 private:
         std::unique_ptr<QueuedSetValuePrivate> _imp;
@@ -2718,9 +2727,18 @@ public:
 
     void getAllExpressionDependenciesRecursive(std::set<NodePtr>& nodes) const;
 
-    // Called by a parameter of this holder the first time it gets an expression that reads another parameter, or a
-    // master: until then getAllExpressionDependenciesRecursive() has nothing to look at.
+    // Called by a parameter of this holder each time it gets an expression that reads another parameter, or a
+    // master (only the first call matters): until then getAllExpressionDependenciesRecursive() has nothing to look at.
     void onKnobMayReadOtherParameters();
+
+    /**
+     * @brief The number of holders whose parameters getAllExpressionDependenciesRecursive() went through, and of
+     * parameters whose expression dependencies and masters it read, since the program started: the cost of the
+     * expression dependencies in the render args set-up, for the tests (#2224). A diagnostic only, which no logic may
+     * depend on.
+     **/
+    static unsigned long long getExpressionDependenciesHoldersWalkedCount();
+    static unsigned long long getExpressionDependenciesKnobsWalkedCount();
 
     
 protected:

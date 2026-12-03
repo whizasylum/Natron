@@ -30,6 +30,7 @@
 
 #include <functional>
 #include <list>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -356,6 +357,12 @@ public:
     void setDialogsDisabled(bool disabled);
 
     /**
+     * @brief The choice of --missing-plugins on the command line, none if it wasn't given (see
+     * AppInstance::chooseMissingPluginsAction()).
+     **/
+    std::optional<MissingPluginsActionEnum> getMissingPluginsAction() const;
+
+    /**
      * @brief Implements natron.quit(exitCode): closes all projects without asking to save
      * them, stops any processing, and makes the process exit with exitCode.
      * In GUI mode, this is done at the end of the current event-loop iteration, so that it
@@ -615,7 +622,8 @@ public:
     std::list<std::string> getNatronPath();
 
     /**
-     * @brief Add a new path to the Natron search path
+     * @brief Add a new path to the Natron search path, for this session (natron.appendToNatronPath()). It is not
+     * saved in the preferences. Called from init.py, its PyPlugs are loaded at startup.
      **/
     void appendToNatronPath(const std::string& path);
 
@@ -802,6 +810,8 @@ protected:
 
 private:
 
+    // The PyPlug candidates (the .py files other than init.py and initGui.py) of directory and its sub-directories,
+    // after running their init.py, and initGui.py with a GUI. Without foundInit, the init scripts are not run.
     void findAllScriptsRecursive(const QDir& directory,
                             QStringList& allPlugins,
                             QStringList *foundInit,

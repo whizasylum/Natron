@@ -112,6 +112,9 @@ def dump(a, path):
     for name in ("frameRange", "frameRate", "outputFormat", "comments",
                  "afterProjectLoad", "lockRange"):
         project[name] = _param_state(a.getProjectParam(name))
+    # the name of the format, which the loaded project must find again by that name
+    fmt = a.getProjectParam("outputFormat")
+    project["outputFormatName"] = fmt.getOption(fmt.getValue())
     # without [Project], the folder of the file, which a new project doesn't have
     paths = re.sub("<Name>Project</Name><Value>[^<]*</Value>", "",
                    a.getProjectParam("projectPaths").getValue())
@@ -130,8 +133,12 @@ try:
     a.getProjectParam("frameRange").setValue(42, 1)
     a.getProjectParam("lockRange").setValue(True)
     a.getProjectParam("frameRate").setValue(30)
-    a.addFormat("TestFormat 320x200 2")
-    a.getProjectParam("outputFormat").set("TestFormat")
+    # a name with spaces (two in a row): the exporter writes it, and the loader must read it back exactly
+    a.addFormat("Test  Format 320x200 2")
+    a.getProjectParam("outputFormat").set("Test  Format")
+    fmt = a.getProjectParam("outputFormat")
+    if fmt.getOption(fmt.getValue()) != "Test  Format":
+        raise RuntimeError("outputFormat is %r" % fmt.getOption(fmt.getValue()))
     a.getProjectParam("comments").setValue("a \"quoted\"\ncomment")
     a.getProjectParam("afterProjectLoad").setValue("testAfterProjectLoad")
     paths = a.getProjectParam("projectPaths")
@@ -147,6 +154,13 @@ try:
     backdrop.setPosition(-100, -50)
     backdrop.setSize(400, 300)
     backdrop.setColor(0.5, 0.25, 0.125)
+    # pages in another order than the node's, without user pages (#2018)
+    backdrop.setPagesOrder(["Node", "Controls"])
+    # labels with the font of a project saved by Natron 2.0 to 2.3, and no
+    # text (#2011)
+    font = '<font size="6" color="#000000" face="Droid Sans"></font>'
+    backdrop.getParam("userTextArea").setValue(font)
+    backdrop.getParam("Label").setValue(font)
 
     grp = a.createNode("fr.inria.built-in.Group")
     grp.setScriptName("Grp")
@@ -176,6 +190,10 @@ try:
     big = grp.createDoubleParam("big", "Big")
     page.addParam(big)
     big.setValue(19565217391.0)
+    # a File parameter with a default (#2157)
+    image = grp.createFileParam("image", "Image")
+    page.addParam(image)
+    image.setDefaultValue("/footage/default.png")
     grp.refreshUserParamsGUI()
     inp = a.createNode("fr.inria.built-in.Input", -1, grp)
     inp.setScriptName("In")
@@ -243,6 +261,10 @@ try:
             write.connectInput(0, read)
     else:
         print("no WriteOIIO plug-in: the Write of all planes is not tested")
+
+    # the current frame, where the animated parameters have another value
+    # than at frame 1 (#2012)
+    a.timelineSetTime(7)
 
     dump(a, os.environ["NATRON_TEST_BUILT"])
     if not a.saveProjectAsPython(os.environ["NATRON_TEST_FIRST"]):

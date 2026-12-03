@@ -14,9 +14,6 @@
 #2004 */CacheID
 #2004 */KnobsAge
 
-# The enabled state of the GPU Rendering project parameter, which comes from the preferences
-#2005 /Project/{gpuRendering}/#0/Enabled
-
 # The visibility and enabled state that plug-ins give their parameters when the project loads: a Read's
 # decoder reads its file again once the script has run (for its layers, #2099) and sets the state of its
 # hidden parameters, a Merge enables its mask when its input is connected, and the buttons of a Roto node
@@ -32,8 +29,8 @@
 #2006 *}/#*/Enabled BayMax*
 
 # NatronRenderer drops the Viewers of Python projects
-#2007 /Project/NodesCollection/*{Viewer*}
-#2007 /ProjectGui/NodesGui/*{Viewer*}
+#2241 /Project/NodesCollection/*{Viewer*}
+#2241 /ProjectGui/NodesGui/*{Viewer*}
 
 # The Viewer settings and the window layout
 #1937 /ProjectGui/Gui_Layout/*
@@ -53,14 +50,6 @@
 #2010 */{firstFrame}* *TestCMD/*
 #2010 */{lastFrame}* *TestCMD/*
 #2010 */{startingTime}* *TestCMD/*
-
-# The font of node labels, and their automatic part
-#2011 */{userTextArea}/#0/Value
-#2011 */{Label}/#0/Value
-
-# The current frame, and the value of animated parameters at that frame
-#2012 /Project/Timeline_current_time
-#2012 */Value(animated)
 
 # Layer choices of older projects, when their inputs' images are missing (BayMax, when its images
 # could not be downloaded)
@@ -94,8 +83,3 @@
 # whose saved label is not an option (Spaceship's WriteOIIO3 bit depth: the .ntp uses its index)
 #2159 */{formatType}/#*/Value *TestCMD/*
 #2159 */{WriteOIIO3}/{bitDepth}/#*/Value *Spaceship/*
-
-# The page order of nodes without user pages (the path doesn't tell whether a node has user pages:
-# the entry also allows a different page order of the others)
-#2018 *}/name
-#2018 *}/name#*

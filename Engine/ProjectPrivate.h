@@ -32,6 +32,7 @@
 #include <list>
 #include <atomic>
 #include <set>
+#include <stdexcept>
 
 CLANG_DIAG_OFF(deprecated)
 CLANG_DIAG_OFF(uninitialized)
@@ -57,6 +58,29 @@ CLANG_DIAG_ON(uninitialized)
 
 
 NATRON_NAMESPACE_ENTER
+
+// A project load failed because nodes have a missing or unsupported plug-in (see Project::loadProject()): the
+// project is reset, and the message lists them. listShown: the user saw the list and cancelled the load (see
+// AppInstance::chooseMissingPluginsAction()): no error dialog.
+class MissingPluginsError
+    : public std::runtime_error
+{
+public:
+    MissingPluginsError(const std::string& what,
+                        bool listShown)
+        : std::runtime_error(what)
+        , _listShown(listShown)
+    {
+    }
+
+    bool isListShown() const
+    {
+        return _listShown;
+    }
+
+private:
+    bool _listShown;
+};
 
 struct ProjectPrivate
 {
@@ -152,6 +176,9 @@ public:
 
     std::list<RenderWatcher> renderWatchers;
 
+    // The missingPluginsAction of the load in progress (see Project::loadProject()), main thread only
+    std::optional<MissingPluginsActionEnum> missingPluginsAction;
+
     ProjectPrivate(Project* project);
 
     NodesRestoreStatus restoreFromSerialization(const ProjectSerialization & obj, const QString& name, const QString& path, bool* mustSave) WARN_UNUSED_RETURN;
@@ -193,74 +220,6 @@ public:
 
         return formatStr;
     }
-
-    static bool generateFormatFromString(const QString& spec,
-                                         Format* f)
-    {
-        QString str = spec.trimmed();
-
-        // Some old specs were like this: ' 960 x 540 1" meaning we have to remove spaces before 'x' and after
-        int foundX = str.lastIndexOf( QLatin1Char('x') );
-
-        if (foundX == -1) {
-            return false;
-        }
-
-        QString widthStr, heightStr, formatName, parStr;
-        int i = foundX - 1;
-
-        // Iterate backward to get width string, then forward
-        // ignore initial spaces
-        while ( i >= 0 && str[i] == QLatin1Char(' ') ) {
-            --i;
-        }
-
-        while ( i >= 0 && str[i] != QLatin1Char(' ') ) {
-            widthStr.push_front(str[i]);
-            --i;
-        }
-
-        while ( i >= 0 && str[i] == QLatin1Char(' ') ) {
-            --i;
-        }
-
-        while ( i >= 0 && str[i] != QLatin1Char(' ') ) {
-            formatName.push_front(str[i]);
-            --i;
-        }
-
-        i = foundX + 1;
-        while ( i < str.size() && str[i] == QLatin1Char(' ') ) {
-            ++i;
-        }
-
-        while ( i < str.size() && str[i] != QLatin1Char(' ') ) {
-            heightStr.push_back(str[i]);
-            ++i;
-        }
-
-        while ( i < str.size() && str[i] == QLatin1Char(' ') ) {
-            ++i;
-        }
-
-        while ( i < str.size() && str[i] != QLatin1Char(' ') ) {
-            parStr.push_back(str[i]);
-            ++i;
-        }
-
-
-        f->setName( formatName.toStdString() );
-        f->x1 = 0;
-        f->y1 = 0;
-        f->x2 = widthStr.toInt();
-        f->y2 = heightStr.toInt();
-
-        if ( !parStr.isEmpty() ) {
-            f->setPixelAspectRatio( parStr.toDouble() );
-        }
-
-        return true;
-    } // generateFormatFromString
 };
 
 NATRON_NAMESPACE_EXIT
