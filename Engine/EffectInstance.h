@@ -126,6 +126,26 @@ public:
 };
 
 /**
+ * @brief While one lives on a thread, a region of definition that failed is not asked again on that thread
+ * (see RoDFailureScope in EffectInstance.cpp, which does this for the time of one request). For a refresh of many
+ * nodes in which nothing that makes a region of definition fail can change.
+ **/
+class RoDFailuresMemo
+{
+public:
+    RoDFailuresMemo();
+
+    ~RoDFailuresMemo();
+
+    RoDFailuresMemo(const RoDFailuresMemo&) = delete;
+    RoDFailuresMemo& operator=(const RoDFailuresMemo&) = delete;
+
+private:
+    struct Implementation;
+    std::unique_ptr<Implementation> _imp;
+};
+
+/**
  * @brief This is the base class for visual effects.
  * A live instance is always living throughout the lifetime of a Node and other copies are
  * created on demand when a render is needed.

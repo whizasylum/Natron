@@ -1130,6 +1130,10 @@ NodeCollection::forceComputeInputDependentDataOnAllTrees()
         (*it)->markAllInputRelatedDataDirty();
     }
 
+    // Each node asks for the region of definition of its inputs several times. One that fails (a Read without its
+    // file, and every node downstream of it) is not kept in the actions cache: without this each request walks the
+    // whole graph upstream again.
+    RoDFailuresMemo rodFailures;
     std::list<Node*> markedNodes;
     for (std::list<Project::NodesTree>::iterator it = trees.begin(); it != trees.end(); ++it) {
         it->output.node->forceRefreshAllInputRelatedData();

@@ -3775,6 +3775,20 @@ private:
 };
 } // anon namespace
 
+struct RoDFailuresMemo::Implementation
+{
+    RoDFailureScope scope;
+};
+
+RoDFailuresMemo::RoDFailuresMemo()
+    : _imp( new Implementation() )
+{
+}
+
+RoDFailuresMemo::~RoDFailuresMemo()
+{
+}
+
 StatusEnum
 EffectInstance::getRegionOfDefinition_public(U64 hash,
                                              double time,
