@@ -360,11 +360,23 @@ NodeGraphPrivate::restoreConnections(const std::list<NodeSerializationPtr> & ser
 
             ///find a node  containing the same name. It should not match exactly because there's already
             /// the "-copy" that was added to its name
+            bool connected = false;
             for (std::list<std::pair<std::string, NodeGuiPtr> >::const_iterator it3 = newNodes.begin();
                  it3 != newNodes.end(); ++it3) {
                 if (it3->second->getNode()->getScriptName() == inputScriptName) {
                     NodeCollection::connectNodes( index, it3->second->getNode(), it->second->getNode() );
+                    connected = true;
                     break;
+                }
+            }
+            // A Teleport pasted without its source keeps the source of the original: the node of that name
+            // in the group where it is pasted, if there is one.
+            if ( !connected && ( foundMapping == oldNewScriptNamesMap.end() ) &&
+                 ( it->second->getNode()->getPluginID() == PLUGINID_NATRON_TELEPORT ) ) {
+                NodeCollectionPtr group = it->second->getNode()->getGroup();
+                NodePtr source = group ? group->getNodeByName(inputScriptName) : NodePtr();
+                if ( source && ( source != it->second->getNode() ) ) {
+                    NodeCollection::connectNodes( index, source, it->second->getNode() );
                 }
             }
         }

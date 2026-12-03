@@ -75,6 +75,73 @@ gen.setLabel("bg_plate")
 wait_idle()
 check(any("bg_plate" in t and t != "bg_plate" for t in node_texts()), "the Teleport did not follow the new name: %r" % node_texts())
 import os
+
+
+def teleports(a):
+    return [n for n in a.getChildren() if n.getPluginID() == TELEPORT]
+
+
+def source_name(n):
+    return n.getInput(0).getScriptName() if n.getInput(0) is not None else None
+
+
+def check_link_hidden(node, what):
+    """The link of node is drawn when it is selected only."""
+    app.clearSelection()
+    wait_idle()
+    n0 = len(edge_items())
+    app.selectNode(node, True)
+    wait_idle()
+    check(len(edge_items()) > n0, "%s: the link is not drawn when the Teleport is selected" % what)
+    app.clearSelection()
+    wait_idle()
+    check(len(edge_items()) == n0, "%s: the link is still drawn after the Teleport was deselected" % what)
+
+
+# a Teleport copied alone keeps its source when it is pasted
+app.selectNode(tp, True)
+wait_idle()
+app.copySelectedNodes()
+app.clearSelection()
+app.pasteNodes()
+wait_idle()
+pasted = [n for n in teleports(app) if not same_node(n, tp)]
+check(len(pasted) == 1, "paste of a Teleport: %d new Teleport nodes" % len(pasted))
+check(source_name(pasted[0]) == gen.getScriptName(), "the Teleport pasted alone has the source %r" % source_name(pasted[0]))
+check_link_hidden(pasted[0], "pasted alone")
+
+# copied with its source, the pasted Teleport reads the pasted source
+app.selectNode(gen, True)
+app.selectNode(tp, False)
+wait_idle()
+app.copySelectedNodes()
+app.clearSelection()
+app.pasteNodes()
+wait_idle()
+known = [tp] + pasted
+pasted2 = [n for n in teleports(app) if not any(same_node(n, k) for k in known)]
+check(len(pasted2) == 1, "paste of a source and its Teleport: %d new Teleport nodes" % len(pasted2))
+src2 = source_name(pasted2[0])
+check(src2 is not None and src2 != gen.getScriptName(), "the Teleport pasted with its source has the source %r" % src2)
+check_link_hidden(pasted2[0], "pasted with its source")
+
 if os.environ.get("TELEPORT_SHOT"):
     app.saveScreenshot(os.environ["TELEPORT_SHOT"], "nodeGraph")
+# saved and loaded again: same sources, links hidden, names shown
+before = sorted((n.getScriptName(), source_name(n)) for n in teleports(app))
+path = os.path.join(os.environ.get("TEMP", os.environ.get("TMPDIR", "/tmp")), "natron_test_teleport_%d.ntp" % os.getpid())
+check(app.saveProjectAs(path), "saveProjectAs() failed")
+loaded = app.loadProject(path) or app
+wait_idle()
+after = sorted((n.getScriptName(), source_name(n)) for n in teleports(loaded))
+check(after == before, "after save and load the Teleport nodes are %r, expected %r" % (after, before))
+check(sum(1 for t in node_texts() if "bg_plate" in t and not t.startswith("bg_plate")) == 3,
+      "after load the Teleport nodes do not show their sources: %r" % [t.encode("ascii", "replace") for t in node_texts()])
+n0 = len(edge_items())
+teleports(loaded)[0].getParam("showInputs").setValue(True)
+wait_idle()
+check(len(edge_items()) > n0, "after load the link of a Teleport was drawn though Show inputs was unchecked")
+for f in (path, path + ".lock"):
+    if os.path.exists(f):
+        os.remove(f)
 print("teleport: link hidden (%d items), shown when selected (%d)" % (hidden, shown_tp))
