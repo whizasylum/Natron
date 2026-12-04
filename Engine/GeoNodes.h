@@ -63,8 +63,13 @@ struct GeoArgs
     /// The effect whose render asks, down the graph: the work stops when its render is aborted.
     const EffectInstance* requester;
 
+    /// With hasImageTime, the images of the objects are those of imageTime whatever the time: the samples of a
+    /// motion blur move the objects and the cameras, and share the images of the frame.
+    double imageTime;
+    bool hasImageTime;
+
     GeoArgs()
-        : time(0.), view(0), requester(NULL)
+        : time(0.), view(0), requester(NULL), imageTime(0.), hasImageTime(false)
     {
     }
 };
@@ -158,10 +163,26 @@ protected:
     {
         KnobChoiceWPtr order, rotationOrder;
         KnobDoubleWPtr translate, rotate, scaling, uniformScale, skew, pivot, pivotRotate;
+        KnobBoolWPtr useMatrix;
+        KnobDoubleWPtr matrix[4][4]; // [row][column]: one parameter each, so that scripts can set them
 
         void create(Geo3DEffect* effect, const KnobPagePtr& page);
         Geo3D::Mat4 getMatrix(double time) const;
     };
+
+    /// The parameter of the nodes that have a look input: the axis that is turned towards what is connected to it
+    struct LookKnobs
+    {
+        KnobChoiceWPtr axis;
+
+        void create(Geo3DEffect* effect, const KnobPagePtr& page, int defaultAxis);
+    };
+
+    /**
+     * @brief world, turned towards the axis connected to the look input inputNb (see Geo3D::lookAt); world itself
+     * if nothing is connected. Throws std::runtime_error if what is connected is not an axis.
+     **/
+    Geo3D::Mat4 applyLook(int inputNb, const LookKnobs& knobs, const GeoArgs& args, const Geo3D::Mat4& world) const;
 
     /**
      * @brief The matrix of the axis connected to an input (an Axis or a Camera, with its own parents), the
@@ -173,19 +194,39 @@ protected:
      * @brief The image of an input as a texture: all of it, at full resolution. Null if nothing is connected or
      * the render is aborted.
      **/
-    Geo3D::TextureConstPtr getTextureInput(int inputNb, const GeoArgs& args);
+    Geo3D::TextureConstPtr getTextureInput(int inputNb, const GeoArgs& args, bool blackOutside = false);
 
     /**
      * @brief What colours a surface, from an input: the material of a material node (Project3D, MergeMat), else
      * the image of the input as a texture. Null if nothing is connected or the render is aborted.
      **/
-    Geo3D::MaterialConstPtr getMaterialInput(int inputNb, const GeoArgs& args);
+    Geo3D::MaterialConstPtr getMaterialInput(int inputNb, const GeoArgs& args, bool blackOutside = false);
 
     /// The format of the image of an input (the format of the project if nothing is connected)
     RectI getInputFormat(int inputNb, double* pixelAspectRatio = NULL) const;
 
     /// The (empty) image of the node
     virtual StatusEnum render(const RenderActionArgs& args) OVERRIDE WARN_UNUSED_RETURN;
+
+public:
+
+    virtual void purgeCaches() OVERRIDE;
+
+private:
+
+    // The last image copied for the samples of a motion blur (see GeoArgs::imageTime), which all use it
+    struct TextureEntry
+    {
+        U64 hash;
+        double time;
+        int view;
+        int inputNb;
+        bool blackOutside;
+        Geo3D::TextureConstPtr texture;
+    };
+
+    QMutex _textureMutex;
+    std::list<TextureEntry> _textures;
 };
 
 // The declarations that every node class repeats
@@ -217,9 +258,11 @@ public:
 
 protected:
 
-    void createAxisKnobs(const KnobPagePtr& page);
+    /// defaultLookAxis: a Geo3D::LookAxisEnum
+    void createAxisKnobs(const KnobPagePtr& page, int defaultLookAxis);
 
     TransformKnobs _transform;
+    LookKnobs _look;
 };
 
 class Axis
@@ -286,6 +329,12 @@ protected:
     /// The mesh at a time, and a transform that is applied to it before the transform of the parameters
     virtual Geo3D::MeshConstPtr makeMesh(const GeoArgs& args, Geo3D::Mat4* local) = 0;
 
+    /// Whether the image of the object is transparent black past its edges, instead of its edge pixels repeated
+    virtual bool isImageBlackOutside(double /*time*/) const
+    {
+        return false;
+    }
+
     void createPrimitiveKnobs(const KnobPagePtr& page, int rows, int columns);
 
     KnobIntWPtr _rows, _columns;
@@ -297,9 +346,10 @@ class Card
 {
     GEO_NODE(Card, PrimitiveEffect, PLUGINID_NATRON_CARD, "Card")
     virtual Geo3D::MeshConstPtr makeMesh(const GeoArgs& args, Geo3D::Mat4* local) OVERRIDE FINAL;
+    virtual bool isImageBlackOutside(double time) const OVERRIDE FINAL;
 
     KnobChoiceWPtr _orientation;
-    KnobBoolWPtr _imageAspect;
+    KnobBoolWPtr _imageAspect, _blackOutside;
     KnobDoubleWPtr _z, _lensFocal, _lensHAperture;
 };
 
@@ -331,7 +381,7 @@ class Cylinder
     KnobBoolWPtr _closeTop, _closeBottom;
 };
 
-/// Moves the scene of its first input. Second input: an axis, the parent of the transform.
+/// Moves the scene of its first input. Second input: an axis, the parent of the transform. Third: what it looks at.
 class TransformGeo
     : public GeoEffect
 {
@@ -344,6 +394,7 @@ public:
 private:
 
     TransformKnobs _transform;
+    LookKnobs _look;
 };
 
 /// The scenes of all its inputs together
@@ -496,13 +547,14 @@ private:
     /// The format of the image: that of the background, or of the project
     Format getFormat() const;
 
-    /// The scene seen by the camera at a time, made once for all the regions and threads of a frame
-    Geo3D::PreparedSceneConstPtr getPreparedScene(double time, ViewIdx view);
+    /// The scene seen by the camera at a time, with the images of imageTime, made once for all the regions and
+    /// threads of a frame. keep: how many scenes are kept at least (the samples of a motion blur).
+    Geo3D::PreparedSceneConstPtr getPreparedScene(double time, double imageTime, ViewIdx view, std::size_t keep);
 
     struct PreparedEntry
     {
         U64 hash;
-        double time;
+        double time, imageTime;
         int view;
         Geo3D::PreparedSceneConstPtr scene;
     };
@@ -510,9 +562,10 @@ private:
     QMutex _preparedMutex;
     std::list<PreparedEntry> _prepared; // the most recent first
 
-    KnobChoiceWPtr _filter, _projection;
+    KnobChoiceWPtr _filter, _projection, _shutterOffset;
     KnobBoolWPtr _transparency;
-    KnobIntWPtr _overscan;
+    KnobIntWPtr _overscan, _samples;
+    KnobDoubleWPtr _shutter, _shutterCustomOffset;
 };
 
 NATRON_NAMESPACE_EXIT

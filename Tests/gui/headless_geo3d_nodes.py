@@ -40,6 +40,12 @@ PFM file whose red, green and blue are compared at every pixel with what is expe
     projection    Project3D of the gradient from the camera onto a Sphere: seen by the same camera, the gradient
                   where the sphere is and black around it
     animated      the small card moves between frame 1 and frame 2: the scene is not kept from a frame to the other
+    motion_blur   that scene with 2 samples and a shutter of 1 frame: the mean of the scene at the frame plus a
+                  quarter and plus three quarters; with nothing that moves, 4 samples are the scene
+    look          the camera turned away, with the axis of the card on its look input: it turns to the card
+    look_geo      the card moved to the side and turned by a TransformGeo whose look input is the camera
+    matrix        the transform of the camera given as a matrix
+    black_outside the card with a transparent border around its image: the same picture where the image is
     reloaded      scene again, after the project is saved, closed and loaded
 """
 
@@ -124,6 +130,11 @@ def small_card_covers(x, y, offset=0.):
     half_h = half_w * HEIGHT / WIDTH
     cx = WIDTH / 2. + offset * zoom * WIDTH
     return abs(x + 0.5 - cx) < half_w and abs(y + 0.5 - HEIGHT / 2.) < half_h
+
+
+def side_axis_of(app, create):
+    """An axis where the card of look_geo is."""
+    return create(app, "Axis", translate=(1., 0., 0.))
 
 
 def geo3d_nodes(app):
@@ -221,8 +232,70 @@ def geo3d_nodes(app):
         render_case(app, out, "animated", render, lambda x, y: with_small(x, y, 0.1), 2)
         natronheadless.check(any(small_card_covers(x, y) != small_card_covers(x, y, 0.1)
                                  for x in range(WIDTH) for y in range(HEIGHT)), "the card does not move in the picture")
+
+        # motion blur: the mean of the scene at the times of the samples; the images are those of the frame
+        render.getParam("samples").set(2)
+        render.getParam("shutter").set(1.)
+
+        def blurred(x, y):
+            a, b = with_small(x, y, 0.025), with_small(x, y, 0.075)
+            return tuple((a[c] + b[c]) / 2. for c in range(3))
+
+        natronheadless.check(any(small_card_covers(x, y, 0.025) != small_card_covers(x, y, 0.075)
+                                 for x in range(WIDTH) for y in range(HEIGHT)), "the two samples are the same picture")
+        render_case(app, out, "motion_blur", render, blurred, 1)
         translate.removeAnimation(0)
         translate.set(0., 0., 1.)
+        render.getParam("samples").set(4)
+        render_case(app, out, "motion_blur_still", render, with_small, 1)
+        render.getParam("samples").set(1)
+
+        # look inputs
+        origin = create(app, "Axis")
+        turned = create(app, "Camera", [None, origin], translate=(0., 0., DISTANCE), rotate=(0., 90., 30.))
+        looking = create(app, "ScanlineRender", [None, card, turned])
+        render_case(app, out, "look", looking, gradient)
+        turned.disconnectInput(1)
+        render_case(app, out, "look_away", looking, black)
+        # a card at the side, turned towards a camera that looks at it: the gradient, from further away
+        side = create(app, "TransformGeo", [card, None, camera], translate=(1., 0., 0.))
+        side_camera = create(app, "Camera", [None, side_axis_of(app, create)], translate=(0., 0., DISTANCE))
+        seen = create(app, "ScanlineRender", [None, side, side_camera])
+        far = math.hypot(1., DISTANCE) / DISTANCE
+        natronheadless.check(far > 1.05, "the card is not further away")
+
+        def smaller(x, y):
+            inside = abs(x + 0.5 - WIDTH / 2.) < WIDTH / 2. / far - 1 and abs(y + 0.5 - HEIGHT / 2.) < HEIGHT / 2. / far - 1
+            outside = abs(x + 0.5 - WIDTH / 2.) > WIDTH / 2. / far + 1 or abs(y + 0.5 - HEIGHT / 2.) > HEIGHT / 2. / far + 1
+            return inside, outside
+
+        path = "%s/look_geo.0001.pfm" % out
+        write = make_write(app, seen, "%s/look_geo.####.pfm" % out)
+        app.render(write, 1, 1)
+        natronheadless.check_rendered(path)
+        points = [(x, y) for y in range(HEIGHT) for x in range(WIDTH)]
+        lit = 0
+        for (x, y), pixel in zip(points, natronheadless.read_pfm_pixels(path, points)):
+            inside, outside = smaller(x, y)
+            if inside:
+                # the blue of the gradient is 0.5 everywhere
+                natronheadless.check(abs(pixel[2] - 0.5) < 1e-4, "look_geo: pixel (%d, %d) is %r" % (x, y, pixel))
+                lit += 1
+            elif outside:
+                natronheadless.check(max(pixel) == 0., "look_geo: pixel (%d, %d) is %r, expected black" % (x, y, pixel))
+        natronheadless.check(lit > 500, "look_geo: only %d pixels in the card" % lit)
+        write.destroy()
+        print("look_geo: the card faces the camera, %d pixels" % lit)
+
+        # the matrix of a transform
+        by_matrix = create(app, "Camera", useMatrix=True, matrix34=DISTANCE, translate=(5., 5., 5.))
+        with_matrix = create(app, "ScanlineRender", [None, card, by_matrix])
+        render_case(app, out, "matrix", with_matrix, gradient)
+
+        # a border around the image of the card: the same picture where the image is
+        bordered = create(app, "Card", [image], black_outside=True)
+        with_border = create(app, "ScanlineRender", [None, bordered, camera])
+        render_case(app, out, "black_outside", with_border, gradient)
 
         # the project saved and loaded renders the same
         project = out + "/geo3d.ntp"

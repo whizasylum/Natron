@@ -158,12 +158,24 @@ abortedCallback(void* effect)
 
 Geo3DEffect::Geo3DEffect(NodePtr n)
     : EffectInstance(n)
+    , _textureMutex()
+    , _textures()
 {
     setSupportsRenderScaleMaybe(eSupportsYes);
 }
 
 Geo3DEffect::~Geo3DEffect()
 {
+}
+
+void
+Geo3DEffect::purgeCaches()
+{
+    {
+        QMutexLocker k(&_textureMutex);
+        _textures.clear();
+    }
+    EffectInstance::purgeCaches();
 }
 
 EffectInstancePtr
@@ -304,11 +316,75 @@ Geo3DEffect::TransformKnobs::create(Geo3DEffect* effect,
     pivot = makeDouble( effect, page, "pivot_translate", tr("Pivot"), 3, 0., tr("The point about which the rotation, the scale and the skew are done.") );
     pivotRotate = makeDouble( effect, page, "pivot_rotate", tr("Pivot rotate"), 3, 0.,
                               tr("Turns the axes along which the rotation, the scale and the skew are done: about x, then y, then z, in degrees.") );
+    useMatrix = makeBool( effect, page, "useMatrix", tr("Specify matrix"), false,
+                          tr("The transform is the matrix below instead of the parameters above.") );
+    for (int r = 0; r < 4; ++r) {
+        for (int col = 0; col < 4; ++col) {
+            // matrix11 ... matrix44: the row, then the column
+            const std::string name = "matrix" + std::to_string(r + 1) + std::to_string(col + 1);
+            KnobDoublePtr knob = makeDouble( effect, page, name.c_str(), tr("Matrix %1%2").arg(r + 1).arg(col + 1), 1, (r == col) ? 1. : 0.,
+                                             tr("The number of this row and column of the matrix: the last column of the first "
+                                                "three rows is the translation.") );
+            if (col < 3) {
+                knob->setAddNewLine(false);
+            }
+            matrix[r][col] = knob;
+        }
+    }
+}
+
+void
+Geo3DEffect::LookKnobs::create(Geo3DEffect* effect,
+                               const KnobPagePtr& page,
+                               int defaultAxis)
+{
+    std::vector<ChoiceOption> options;
+    const char* const ids[6] = { "-Z", "+Z", "-Y", "+Y", "-X", "+X" };
+
+    for (int i = 0; i < 6; ++i) {
+        options.push_back( option(ids[i]) );
+    }
+    axis = makeChoice( effect, page, "look_axis", tr("Look axis"), options, defaultAxis,
+                       tr("With an axis connected to the look input: the axis that is turned towards it. "
+                          "The rotation of the parameters and of the parent is then replaced.") );
+}
+
+Geo3D::Mat4
+Geo3DEffect::applyLook(int inputNb,
+                       const LookKnobs& knobs,
+                       const GeoArgs& args,
+                       const Geo3D::Mat4& world) const
+{
+    GeoArgs sourceArgs = args;
+    EffectInstancePtr source = upstream(this, inputNb, &sourceArgs.time, &sourceArgs.view);
+
+    if (!source) {
+        return world;
+    }
+    const AxisEffect* axis = dynamic_cast<const AxisEffect*>( source.get() );
+    if (!axis) {
+        throw std::runtime_error( tr("%1 is not an axis or a camera: it cannot be connected to the look input of %2.")
+                                  .arg( labelOf( source.get() ) ).arg( labelOf(this) ).toStdString() );
+    }
+    const Geo3D::Mat4 target = axis->getWorldMatrix(sourceArgs);
+
+    return Geo3D::lookAt( world, Geo3D::Vec3(target.m[0][3], target.m[1][3], target.m[2][3]),
+                          (Geo3D::LookAxisEnum)knobs.axis.lock()->getValueAtTime(args.time) );
 }
 
 Geo3D::Mat4
 Geo3DEffect::TransformKnobs::getMatrix(double time) const
 {
+    if ( useMatrix.lock()->getValueAtTime(time) ) {
+        Geo3D::Mat4 m;
+        for (int r = 0; r < 4; ++r) {
+            for (int col = 0; col < 4; ++col) {
+                m.m[r][col] = matrix[r][col].lock()->getValueAtTime(time);
+            }
+        }
+
+        return m;
+    }
     Geo3D::TransformParams p;
 
     p.order = (Geo3D::TransformOrderEnum)order.lock()->getValueAtTime(time);
@@ -376,27 +452,43 @@ Geo3DEffect::getInputFormat(int inputNb,
 
 Geo3D::TextureConstPtr
 Geo3DEffect::getTextureInput(int inputNb,
-                             const GeoArgs& args)
+                             const GeoArgs& args,
+                             bool blackOutside)
 {
     EffectInstancePtr input = getInput(inputNb);
 
     if ( !input || isAborted(args) ) {
         return Geo3D::TextureConstPtr();
     }
+    const double time = args.hasImageTime ? args.imageTime : args.time;
+    const U64 inputHash = input->getRenderHash();
+    // The samples of a motion blur ask the same image one after the other: one copy for all. The lock is held
+    // while the image is made, so that the threads of a render do not each make it.
+    std::unique_ptr<QMutexLocker> locker;
+    if (args.hasImageTime) {
+        locker.reset( new QMutexLocker(&_textureMutex) );
+        for (std::list<TextureEntry>::const_iterator it = _textures.begin(); it != _textures.end(); ++it) {
+            if ( (it->hash == inputHash) && (it->time == time) && (it->view == (int)args.view) && (it->inputNb == inputNb) &&
+                 (it->blackOutside == blackOutside) ) {
+                return it->texture;
+            }
+        }
+    }
     // All of the image, at full resolution
     RectD rod;
     bool isProjectFormat;
-    if (input->getRegionOfDefinition_public(input->getRenderHash(), args.time, RenderScale(), args.view, &rod, &isProjectFormat) == eStatusFailed) {
+    if (input->getRegionOfDefinition_public(inputHash, time, RenderScale(), args.view, &rod, &isProjectFormat) == eStatusFailed) {
         throw std::runtime_error( tr("%1: the image of %2 cannot be made.").arg( labelOf(this) ).arg( labelOf( input.get() ) ).toStdString() );
     }
     std::shared_ptr<Geo3D::Texture> texture = std::make_shared<Geo3D::Texture>();
     texture->format = getInputFormat(inputNb);
+    texture->blackOutside = blackOutside;
     if ( rod.isNull() ) {
         return texture;
     }
     RectI roiPixel;
     // mapToClipPrefs: float RGBA pixels, whatever the input makes
-    ImagePtr image = getImage(inputNb, args.time, RenderScale(), args.view, &rod, NULL, true /*mapToClipPrefs*/,
+    ImagePtr image = getImage(inputNb, time, RenderScale(), args.view, &rod, NULL, true /*mapToClipPrefs*/,
                               true /*dontUpscale*/, eStorageModeRAM, NULL, &roiPixel);
     if (!image) {
         if ( isAborted(args) ) {
@@ -424,13 +516,27 @@ Geo3DEffect::getTextureInput(int inputNb,
             texture->keepAlive = pixels;
         }
     }
+    if (locker) {
+        TextureEntry entry;
+        entry.hash = inputHash;
+        entry.time = time;
+        entry.view = (int)args.view;
+        entry.inputNb = inputNb;
+        entry.blackOutside = blackOutside;
+        entry.texture = texture;
+        _textures.push_front(entry);
+        while (_textures.size() > 2) {
+            _textures.pop_back();
+        }
+    }
 
     return texture;
 } // Geo3DEffect::getTextureInput
 
 Geo3D::MaterialConstPtr
 Geo3DEffect::getMaterialInput(int inputNb,
-                              const GeoArgs& args)
+                              const GeoArgs& args,
+                              bool blackOutside)
 {
     GeoArgs sourceArgs = args;
     EffectInstancePtr source = upstream(this, inputNb, &sourceArgs.time, &sourceArgs.view);
@@ -446,7 +552,7 @@ Geo3DEffect::getMaterialInput(int inputNb,
         throw std::runtime_error( tr("%1 does not make an image or a material: it cannot be connected to the image input of %2.")
                                   .arg( labelOf( source.get() ) ).arg( labelOf(this) ).toStdString() );
     }
-    Geo3D::TextureConstPtr texture = getTextureInput(inputNb, args);
+    Geo3D::TextureConstPtr texture = getTextureInput(inputNb, args, blackOutside);
     if (!texture) {
         return Geo3D::MaterialConstPtr();
     }
@@ -459,32 +565,34 @@ Geo3DEffect::getMaterialInput(int inputNb,
 Geo3D::Mat4
 AxisEffect::getWorldMatrix(const GeoArgs& args) const
 {
-    return getAxisInput(0, args) * _transform.getMatrix(args.time);
+    return applyLook( 1, _look, args, getAxisInput(0, args) * _transform.getMatrix(args.time) );
 }
 
 void
-AxisEffect::createAxisKnobs(const KnobPagePtr& page)
+AxisEffect::createAxisKnobs(const KnobPagePtr& page,
+                            int defaultLookAxis)
 {
     _transform.create(this, page);
+    _look.create(this, page, defaultLookAxis);
 }
 
 std::string
 Axis::getPluginDescription() const
 {
     return tr("A place in the 3D scene. Connect it to the axis input of a camera, of a TransformGeo or of another axis: "
-              "they then move with it. Its own input is another axis, its parent.").toStdString();
+              "they then move with it. Its inputs: another axis, its parent; look, an axis that it turns towards.").toStdString();
 }
 
 int
 Axis::getNInputs() const
 {
-    return 1;
+    return 2;
 }
 
 std::string
-Axis::getInputLabel(int /*inputNb*/) const
+Axis::getInputLabel(int inputNb) const
 {
-    return "axis";
+    return (inputNb == 0) ? "axis" : "look";
 }
 
 void
@@ -492,26 +600,26 @@ Axis::initializeKnobs()
 {
     KnobPagePtr page = AppManager::createKnob<KnobPage>( this, tr("Controls") );
 
-    createAxisKnobs(page);
+    createAxisKnobs(page, Geo3D::eLookAxisPlusZ);
 }
 
 std::string
 Camera::getPluginDescription() const
 {
     return tr("A camera of the 3D scene, for ScanlineRender and Project3D. It looks down its -Z axis. "
-              "Its input is an axis, its parent.").toStdString();
+              "Its inputs: an axis, its parent; look, an axis that it turns towards.").toStdString();
 }
 
 int
 Camera::getNInputs() const
 {
-    return 1;
+    return 2;
 }
 
 std::string
-Camera::getInputLabel(int /*inputNb*/) const
+Camera::getInputLabel(int inputNb) const
 {
-    return "axis";
+    return (inputNb == 0) ? "axis" : "look";
 }
 
 void
@@ -519,7 +627,7 @@ Camera::initializeKnobs()
 {
     KnobPagePtr page = AppManager::createKnob<KnobPage>( this, tr("Controls") );
 
-    createAxisKnobs(page);
+    createAxisKnobs(page, Geo3D::eLookAxisMinusZ);
     {
         std::vector<ChoiceOption> options;
         options.push_back( option( "perspective", tr("What is far is smaller.") ) );
@@ -602,7 +710,7 @@ PrimitiveEffect::getScene(const GeoArgs& args)
     Geo3D::Mat4 local;
     object.mesh = makeMesh(args, &local);
     object.world = _transform.getMatrix(args.time) * local;
-    object.material = getMaterialInput(0, args);
+    object.material = getMaterialInput( 0, args, isImageBlackOutside(args.time) );
     if ( isAborted(args) ) {
         return Geo3D::SceneConstPtr();
     }
@@ -654,7 +762,16 @@ Card::initializeKnobs()
     _lensFocal = makeDouble( this, page, "lens_in_focal", tr("Lens-in focal"), 1, 1., tr("The focal length of the lens that the card fills at the distance Z.") );
     _lensHAperture = makeDouble( this, page, "lens_in_haperture", tr("Lens-in H aperture"), 1, 1.,
                                  tr("The horizontal aperture of the lens that the card fills at the distance Z.") );
+    _blackOutside = makeBool( this, page, "black_outside", tr("Black outside"), false,
+                              tr("The card has a transparent border around its image: the edges of the image are filtered like "
+                                 "its inside, instead of being cut at the pixels of the picture.") );
     _transform.create(this, page);
+}
+
+bool
+Card::isImageBlackOutside(double time) const
+{
+    return _blackOutside.lock()->getValueAtTime(time);
 }
 
 Geo3D::MeshConstPtr
@@ -678,8 +795,23 @@ Card::makeMesh(const GeoArgs& args,
         *local = Geo3D::Mat4::translation(0., 0., -z) * Geo3D::Mat4::scaling(scale, scale, scale);
     }
 
-    return Geo3D::Mesh::makeCard( 1., height, _rows.lock()->getValueAtTime(args.time), _columns.lock()->getValueAtTime(args.time),
-                                  _orientation.lock()->getValueAtTime(args.time) );
+    const int rows = _rows.lock()->getValueAtTime(args.time), columns = _columns.lock()->getValueAtTime(args.time);
+    const int orientation = _orientation.lock()->getValueAtTime(args.time);
+    const RectI image = getInputFormat(0);
+    if ( !_blackOutside.lock()->getValueAtTime(args.time) || image.isNull() ) {
+        return Geo3D::Mesh::makeCard(1., height, rows, columns, orientation);
+    }
+    // A border of transparent pixels around the image, wide enough for the filter of a picture drawn many times
+    // smaller than the image: the image is between padX and 1 - padX of the width of the card
+    const double border = 32.;
+    const double padX = border / (image.width() + 2. * border), padY = border / (image.height() + 2. * border);
+    std::shared_ptr<Geo3D::Mesh> mesh = Geo3D::Mesh::makeCard(1. / (1. - 2. * padX), height / (1. - 2. * padY), rows, columns, orientation);
+    for (std::size_t i = 0; i + 1 < mesh->uvs.size(); i += 2) {
+        mesh->uvs[i] = (mesh->uvs[i] - padX) / (1. - 2. * padX);
+        mesh->uvs[i + 1] = (mesh->uvs[i + 1] - padY) / (1. - 2. * padY);
+    }
+
+    return mesh;
 }
 
 std::string
@@ -817,19 +949,19 @@ std::string
 TransformGeo::getPluginDescription() const
 {
     return tr("Moves the objects of its first input. An axis connected to the second input is the parent of the "
-              "transform: the objects also move with it.").toStdString();
+              "transform: the objects also move with it. An axis connected to the third is what they turn towards.").toStdString();
 }
 
 int
 TransformGeo::getNInputs() const
 {
-    return 2;
+    return 3;
 }
 
 std::string
 TransformGeo::getInputLabel(int inputNb) const
 {
-    return (inputNb == 0) ? "obj" : "axis";
+    return (inputNb == 0) ? "obj" : (inputNb == 1) ? "axis" : "look";
 }
 
 void
@@ -838,6 +970,7 @@ TransformGeo::initializeKnobs()
     KnobPagePtr page = AppManager::createKnob<KnobPage>( this, tr("Controls") );
 
     _transform.create(this, page);
+    _look.create(this, page, Geo3D::eLookAxisPlusZ);
 }
 
 Geo3D::SceneConstPtr
@@ -848,7 +981,7 @@ TransformGeo::getScene(const GeoArgs& args)
     if (!input) {
         return input;
     }
-    const Geo3D::Mat4 m = getAxisInput(1, args) * _transform.getMatrix(args.time);
+    const Geo3D::Mat4 m = applyLook( 2, _look, args, getAxisInput(1, args) * _transform.getMatrix(args.time) );
     if ( m.isIdentity() ) {
         return input;
     }
@@ -1093,6 +1226,34 @@ ScanlineRender::initializeKnobs()
         _projection = makeChoice( this, page, "projection_mode", tr("Projection"), options, 0, tr("How the camera sees the scene.") );
     }
     _overscan = makeInt( this, page, "overscan", tr("Overscan"), 0, 0, tr("The scene is also drawn this many pixels around the format.") );
+    _samples = makeInt( this, page, "samples", tr("Samples"), 1, 1,
+                        tr("Motion blur: the scene is drawn this many times while the shutter is open, and the pictures are averaged. "
+                           "The objects and the cameras move; the images on the objects are those of the frame.") );
+    {
+        KnobDoublePtr shutter = AppManager::createKnob<KnobDouble>(this, tr("Shutter"), 1);
+        shutter->setName("shutter");
+        shutter->setDefaultValue(0.5);
+        shutter->setMinimum(0.);
+        shutter->setHintToolTip( tr("How long the shutter is open, in frames.") );
+        page->addKnob(shutter);
+        _shutter = shutter;
+    }
+    {
+        std::vector<ChoiceOption> options;
+        options.push_back( option( "centred", tr("The shutter is open as long before the frame as after it.") ) );
+        options.push_back( option( "start", tr("The shutter opens at the frame.") ) );
+        options.push_back( option( "end", tr("The shutter closes at the frame.") ) );
+        options.push_back( option( "custom", tr("The shutter opens at the frame plus the custom offset.") ) );
+        _shutterOffset = makeChoice( this, page, "shutteroffset", tr("Shutter offset"), options, 1, tr("When the shutter opens.") );
+    }
+    {
+        KnobDoublePtr offset = AppManager::createKnob<KnobDouble>(this, tr("Custom offset"), 1);
+        offset->setName("shuttercustomoffset");
+        offset->setDefaultValue(0.);
+        offset->setHintToolTip( tr("With the custom shutter offset: when the shutter opens, in frames from the frame.") );
+        page->addKnob(offset);
+        _shutterCustomOffset = offset;
+    }
 }
 
 Format
@@ -1178,7 +1339,9 @@ ScanlineRender::purgeCaches()
 
 Geo3D::PreparedSceneConstPtr
 ScanlineRender::getPreparedScene(double time,
-                                 ViewIdx view)
+                                 double imageTime,
+                                 ViewIdx view,
+                                 std::size_t keep)
 {
     // The hash of the node covers its parameters and the hashes of its inputs
     const U64 hash = getRenderHash();
@@ -1186,7 +1349,7 @@ ScanlineRender::getPreparedScene(double time,
     QMutexLocker k(&_preparedMutex);
 
     for (std::list<PreparedEntry>::iterator it = _prepared.begin(); it != _prepared.end(); ++it) {
-        if ( (it->hash == hash) && (it->time == time) && (it->view == (int)view) ) {
+        if ( (it->hash == hash) && (it->time == time) && (it->imageTime == imageTime) && (it->view == (int)view) ) {
             _prepared.splice(_prepared.begin(), _prepared, it);
 
             return _prepared.front().scene;
@@ -1196,6 +1359,8 @@ ScanlineRender::getPreparedScene(double time,
     args.time = time;
     args.view = view;
     args.requester = this;
+    args.imageTime = imageTime;
+    args.hasImageTime = (keep > 1);
     Geo3D::Scene empty;
     Geo3D::SceneConstPtr scene;
     Geo3D::Camera camera;
@@ -1237,10 +1402,11 @@ ScanlineRender::getPreparedScene(double time,
     PreparedEntry entry;
     entry.hash = hash;
     entry.time = time;
+    entry.imageTime = imageTime;
     entry.view = (int)view;
     entry.scene = std::make_shared<Geo3D::PreparedScene>( scene ? *scene : empty, camera, getFormat() );
     _prepared.push_front(entry);
-    while (_prepared.size() > kPreparedScenesMax) {
+    while ( _prepared.size() > std::max(kPreparedScenesMax, keep) ) {
         _prepared.pop_back();
     }
 
@@ -1256,10 +1422,6 @@ ScanlineRender::render(const RenderActionArgs& args)
 
             return eStatusFailed;
         }
-        Geo3D::PreparedSceneConstPtr scene = getPreparedScene(args.time, args.view);
-        if ( !scene || aborted() ) {
-            return eStatusFailed;
-        }
         Geo3D::RenderSettings settings;
         settings.filter = (Geo3D::FilterEnum)_filter.lock()->getValueAtTime(args.time);
         settings.transparency = _transparency.lock()->getValueAtTime(args.time);
@@ -1267,8 +1429,50 @@ ScanlineRender::render(const RenderActionArgs& args)
         const RectI& roi = args.roi;
         const int width = roi.width();
         std::vector<float> pixels( (std::size_t)width * roi.height() * 4 );
-        if ( !scene->render(roi, settings, &pixels[0], NULL, abortedCallback, this) ) {
-            return eStatusFailed;
+        // Motion blur: the mean of the scene at times spread evenly while the shutter is open (the middle of each
+        // of samples equal parts of that time)
+        const int samples = std::max( 1, std::min(_samples.lock()->getValueAtTime(args.time), 1024) );
+        const double shutter = (samples > 1) ? std::max( 0., _shutter.lock()->getValueAtTime(args.time) ) : 0.;
+        double open = 0.;
+        switch ( _shutterOffset.lock()->getValueAtTime(args.time) ) {
+        case 0:
+            open = -shutter / 2.;
+            break;
+        case 2:
+            open = -shutter;
+            break;
+        case 3:
+            open = _shutterCustomOffset.lock()->getValueAtTime(args.time);
+            break;
+        default:
+            break;
+        }
+        if ( (samples == 1) || (shutter == 0.) ) {
+            Geo3D::PreparedSceneConstPtr scene = getPreparedScene(args.time, args.time, args.view, 1);
+            if ( !scene || aborted() || !scene->render(roi, settings, &pixels[0], NULL, abortedCallback, this) ) {
+                return eStatusFailed;
+            }
+        } else {
+            std::vector<float> one( pixels.size() );
+            const float weight = 1.f / samples;
+            Geo3D::PreparedSceneConstPtr drawn;
+            for (int i = 0; i < samples; ++i) {
+                const double time = args.time + open + shutter * (i + 0.5) / samples;
+                Geo3D::PreparedSceneConstPtr scene = getPreparedScene(time, args.time, args.view, (std::size_t)samples * 2);
+                if ( !scene || aborted() ) {
+                    return eStatusFailed;
+                }
+                // where nothing moved since the last sample, its picture is this one's
+                if ( !drawn || !scene->sameFaces(*drawn) ) {
+                    if ( !scene->render(roi, settings, &one[0], NULL, abortedCallback, this) ) {
+                        return eStatusFailed;
+                    }
+                    drawn = scene;
+                }
+                for (std::size_t k = 0; k < pixels.size(); ++k) {
+                    pixels[k] += one[k] * weight;
+                }
+            }
         }
         // The background, under the scene
         ImagePtr bg;

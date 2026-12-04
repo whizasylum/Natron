@@ -137,6 +137,23 @@ struct TransformParams
  **/
 Mat4 makeTransform(const TransformParams& p);
 
+/// The axis of an object that is turned towards what it looks at
+enum LookAxisEnum
+{
+    eLookAxisMinusZ = 0,
+    eLookAxisPlusZ,
+    eLookAxisMinusY,
+    eLookAxisPlusY,
+    eLookAxisMinusX,
+    eLookAxisPlusX
+};
+
+/**
+ * @brief world, turned so that the given axis points to target: the place and the sizes along the three axes are
+ * kept, the rotation is replaced (the skew is lost). The Y axis stays upright (no roll), but for the Y axes.
+ **/
+Mat4 lookAt(const Mat4& world, const Vec3& target, LookAxisEnum axis);
+
 enum ProjectionEnum
 {
     eProjectionPerspective = 0,
@@ -189,9 +206,10 @@ struct Texture
     int nComps;
     RectI bounds;
     RectI format;
+    bool blackOutside; // past the edge of the image: transparent black, instead of the pixel of the edge repeated
 
     Texture()
-        : keepAlive(), pixels(NULL), nComps(0), bounds(), format()
+        : keepAlive(), pixels(NULL), nComps(0), bounds(), format(), blackOutside(false)
     {
     }
 
@@ -414,6 +432,10 @@ public:
 
     /// The pixels that the scene may cover
     const RectI& getBounds() const;
+
+    /// Whether the other scene has the same faces at the same places in the picture: with the same images on
+    /// them, the two give the same picture (two samples of a motion blur in which nothing moved).
+    bool sameFaces(const PreparedScene& other) const;
 
     /**
      * @brief Draws the pixels of roi. rgba: 4 floats per pixel, premultiplied, rowBytes... rows of roi.width()

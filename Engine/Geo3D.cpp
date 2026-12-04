@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 NATRON_NAMESPACE_ENTER
@@ -284,6 +285,51 @@ Camera::Camera()
     winScale[0] = winScale[1] = 1.;
 }
 
+Mat4
+lookAt(const Mat4& world,
+       const Vec3& target,
+       LookAxisEnum axis)
+{
+    const Vec3 position(world.m[0][3], world.m[1][3], world.m[2][3]);
+    const Vec3 d = target - position;
+    const double flat = std::sqrt(d.x * d.x + d.z * d.z);
+
+    if ( (flat == 0.) && (d.y == 0.) ) {
+        return world;
+    }
+    // +Z to the target: turned about Y, then tilted about X
+    const double toDegrees = 180. / 3.14159265358979323846;
+    const double yaw = (flat > 0.) ? std::atan2(d.x, d.z) * toDegrees : 0.;
+    const double pitch = -std::atan2(d.y, flat) * toDegrees;
+    Mat4 r = Mat4::rotation(1, yaw) * Mat4::rotation(0, pitch);
+    // the axis asked, brought onto +Z first
+    switch (axis) {
+    case eLookAxisMinusZ:
+        r = r * Mat4::rotation(1, 180.);
+        break;
+    case eLookAxisPlusZ:
+        break;
+    case eLookAxisMinusY:
+        r = r * Mat4::rotation(0, -90.);
+        break;
+    case eLookAxisPlusY:
+        r = r * Mat4::rotation(0, 90.);
+        break;
+    case eLookAxisMinusX:
+        r = r * Mat4::rotation(1, 90.);
+        break;
+    case eLookAxisPlusX:
+        r = r * Mat4::rotation(1, -90.);
+        break;
+    }
+    double size[3];
+    for (int k = 0; k < 3; ++k) {
+        size[k] = std::sqrt(world.m[0][k] * world.m[0][k] + world.m[1][k] * world.m[1][k] + world.m[2][k] * world.m[2][k]);
+    }
+
+    return Mat4::translation(position.x, position.y, position.z) * r * Mat4::scaling(size[0], size[1], size[2]);
+}
+
 bool
 projectPoint(const Camera& camera,
              const RectI& format,
@@ -476,8 +522,8 @@ struct Taps
 
 /**
  * @brief The pixels to read along an axis and their weights (which sum to 1), for the position pos (the centre
- * of pixel i is at i + 0.5) and a filter made width times wider. The indices are within lo..hi-1: past the edge,
- * the pixel of the edge is repeated.
+ * of pixel i is at i + 0.5) and a filter made width times wider. Past the edge of lo..hi-1 the pixel of the edge is
+ * repeated, or with blackOutside the index is lo - 1: a pixel that does not exist, which counts as black.
  **/
 void
 makeTaps(FilterEnum filter,
@@ -485,10 +531,13 @@ makeTaps(FilterEnum filter,
          double width,
          int lo,
          int hi,
+         bool blackOutside,
          Taps* taps)
 {
+    const int nearest = (int)std::floor(pos);
+
     taps->count = 1;
-    taps->index[0] = std::max( lo, std::min( (int)std::floor(pos), hi - 1 ) );
+    taps->index[0] = ( blackOutside && ( (nearest < lo) || (nearest >= hi) ) ) ? lo - 1 : std::max( lo, std::min(nearest, hi - 1) );
     taps->weight[0] = 1.;
     if (filter == eFilterImpulse) {
         return;
@@ -508,7 +557,7 @@ makeTaps(FilterEnum filter,
         if (w == 0.) {
             continue;
         }
-        taps->index[count] = std::max( lo, std::min(i, hi - 1) );
+        taps->index[count] = ( blackOutside && ( (i < lo) || (i >= hi) ) ) ? lo - 1 : std::max( lo, std::min(i, hi - 1) );
         taps->weight[count] = w;
         ++count;
         sum += w;
@@ -562,8 +611,8 @@ Texture::sample(double u,
         widthY = (widthY > 1.) ? std::min(widthY, 1e6) : 1.;
     }
     Taps tx, ty;
-    makeTaps(filter, x, widthX, std::min(format.x1, bounds.x1), std::max(format.x2, bounds.x2), &tx);
-    makeTaps(filter, y, widthY, std::min(format.y1, bounds.y1), std::max(format.y2, bounds.y2), &ty);
+    makeTaps(filter, x, widthX, std::min(format.x1, bounds.x1), std::max(format.x2, bounds.x2), blackOutside, &tx);
+    makeTaps(filter, y, widthY, std::min(format.y1, bounds.y1), std::max(format.y2, bounds.y2), blackOutside, &ty);
     double sum[4] = {0., 0., 0., 0.};
     const std::size_t rowSize = (std::size_t)bounds.width() * nComps;
     for (int j = 0; j < ty.count; ++j) {
@@ -1219,6 +1268,25 @@ const RectI&
 PreparedScene::getBounds() const
 {
     return _imp->bounds;
+}
+
+bool
+PreparedScene::sameFaces(const PreparedScene& other) const
+{
+    const std::vector<Triangle>& a = _imp->triangles;
+    const std::vector<Triangle>& b = other._imp->triangles;
+
+    if ( ( a.size() != b.size() ) || (_imp->perspective != other._imp->perspective) ) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if ( (a[i].object != b[i].object) || (a[i].facesCamera != b[i].facesCamera) ||
+             (std::memcmp( a[i].c, b[i].c, sizeof(a[i].c) ) != 0) ) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 bool

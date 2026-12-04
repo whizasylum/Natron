@@ -287,6 +287,37 @@ TEST(Geo3DTransform, Inverse)
     EXPECT_TRUE( inverse.isIdentity() );
 }
 
+TEST(Geo3DTransform, LookAt)
+{
+    const Vec3 position(1.5, 0.8, 2.5), target(0.3, 0.1, 0.);
+    // a rotation and three sizes: the rotation is replaced, the place and the sizes are kept
+    const Mat4 world = Mat4::translation(position.x, position.y, position.z) * Mat4::rotation(2, 30.) * Mat4::scaling(2., 3., 4.);
+    const Vec3 to = target - position;
+    const double length = std::sqrt( dot(to, to) );
+    const LookAxisEnum axes[6] = {eLookAxisMinusZ, eLookAxisPlusZ, eLookAxisMinusY, eLookAxisPlusY, eLookAxisMinusX, eLookAxisPlusX};
+    const Vec3 directions[6] = { Vec3(0., 0., -1.), Vec3(0., 0., 1.), Vec3(0., -1., 0.), Vec3(0., 1., 0.), Vec3(-1., 0., 0.), Vec3(1., 0., 0.) };
+    const double sizes[6] = {4., 4., 3., 3., 2., 2.};
+
+    for (int i = 0; i < 6; ++i) {
+        const Mat4 m = lookAt(world, target, axes[i]);
+        const Vec3 d = m.transformVector(directions[i]);
+        EXPECT_NEAR(to.x / length * sizes[i], d.x, 1e-9) << i;
+        EXPECT_NEAR(to.y / length * sizes[i], d.y, 1e-9) << i;
+        EXPECT_NEAR(to.z / length * sizes[i], d.z, 1e-9) << i;
+        EXPECT_DOUBLE_EQ(position.x, m.m[0][3]);
+        EXPECT_DOUBLE_EQ(position.y, m.m[1][3]);
+        EXPECT_DOUBLE_EQ(position.z, m.m[2][3]);
+    }
+    // no roll: the X axis of a camera that looks at something stays level
+    const Mat4 camera = lookAt(world, target, eLookAxisMinusZ);
+    EXPECT_NEAR(0., camera.m[1][0], 1e-12);
+    EXPECT_GT(camera.m[1][1], 0.); // and its Y axis points up
+    // nothing to look at
+    const Mat4 same = lookAt(world, position, eLookAxisMinusZ);
+    EXPECT_DOUBLE_EQ(world.m[0][0], same.m[0][0]);
+    EXPECT_DOUBLE_EQ(world.m[1][0], same.m[1][0]);
+}
+
 TEST(Geo3DCamera, TheHorizontalApertureIsTheWidthOfThePicture)
 {
     Camera camera; // focal 50, horizontal aperture 24.576
@@ -408,6 +439,33 @@ TEST(Geo3DTexture, ThePixelsOfTheEdgeAreRepeated)
     cropped->format = RectI(0, 0, 16, 4);
     cropped->sample(12.5 / 16., 0.5, NULL, eFilterCubic, rgba);
     EXPECT_FLOAT_EQ(0.f, rgba[3]);
+}
+
+TEST(Geo3DTexture, BlackOutside)
+{
+    const TextureConstPtr repeated = makeTexture( 8, 4, [](int, int) {
+            return 1.;
+        } );
+    std::shared_ptr<Geo3D::Texture> black = std::make_shared<Geo3D::Texture>(*repeated);
+    float rgba[4];
+
+    black->blackOutside = true;
+    // inside, the same
+    black->sample(3.5 / 8., 0.5, NULL, eFilterCubic, rgba);
+    EXPECT_FLOAT_EQ(1.f, rgba[0]);
+    // on the edge, half of the filter is on the image
+    black->sample(0., 0.5, NULL, eFilterCubic, rgba);
+    EXPECT_NEAR(0.5, rgba[0], 1e-6);
+    EXPECT_NEAR(0.5, rgba[3], 1e-6);
+    repeated->sample(0., 0.5, NULL, eFilterCubic, rgba);
+    EXPECT_FLOAT_EQ(1.f, rgba[3]);
+    // past the reach of the filter, nothing
+    black->sample(-1.01 / 8., 0.5, NULL, eFilterCubic, rgba);
+    EXPECT_FLOAT_EQ(0.f, rgba[3]);
+    black->sample(0.5, 1.5, NULL, eFilterImpulse, rgba);
+    EXPECT_FLOAT_EQ(0.f, rgba[3]);
+    black->sample(0.5, 0.9, NULL, eFilterImpulse, rgba);
+    EXPECT_FLOAT_EQ(1.f, rgba[3]);
 }
 
 TEST(Geo3DTexture, ThePositionIsReadInSixtyFourthsOfAPixel)
@@ -681,6 +739,22 @@ TEST(Geo3DMaterial, CropAndMerge)
     EXPECT_FLOAT_EQ(0.25f, merged.at(320, 180)[0]);
     EXPECT_FLOAT_EQ(0.5f, merged.at(320, 180)[1]);
     EXPECT_FLOAT_EQ(1.f, merged.at(320, 180)[3]);
+}
+
+TEST(Geo3DRender, SameFaces)
+{
+    const Camera camera = cameraAt(3.);
+    const PreparedScene a(cardScene(1.f, 1.f, 1.f, 1.f), camera, kFormat);
+    const PreparedScene b(cardScene(0.f, 0.f, 0.f, 1.f), camera, kFormat);
+    const PreparedScene moved(cardScene( 1.f, 1.f, 1.f, 1.f, Mat4::translation(1e-6, 0., 0.) ), camera, kFormat);
+    const PreparedScene closer(cardScene(1.f, 1.f, 1.f, 1.f), cameraAt(2.999), kFormat);
+    const PreparedScene fewer(cardScene(1.f, 1.f, 1.f, 1.f, Mat4(), 4, 4), camera, kFormat);
+
+    EXPECT_TRUE( a.sameFaces(a) );
+    EXPECT_TRUE( a.sameFaces(b) ); // the faces, not what is on them
+    EXPECT_FALSE( a.sameFaces(moved) );
+    EXPECT_FALSE( a.sameFaces(closer) );
+    EXPECT_FALSE( a.sameFaces(fewer) );
 }
 
 TEST(Geo3DRender, AnAbortedRenderStops)
