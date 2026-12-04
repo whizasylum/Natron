@@ -54,6 +54,11 @@ NATRON_NAMESPACE_ENTER
 #define PLUGINID_NATRON_DEEPTRANSFORM (NATRON_ORGANIZATION_DOMAIN_TOPLEVEL "." NATRON_ORGANIZATION_DOMAIN_SUB ".built-in.DeepTransform")
 #define kDeepTransformParamTranslate "translate"
 #define kDeepTransformParamZScale "zScale"
+#define PLUGINID_NATRON_DEEPWRITE (NATRON_ORGANIZATION_DOMAIN_TOPLEVEL "." NATRON_ORGANIZATION_DOMAIN_SUB ".built-in.DeepWrite")
+#define kDeepWriteParamFilename "filename"
+#define kDeepWriteParamFirstFrame "firstFrame"
+#define kDeepWriteParamLastFrame "lastFrame"
+#define kDeepWriteParamWrite "writeFiles"
 #define kDeepConstantParamColor "color"
 #define kDeepConstantParamFront "front"
 #define kDeepConstantParamBack "back"
@@ -464,6 +469,74 @@ private:
     void getPixelTranslation(double time, int* tx, int* ty) const;
 
     KnobDoubleWPtr _translate, _zScale;
+};
+
+/**
+ * @brief Writes the deep data of its input to deep OpenEXR files, when its button is pressed (or triggered by a
+ * script). It is not a writer of the render engine: the frames are written one after the other on the thread
+ * that presses the button. The node passes its input on.
+ **/
+class DeepWrite
+    : public DeepEffect
+{
+public:
+
+    static EffectInstance* BuildEffect(NodePtr n)
+    {
+        return new DeepWrite(n);
+    }
+
+    DeepWrite(NodePtr n)
+        : DeepEffect(n)
+    {
+    }
+
+    virtual std::string getPluginID() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return PLUGINID_NATRON_DEEPWRITE;
+    }
+
+    virtual std::string getPluginLabel() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return "DeepWrite";
+    }
+
+    virtual std::string getPluginDescription() const OVERRIDE FINAL WARN_UNUSED_RETURN;
+    virtual int getNInputs() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return 1;
+    }
+
+    virtual bool isInputOptional(int /*inputNb*/) const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return false;
+    }
+
+    virtual std::string getInputLabel(int /*inputNb*/) const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return "Deep";
+    }
+
+    /// Writes the file of a frame. Throws std::runtime_error (or an exception of OpenEXR) when it cannot.
+    void writeFrame(int frame);
+
+private:
+
+    virtual void initializeKnobs() OVERRIDE FINAL;
+    virtual bool knobChanged(KnobI* k,
+                             ValueChangedReasonEnum reason,
+                             ViewSpec view,
+                             double time,
+                             bool originatedFromMainThread) OVERRIDE FINAL;
+    virtual DeepImageConstPtr renderDeep(const DeepRenderArgs& args) OVERRIDE FINAL;
+    virtual bool isDeepOutputCached() const OVERRIDE FINAL
+    {
+        return false;
+    }
+
+    KnobOutputFileWPtr _filename;
+    KnobIntWPtr _firstFrame, _lastFrame;
+    KnobButtonWPtr _write;
 };
 
 struct DeepReadPrivate;

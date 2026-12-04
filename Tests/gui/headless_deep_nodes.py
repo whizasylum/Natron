@@ -19,7 +19,7 @@
 
 
 """Headless test: the deep nodes (DeepRead, DeepMerge, DeepToImage, DeepFromImage, DeepConstant, DeepCrop, DeepRecolor,
-DeepTransform) on the deep OpenEXR files of
+DeepTransform, DeepWrite) on the deep OpenEXR files of
 Tests/data/deep.
 
 Skipped without the PFM reader and writer of openfx-io (set OFX_PLUGIN_PATH), or without an OpenColorIO
@@ -46,6 +46,7 @@ deep_samples.py (in the directory of the files) computes from the samples:
     recolor, recolor_target, recolor_in_b   DeepRecolor(A, the gradient): alone, with the alpha of the image, and
                   merged with B
     transform, transform_in_a   DeepTransform of B (pixels and depths), alone and merged with A
+    written, written_holdout, written_image   DeepWrite then DeepRead of its files: the same samples
     image_far     the same with Z animated: 15 at frame 1, 100 (behind everything) at frame 2
     reloaded      holdout again, after the project is saved, closed and loaded
 
@@ -69,7 +70,7 @@ TOLERANCE = 1e-6
 def deep_read(app, pattern, first, last):
     node = app.createNode("fr.inria.built-in.DeepRead")
     natronheadless.check(node is not None, "no DeepRead node")
-    node.getParam("filename").set(DATA + "/" + pattern)
+    node.getParam("filename").set(pattern if os.path.isabs(pattern) else DATA + "/" + pattern)
     node.getParam("firstFrame").set(first)
     node.getParam("lastFrame").set(last)
     return node
@@ -334,6 +335,38 @@ def deep_nodes(app):
         moved_in_a.connectInput(1, move)
         render_case(app, ds, out, "transform_in_a", moved_in_a,
                     lambda x, y: ds.flatten(ds.samples_a(x, y, 1) + moved_b(x, y)))
+
+        # DeepWrite: the merge of A and B written and read again, frames 1 and 2 (A changes, B does not)
+        deep_write = app.createNode("fr.inria.built-in.DeepWrite")
+        deep_write.connectInput(0, combine)
+        deep_write.getParam("filename").set(out + "/written.####.exr")
+        deep_write.getParam("firstFrame").set(1)
+        deep_write.getParam("lastFrame").set(2)
+        deep_write.getParam("writeFiles").trigger()
+        for frame in (1, 2):
+            natronheadless.check(os.path.isfile(out + "/written.%04d.exr" % frame), "DeepWrite wrote no frame %d" % frame)
+        written = deep_read(app, out + "/written.####.exr", 1, 2)
+        for frame in (1, 2):
+            render_case(app, ds, out, "written", written,
+                        lambda x, y, f=frame: ds.flatten(ds.samples_a(x, y, f) + ds.samples_b(x, y)), frame)
+        # the samples themselves are the same, not only their sum: held out by B, as the samples of the merge are
+        held_written = app.createNode("fr.inria.built-in.DeepMerge")
+        held_written.connectInput(0, written)
+        held_written.connectInput(1, b)
+        held_written.getParam("operation").set(1)
+        render_case(app, ds, out, "written_holdout", held_written, lambda x, y: ds.flatten(ds.holdout(
+            ds.samples_a(x, y, 1) + ds.samples_b(x, y), ds.samples_b(x, y))))
+        # with an image upstream: asked from the button, not from a render
+        deep_write.disconnectInput(0)
+        natronheadless.check(deep_write.connectInput(0, in_a), "DeepWrite cannot be connected again")
+        z.set(16)       # a depth never rendered: nothing of it is in a cache
+        deep_write.getParam("filename").set(out + "/written_image.####.exr")
+        deep_write.getParam("lastFrame").set(1)
+        deep_write.getParam("writeFiles").trigger()
+        natronheadless.check(os.path.isfile(out + "/written_image.0001.exr"), "DeepWrite wrote no file with an image upstream")
+        written_image = deep_read(app, out + "/written_image.####.exr", 1, 1)
+        render_case(app, ds, out, "written_image", written_image, lambda x, y: image_in_a(x, y, 1, 16.0))
+        z.set(15)
 
         # the errors
         missing = deep_read(app, "no_such_file.####.exr", 1, 1)
