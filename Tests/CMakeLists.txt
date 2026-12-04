@@ -110,6 +110,7 @@ set(Tests_SOURCES
     OpenGLRender_Test.cpp
     OpenGLRenderFailed_Test.cpp
     OpenGLRenderers_Test.cpp
+    OperationCost_Test.cpp
     ParamRandom_Test.cpp
     PluginGrouping_Test.cpp
     PrecompLoad_Test.cpp
@@ -146,7 +147,7 @@ set(Tests_SOURCES
     LibMVTrackRegion_Test.cpp
     Tracker_Test.cpp
     TrackerHeadless_Test.cpp
-    TransformPrefilter_Test.cpp
+    TransformDownscaleFiltering_Test.cpp
     ViewerCache_Test.cpp
     ViewerTexture_Test.cpp
     WriteNodeReadBack_Test.cpp
@@ -254,15 +255,18 @@ set_tests_properties(TestsUninitializedUpscale PROPERTIES TIMEOUT 600
     SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]"
     ENVIRONMENT "MallocScribble=1;MALLOC_PERTURB_=165;NATRON_TESTS_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/tests-cache-uninitialized-upscale")
 
-# The tests of operations that must stay fast (#2215): they count (calls, render args set up, RoD requests) instead
-# of timing, most of them on graphs of two sizes (NatronTest::growsLinearly() in TestUtils.h), so a slow runner can't
-# make them fail. `ctest -L perf` runs only them; Tests runs them too. Its own caches, as TestsUninitializedUpscale.
+# The tests of operations that must stay fast (#2215), on graphs of two sizes (NatronTest::growsLinearly() in
+# TestUtils.h): most of them count (calls, render args set up, RoD requests, names read), which a slow runner can't
+# make fail; the time of the parameter reads (OperationCost.ReadingAParameterIsLinear) is a ratio, which a loaded one
+# could, so it runs only here, alone (RUN_SERIAL): it skips itself unless NATRON_TESTS_TIMED is set, which only this
+# entry sets. `ctest -L perf` runs only them; Tests runs the others too. Its own caches, as
+# TestsUninitializedUpscale.
 # It fails if none of them matches the filter; a renamed test must be renamed here too.
 add_test(NAME TestsPerf COMMAND Tests
-    "--gtest_filter=DeepGraphRender.ConnectingAChainIsLinear:DeepGraphRender.SettingAParameterOnEachNodeOfAChainIsLinear:DeepGraphRender.SettingAParameterThatSetsAnotherIsLinear:FailedRoDRender.FailedInputIsNotAskedOncePerPath:FailedRoDRender.ProjectLoadAsksAFailedInputOnce:ProjectDefaultLayers.DecodedOncePerValue:ProjectDefaultLayers.DecodedOnceAlongAChain:ExpressionDepsRenderArgsTest.SetUpWalksOnlyTheParametersThatReadOthers")
-set_tests_properties(TestsPerf PROPERTIES TIMEOUT 600 LABELS perf
+    "--gtest_filter=DeepGraphRender.ConnectingAChainIsLinear:DeepGraphRender.SettingAParameterOnEachNodeOfAChainIsLinear:DeepGraphRender.SettingAParameterThatSetsAnotherIsLinear:FailedRoDRender.FailedInputIsNotAskedOncePerPath:FailedRoDRender.ProjectLoadAsksAFailedInputOnce:ProjectDefaultLayers.DecodedOncePerValue:ProjectDefaultLayers.DecodedOnceAlongAChain:ExpressionDepsRenderArgsTest.SetUpWalksOnlyTheParametersThatReadOthers:NodeInputs.CycleCheckOfAConnectionAtTheEndOfAChainVisitsNoNode:DeepGraphRender.InstanceChangedAfterANodeTreeIsLinear:DeepGraphRender.SettingAnExpressionOnEachNodeOfAChainIsLinear:OperationCost.*")
+set_tests_properties(TestsPerf PROPERTIES TIMEOUT 600 LABELS perf RUN_SERIAL TRUE
     FAIL_REGULAR_EXPRESSION "Running 0 tests"
-    ENVIRONMENT "NATRON_TESTS_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/tests-cache-perf")
+    ENVIRONMENT "NATRON_TESTS_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/tests-cache-perf;NATRON_TESTS_TIMED=1")
 
 # A minimal OFX plug-in bundle for the tests (OfxTestPlugin/NatronTestPlugin.cpp, read through
 # OfxTestPlugin.h). It is assembled in the build tree, found by the Tests binary through
@@ -382,6 +386,11 @@ if(Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gui/run_renderer_exit_unload_test.py
                 $<TARGET_FILE:NatronRenderer> "${NATRON_TESTS_OFX_PLUGIN_DIR}")
     set_tests_properties(RendererExitUnloadTest PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 660)
+    # --cache-dir: the cache version of the folder is in the folder (written, compared, the caches restored or
+    # cleared), never in the preferences (#2276)
+    add_test(NAME RendererCacheDirTest
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gui/run_cache_dir_test.py $<TARGET_FILE:NatronRenderer>)
+    set_tests_properties(RendererCacheDirTest PROPERTIES TIMEOUT 960)
     # a -t script presses a Write render button, or calls app.render(), with Python render callbacks (#1568)
     add_test(NAME RendererCallbacksTest
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gui/run_renderer_callbacks_test.py $<TARGET_FILE:NatronRenderer>)
@@ -477,7 +486,10 @@ foreach(_natron_gui_test ${NatronGuiTests_SCRIPTS})
     get_filename_component(_natron_gui_test_name "${_natron_gui_test}" NAME_WE)
     string(REGEX REPLACE "^test_" "" _natron_gui_test_name "${_natron_gui_test_name}")
     set(_natron_gui_test_target "gui.${_natron_gui_test_name}")
-    add_test(NAME ${_natron_gui_test_target} COMMAND Natron --test "${_natron_gui_test}")
+    # the caches (images, OFX plug-ins) in the build tree, not in the user's cache directory, with their cache
+    # version (#2276)
+    add_test(NAME ${_natron_gui_test_target} COMMAND Natron --cache-dir "${CMAKE_CURRENT_BINARY_DIR}/gui-tests-cache"
+        --test "${_natron_gui_test}")
     # A test that needs the real focus or mouse calls NatronGuiTest.requireInteractive() (it is skipped
     # unless NATRON_TEST_INTERACTIVE=1) and has the line "# NatronGuiTest: interactive": label gui-interactive.
     file(STRINGS "${_natron_gui_test}" _natron_gui_test_interactive REGEX "^# NatronGuiTest: interactive")
@@ -486,14 +498,30 @@ foreach(_natron_gui_test ${NatronGuiTests_SCRIPTS})
     else()
         set(_natron_gui_test_labels "gui")
     endif()
+    # A test that needs longer than the default 180 s has the line "# NatronGuiTest: timeout <seconds>", with the
+    # reason next to it: the ctest timeout, and Natron's own (NATRON_TEST_TIMEOUT, 120 s by default) 30 s before it.
+    # (reconfigured when the script changes, so that a new timeout line is read)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_natron_gui_test}")
+    file(STRINGS "${_natron_gui_test}" _natron_gui_test_timeout REGEX "^# NatronGuiTest: timeout [0-9]+")
+    set(_natron_gui_test_own_timeout "")
+    if(_natron_gui_test_timeout)
+        string(REGEX REPLACE "^# NatronGuiTest: timeout ([0-9]+).*" "\\1" _natron_gui_test_timeout "${_natron_gui_test_timeout}")
+        if(_natron_gui_test_timeout LESS 60)
+            message(FATAL_ERROR "${_natron_gui_test}: \"# NatronGuiTest: timeout ${_natron_gui_test_timeout}\" is below 60 seconds "
+                "(Natron's own timeout is 30 seconds less)")
+        endif()
+        math(EXPR _natron_gui_test_own_timeout "${_natron_gui_test_timeout} - 30")
+        set(_natron_gui_test_own_timeout ";NATRON_TEST_TIMEOUT=${_natron_gui_test_own_timeout}")
+    else()
+        set(_natron_gui_test_timeout 180)
+    endif()
     set_tests_properties(${_natron_gui_test_target} PROPERTIES
         LABELS "${_natron_gui_test_labels}"
         SKIP_RETURN_CODE 77
-        TIMEOUT 180
+        TIMEOUT ${_natron_gui_test_timeout}
         # one Natron GUI at a time
         RESOURCE_LOCK NatronGui
-        # the caches (images, OFX plug-ins) in the build tree, not in the user's cache directory
-        ENVIRONMENT "NATRON_TESTS_OFX_PLUGIN_BINARY=$<TARGET_FILE:NatronTestPlugin>;NATRON_DISK_CACHE_PATH=${CMAKE_CURRENT_BINARY_DIR}/gui-tests-cache")
+        ENVIRONMENT "NATRON_TESTS_OFX_PLUGIN_BINARY=$<TARGET_FILE:NatronTestPlugin>${_natron_gui_test_own_timeout}")
     # the test plug-ins first, then the user's OFX_PLUGIN_PATH (e.g. openfx-misc for the Transform test)
     if(NOT CMAKE_VERSION VERSION_LESS 3.22)
         set_property(TEST ${_natron_gui_test_target} PROPERTY ENVIRONMENT_MODIFICATION
@@ -519,25 +547,28 @@ endif()
 # script, which exits with 0 (pass), 77 (skipped, e.g. without a plug-in that the test needs) or 1 (fail). The
 # docstring of each script says what it checks. ctest test headless.<name> (label "headless") runs
 # headless_<name>.py, with the caches (images, OFX plug-ins) in the build tree, not in the user's cache
-# directory (#1569). --no-settings: the Natron settings are neither restored from the user's preferences nor
-# saved in them (a test that adds a PyPlug path, run by an old Natron, saved it, #1271). The cache-version key is
-# still read and written there.
+# directory (#1569), given with --cache-dir so that their cache version is kept there, not in the user's preferences
+# (#2276). --no-settings: the Natron settings are neither restored from the user's preferences nor saved in them (a
+# test that adds a PyPlug path, run by an old Natron, saved it, #1271).
 file(GLOB NatronHeadlessTests_SCRIPTS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/gui/headless_*.py")
 foreach(_natron_headless_test ${NatronHeadlessTests_SCRIPTS})
     get_filename_component(_natron_headless_test_name "${_natron_headless_test}" NAME_WE)
     string(REGEX REPLACE "^headless_" "" _natron_headless_test_name "${_natron_headless_test_name}")
     set(_natron_headless_test_target "headless.${_natron_headless_test_name}")
-    add_test(NAME ${_natron_headless_test_target} COMMAND NatronRenderer --no-settings -t "${_natron_headless_test}")
+    add_test(NAME ${_natron_headless_test_target} COMMAND NatronRenderer --no-settings
+        --cache-dir "${CMAKE_CURRENT_BINARY_DIR}/headless-tests-cache/${_natron_headless_test_name}"
+        -t "${_natron_headless_test}")
     set_tests_properties(${_natron_headless_test_target} PROPERTIES
         LABELS headless
         SKIP_RETURN_CODE 77
-        TIMEOUT 120
-        ENVIRONMENT "NATRON_DISK_CACHE_PATH=${CMAKE_CURRENT_BINARY_DIR}/headless-tests-cache/${_natron_headless_test_name}")
+        TIMEOUT 120)
 endforeach()
 # thousands of nodes; several renders
 set_tests_properties(headless.node_naming headless.layer_passthrough headless.writer_pass_through
     headless.read_special_paths PROPERTIES
     TIMEOUT 300)
+# timed (the last quarter of the chain against the first one): run alone, as TestsPerf
+set_tests_properties(headless.node_creation_linear PROPERTIES RUN_SERIAL TRUE LABELS "headless;perf")
 # the PyPlugs of the tests
 set_property(TEST headless.pyplug_rebound_app headless.unsaved_project_path APPEND PROPERTY ENVIRONMENT
     "NATRON_PLUGIN_PATH=${CMAKE_CURRENT_SOURCE_DIR}/data/pyplugs;PYTHONDONTWRITEBYTECODE=1")

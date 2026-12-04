@@ -34,7 +34,9 @@
 #include "Engine/AppInstance.h"
 #include "Engine/Bezier.h"
 #include "Engine/BezierCP.h"
+#include "Engine/AppManager.h"
 #include "Engine/EffectInstance.h"
+#include "Engine/KnobSerialization.h"
 #include "Engine/KnobTypes.h"
 #include "Engine/PyNode.h"
 #include "Engine/Node.h"
@@ -45,6 +47,19 @@
 
 NATRON_NAMESPACE_ENTER
 NATRON_PYTHON_NAMESPACE_ENTER
+
+// The items of a deleted Roto node can't be used (see raiseIfNodeDeleted())
+static bool
+raiseIfContextDeleted(const RotoContextPtr& context)
+{
+    return context && raiseIfNodeDeleted( context->getNode().get() );
+}
+
+static bool
+raiseIfItemDeleted(const RotoItemPtr& item)
+{
+    return item && raiseIfContextDeleted( item->getContext() );
+}
 
 ItemBase::ItemBase(const RotoItemPtr& item)
     : _item(item)
@@ -58,60 +73,86 @@ ItemBase::~ItemBase()
 void
 ItemBase::setLabel(const QString & name)
 {
+    if ( raiseIfItemDeleted(_item) ) {
+        return;
+    }
     _item->setLabel( name.toStdString() );
 }
 
 QString
 ItemBase::getLabel() const
 {
+    // identity: answers for the items of a deleted node too, as Effect.getScriptName() does
     return QString::fromUtf8( _item->getLabel().c_str() );
 }
 
 bool
 ItemBase::setScriptName(const QString& name)
 {
+    if ( raiseIfItemDeleted(_item) ) {
+        return {};
+    }
     return _item->setScriptName( name.toStdString() );
 }
 
 QString
 ItemBase::getScriptName() const
 {
+    // identity: answers for the items of a deleted node too, as Effect.getScriptName() does
     return QString::fromUtf8( _item->getScriptName().c_str() );
 }
 
 void
 ItemBase::setLocked(bool locked)
 {
+    if ( raiseIfItemDeleted(_item) ) {
+        return;
+    }
     _item->setLocked(locked, true, RotoItem::eSelectionReasonOther);
 }
 
 bool
 ItemBase::getLocked() const
 {
+    if ( raiseIfItemDeleted(_item) ) {
+        return {};
+    }
     return _item->getLocked();
 }
 
 bool
 ItemBase::getLockedRecursive() const
 {
+    if ( raiseIfItemDeleted(_item) ) {
+        return {};
+    }
     return _item->isLockedRecursive();
 }
 
 void
 ItemBase::setVisible(bool activated)
 {
+    if ( raiseIfItemDeleted(_item) ) {
+        return;
+    }
     _item->setGloballyActivated(activated, true);
 }
 
 bool
 ItemBase::getVisible() const
 {
+    if ( raiseIfItemDeleted(_item) ) {
+        return {};
+    }
     return _item->isGloballyActivated();
 }
 
 Layer*
 ItemBase::getParentLayer() const
 {
+    if ( raiseIfItemDeleted(_item) ) {
+        return {};
+    }
     RotoLayerPtr layer =  _item->getParentLayer();
 
     if (layer) {
@@ -124,6 +165,9 @@ ItemBase::getParentLayer() const
 Param*
 ItemBase::getParam(const QString& name) const
 {
+    if ( raiseIfItemDeleted(_item) ) {
+        return {};
+    }
     RotoDrawableItem* drawable = dynamic_cast<RotoDrawableItem*>( _item.get() );
 
     if (!drawable) {
@@ -131,7 +175,14 @@ ItemBase::getParam(const QString& name) const
     }
     KnobIPtr knob = drawable->getKnobByName( name.toStdString() );
     if (!knob) {
-        return 0;
+        // A Boolean that a Choice replaced, set by a Python project or PyPlug (see Effect::getParam())
+        RotoContextPtr context = drawable->getContext();
+        NodePtr node = context ? context->getNode() : NodePtr();
+        const char* choiceName = ( node && node->getApp()->isCreatingPythonGroup() ) ? filterKnobBooleanReplacedByChoiceCompat( name.toStdString() ) : nullptr;
+        knob = choiceName ? drawable->getKnobByName(choiceName) : KnobIPtr();
+        if ( !std::dynamic_pointer_cast<KnobChoice>(knob) ) {
+            return 0;
+        }
     }
     Param* ret = Effect::createParamWrapperForKnob(knob);
 
@@ -180,6 +231,9 @@ addItemToLayer(const RotoLayerPtr& layer,
 void
 Layer::addItem(ItemBase* item)
 {
+    if ( raiseIfItemDeleted(_layer) ) {
+        return;
+    }
     addItemToLayer(_layer, item, -1);
 }
 
@@ -187,12 +241,18 @@ void
 Layer::insertItem(int pos,
                   ItemBase* item)
 {
+    if ( raiseIfItemDeleted(_layer) ) {
+        return;
+    }
     addItemToLayer(_layer, item, pos);
 }
 
 void
 Layer::removeItem(ItemBase* item)
 {
+    if ( raiseIfItemDeleted(_layer) ) {
+        return;
+    }
     // item is NULL if Python passed None
     RotoItemPtr internalItem = item ? item->getInternalItem() : RotoItemPtr();
 
@@ -210,6 +270,9 @@ Layer::removeItem(ItemBase* item)
 std::list<ItemBase*>
 Layer::getChildren() const
 {
+    if ( raiseIfItemDeleted(_layer) ) {
+        return {};
+    }
     std::list<ItemBase*> ret;
     std::list<RotoItemPtr> items = _layer->getItems_mt_safe();
 
@@ -233,6 +296,9 @@ BezierCurve::~BezierCurve()
 void
 BezierCurve::setCurveFinished(bool finished)
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return;
+    }
     _bezier->setCurveFinished(finished);
     _bezier->getContext()->emitRefreshViewerOverlays();
     _bezier->getContext()->evaluateChange();
@@ -241,6 +307,9 @@ BezierCurve::setCurveFinished(bool finished)
 bool
 BezierCurve::isCurveFinished() const
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return {};
+    }
     return _bezier->isCurveFinished();
 }
 
@@ -248,6 +317,9 @@ void
 BezierCurve::addControlPoint(double x,
                              double y)
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return;
+    }
     const std::list<BezierCPPtr>& cps = _bezier->getControlPoints();
     double keyframeTime;
 
@@ -263,12 +335,18 @@ void
 BezierCurve::addControlPointOnSegment(int index,
                                       double t)
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return;
+    }
     _bezier->addControlPointAfterIndex(index, t);
 }
 
 void
 BezierCurve::removeControlPointByIndex(int index)
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return;
+    }
     _bezier->removeControlPointByIndex(index);
 }
 
@@ -278,6 +356,9 @@ BezierCurve::movePointByIndex(int index,
                               double dx,
                               double dy)
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return;
+    }
     _bezier->movePointByIndex(index, time, dx, dy);
 }
 
@@ -287,6 +368,9 @@ BezierCurve::moveFeatherByIndex(int index,
                                 double dx,
                                 double dy)
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return;
+    }
     _bezier->moveFeatherByIndex(index, time, dx, dy);
 }
 
@@ -296,6 +380,9 @@ BezierCurve::moveLeftBezierPoint(int index,
                                  double dx,
                                  double dy)
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return;
+    }
     _bezier->moveLeftBezierPoint(index, time, dx, dy);
 }
 
@@ -305,6 +392,9 @@ BezierCurve::moveRightBezierPoint(int index,
                                   double dx,
                                   double dy)
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return;
+    }
     _bezier->moveRightBezierPoint(index, time, dx, dy);
 }
 
@@ -318,6 +408,9 @@ BezierCurve::setPointAtIndex(int index,
                              double rx,
                              double ry)
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return;
+    }
     _bezier->setPointAtIndex(false, index, time, x, y, lx, ly, rx, ry);
 }
 
@@ -331,18 +424,27 @@ BezierCurve::setFeatherPointAtIndex(int index,
                                     double rx,
                                     double ry)
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return;
+    }
     _bezier->setPointAtIndex(true, index, time, x, y, lx, ly, rx, ry);
 }
 
 int
 BezierCurve::getNumControlPoints() const
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return {};
+    }
     return _bezier->getControlPointsCount();
 }
 
 void
 BezierCurve::getKeyframes(std::list<double>* keys) const
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return;
+    }
     std::set<double> keyframes;
 
     _bezier->getKeyframeTimes(&keyframes);
@@ -355,6 +457,9 @@ bool
 BezierCurve::setKeyframeInterpolation(double time,
                                       KeyframeTypeEnum interpolation)
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return {};
+    }
     // as the Curve Editor (Bezier::setKeyFrameInterpolation(), which takes an index and only sets the internal
     // curves), also on the GUI curves, which the Curve Editor and getKeyframes() read
     const std::list<BezierCPPtr> cps = _bezier->getControlPoints_mt_safe();
@@ -381,6 +486,9 @@ BezierCurve::setKeyframeInterpolation(double time,
 KeyframeTypeEnum
 BezierCurve::getKeyframeInterpolation(double time) const
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return {};
+    }
     const std::list<BezierCPPtr> cps = _bezier->getControlPoints_mt_safe();
 
     if ( cps.empty() ) {
@@ -409,6 +517,9 @@ BezierCurve::getControlPointPosition(int index,
                                      double *rx,
                                      double *ry) const
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return;
+    }
     BezierCPPtr cp = _bezier->getControlPointAtIndex(index);
 
     cp->getPositionAtTime(true, time, ViewIdx(0), x, y);
@@ -426,6 +537,9 @@ BezierCurve::getFeatherPointPosition(int index,
                                      double *rx,
                                      double *ry) const
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return;
+    }
     BezierCPPtr cp = _bezier->getFeatherPointAtIndex(index);
 
     cp->getPositionAtTime(true, time, ViewIdx(0), x, y);
@@ -437,12 +551,18 @@ void
 BezierCurve::setActivated(double time,
                           bool activated)
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return;
+    }
     _bezier->setActivated(activated, time);
 }
 
 bool
 BezierCurve::getIsActivated(double time)
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return {};
+    }
     return _bezier->isActivated(time);
 }
 
@@ -450,18 +570,27 @@ void
 BezierCurve::setOpacity(double opacity,
                         double time)
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return;
+    }
     _bezier->setOpacity(opacity, time);
 }
 
 double
 BezierCurve::getOpacity(double time) const
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return {};
+    }
     return _bezier->getOpacity(time);
 }
 
 ColorTuple
 BezierCurve::getOverlayColor() const
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return {};
+    }
     ColorTuple c;
     double color[4];
 
@@ -479,6 +608,9 @@ BezierCurve::setOverlayColor(double r,
                              double g,
                              double b)
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return;
+    }
     double color[4];
 
     color[0] = r;
@@ -491,6 +623,9 @@ BezierCurve::setOverlayColor(double r,
 double
 BezierCurve::getFeatherDistance(double time) const
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return {};
+    }
     return _bezier->getFeatherDistance(time);
 }
 
@@ -498,12 +633,18 @@ void
 BezierCurve::setFeatherDistance(double dist,
                                 double time)
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return;
+    }
     _bezier->setFeatherDistance(dist, time);
 }
 
 double
 BezierCurve::getFeatherFallOff(double time) const
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return {};
+    }
     return _bezier->getFeatherFallOff(time);
 }
 
@@ -511,12 +652,18 @@ void
 BezierCurve::setFeatherFallOff(double falloff,
                                double time)
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return;
+    }
     _bezier->setFeatherFallOff(falloff, time);
 }
 
 ColorTuple
 BezierCurve::getColor(double time)
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return {};
+    }
     ColorTuple c;
     double color[3];
 
@@ -535,24 +682,36 @@ BezierCurve::setColor(double time,
                       double g,
                       double b)
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return;
+    }
     _bezier->setColor(time, r, g, b);
 }
 
 void
 BezierCurve::setCompositingOperator(MergingFunctionEnum op)
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return;
+    }
     _bezier->setCompositingOperator( (int)op );
 }
 
 MergingFunctionEnum
 BezierCurve::getCompositingOperator() const
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return {};
+    }
     return (MergingFunctionEnum)_bezier->getCompositingOperator();
 }
 
 BooleanParam*
 BezierCurve::getActivatedParam() const
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return {};
+    }
     KnobBoolPtr ret = _bezier->getActivatedKnob();
 
     if (ret) {
@@ -565,6 +724,9 @@ BezierCurve::getActivatedParam() const
 DoubleParam*
 BezierCurve::getOpacityParam() const
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return {};
+    }
     KnobDoublePtr ret = _bezier->getOpacityKnob();
 
     if (ret) {
@@ -577,6 +739,9 @@ BezierCurve::getOpacityParam() const
 DoubleParam*
 BezierCurve::getFeatherDistanceParam() const
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return {};
+    }
     KnobDoublePtr ret = _bezier->getFeatherKnob();
 
     if (ret) {
@@ -589,6 +754,9 @@ BezierCurve::getFeatherDistanceParam() const
 DoubleParam*
 BezierCurve::getFeatherFallOffParam() const
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return {};
+    }
     KnobDoublePtr ret = _bezier->getFeatherFallOffKnob();
 
     if (ret) {
@@ -601,6 +769,9 @@ BezierCurve::getFeatherFallOffParam() const
 ColorParam*
 BezierCurve::getColorParam() const
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return {};
+    }
     KnobColorPtr ret = _bezier->getColorKnob();
 
     if (ret) {
@@ -613,6 +784,9 @@ BezierCurve::getColorParam() const
 ChoiceParam*
 BezierCurve::getCompositingOperatorParam() const
 {
+    if ( raiseIfItemDeleted(_bezier) ) {
+        return {};
+    }
     KnobChoicePtr ret = _bezier->getOperatorKnob();
 
     if (ret) {
@@ -635,12 +809,18 @@ StrokeItem::~StrokeItem()
 RotoStrokeType
 StrokeItem::getBrushType() const
 {
+    if ( raiseIfItemDeleted(_stroke) ) {
+        return {};
+    }
     return _stroke->getBrushType();
 }
 
 int
 StrokeItem::getNumStrokes() const
 {
+    if ( raiseIfItemDeleted(_stroke) ) {
+        return {};
+    }
     return (int)_stroke->getStrokesPoints().size();
 }
 
@@ -648,6 +828,9 @@ void
 StrokeItem::getPoints(int index,
                       std::list<std::vector<double> >* points) const
 {
+    if ( raiseIfItemDeleted(_stroke) ) {
+        return;
+    }
     const std::vector<std::vector<RotoPoint> > strokes = _stroke->getStrokesPoints();
 
     if ( (index < 0) || ( index >= (int)strokes.size() ) ) {
@@ -662,6 +845,9 @@ StrokeItem::getPoints(int index,
 bool
 StrokeItem::addStroke(const std::list<std::vector<double> >& points)
 {
+    if ( raiseIfItemDeleted(_stroke) ) {
+        return {};
+    }
     std::vector<RotoPoint> rotoPoints;
 
     for (std::list<std::vector<double> >::const_iterator it = points.begin(); it != points.end(); ++it) {
@@ -694,6 +880,9 @@ Roto::~Roto()
 Layer*
 Roto::getBaseLayer() const
 {
+    if ( raiseIfContextDeleted(_ctx) ) {
+        return {};
+    }
     const std::list<RotoLayerPtr>& layers = _ctx->getLayers();
 
     if ( !layers.empty() ) {
@@ -729,12 +918,18 @@ createItemWrapper(const RotoItemPtr& item)
 ItemBase*
 Roto::getItemByName(const QString& name) const
 {
+    if ( raiseIfContextDeleted(_ctx) ) {
+        return {};
+    }
     return createItemWrapper( _ctx->getItemByName( name.toStdString() ) );
 }
 
 std::list<ItemBase*>
 Roto::getSelectedItems() const
 {
+    if ( raiseIfContextDeleted(_ctx) ) {
+        return {};
+    }
     std::list<ItemBase*> ret;
     // A copy of the selection, which getSelectedItems() returns by reference
     const std::list<RotoItemPtr> items = _ctx->getSelectedItems();
@@ -752,6 +947,9 @@ Roto::getSelectedItems() const
 Layer*
 Roto::createLayer()
 {
+    if ( raiseIfContextDeleted(_ctx) ) {
+        return {};
+    }
     RotoLayerPtr  layer = _ctx->addLayer();
 
     if (layer) {
@@ -853,6 +1051,9 @@ Roto::createBezier(double x,
                    double y,
                    double time)
 {
+    if ( raiseIfContextDeleted(_ctx) ) {
+        return {};
+    }
     return newShape<BezierCurve>( _ctx, [&] { return _ctx->makeBezier(x, y, kRotoBezierBaseName, time, false); } );
 }
 
@@ -863,6 +1064,9 @@ Roto::createEllipse(double x,
                     bool fromCenter,
                     double time)
 {
+    if ( raiseIfContextDeleted(_ctx) ) {
+        return {};
+    }
     return newShape<BezierCurve>( _ctx, [&] { return _ctx->makeEllipse(x, y, diameter, fromCenter, time); } );
 }
 
@@ -872,6 +1076,9 @@ Roto::createRectangle(double x,
                       double size,
                       double time)
 {
+    if ( raiseIfContextDeleted(_ctx) ) {
+        return {};
+    }
     return newShape<BezierCurve>( _ctx, [&] { return _ctx->makeSquare(x, y, size, time); } );
 }
 
@@ -906,6 +1113,9 @@ strokeBaseName(RotoStrokeType type)
 StrokeItem*
 Roto::createStroke(RotoStrokeType type)
 {
+    if ( raiseIfContextDeleted(_ctx) ) {
+        return {};
+    }
     return newShape<StrokeItem>( _ctx, [&] { return _ctx->makeStroke(type, strokeBaseName(type), true); } );
 }
 

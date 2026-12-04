@@ -553,6 +553,31 @@ public:
     const QString& getDiskCacheLocation() const;
 
     /**
+     * @brief The folder of the disk caches: the --cache-dir option if it is given (loadFromArgs() fails if its folder
+     * can't be created), else the first of the NATRON_DISK_CACHE_PATH environment variable and the "Disk cache path"
+     * preference that is not empty and exists or can be created, else defaultLocation (#1265, #2276).
+     **/
+    static QString chooseDiskCacheLocation(const QString& cacheDirOption, const QString& environmentVariable,
+                                           const QString& preference, const QString& defaultLocation);
+
+    /**
+     * @brief True if the disk caches are in the default folder, whose cache version is in the preferences (shared
+     * with the installed Natron versions); the other folders keep theirs in a file (see exchangeCacheVersionInFolder()).
+     **/
+    bool isDefaultDiskCacheLocation() const;
+
+    /// True if a and b are the same folder, also through a symbolic link or with another case where the file system
+    /// ignores it
+    static bool isSameFolder(const QString& a, const QString& b);
+
+    /**
+     * @brief Returns the cache version recorded in the file kNatronCacheVersionFileName of folder, and records
+     * NATRON_CACHE_VERSION there (#2276). Without the file, NATRON_CACHE_VERSION (the caches are kept: each restore
+     * file has its version); with an unreadable one, 0.
+     **/
+    static int exchangeCacheVersionInFolder(const QString& folder);
+
+    /**
      * @brief Returns true if another Natron process (Natron, NatronRenderer, a background render...) uses the disk caches
      * in the same location. The cache files that are not known to this process must then not be deleted.
      **/
@@ -945,6 +970,16 @@ std::string makeNameScriptFriendlyWithDots(const std::string& str);
 std::string makeNameScriptFriendly(const std::string& str);
 
 bool isKeyword(const std::string& str);
+
+/**
+ * @brief The objects of the Python API (Effect, Param, ItemBase, Track...) refuse every use once their node is deleted
+ * (Node::isDeleted(): kept only for undo): this sets RuntimeError("Node <name> was deleted") and returns true if node is
+ * deleted, or if it is null and nullIsDestroyed (the Effect of a destroyed node). The caller returns a dummy value,
+ * which the binding drops, as for a deleted parameter (see knobOrRaise() in PyParameter.cpp). The node of a running
+ * callback (Node::CallbackUsesNode_RAII: its beforeNodeRemoval callback), or the deleted Group being removed that
+ * contains it, and every node inside it, are not checked, so that the callback can read them. The GIL must be held.
+ **/
+bool raiseIfNodeDeleted(const Node* node, bool nullIsDestroyed = false);
 
 bool getGroupInfos(const std::string& modulePath,
                    const std::string& pythonModule,

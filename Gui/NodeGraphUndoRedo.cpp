@@ -74,6 +74,8 @@ MoveMultipleNodesCommand::MoveMultipleNodesCommand(const NodesGuiList & nodes,
     , _dy(dy)
 {
     assert( !nodes.empty() );
+    // the text of Edit > Undo and of App.getUndoHistory() from the push on, not from the first undo
+    setText( tr("Move node(s)") );
 }
 
 void
@@ -84,7 +86,6 @@ MoveMultipleNodesCommand::move(double dx,
         QPointF pos = (*it)->getPos_mt_safe();
         (*it)->setPosition(pos.x() + dx, pos.y() + dy);
     }
-    setText( tr("Move node(s)") );
 }
 
 void
@@ -114,6 +115,7 @@ AddMultipleNodesCommand::AddMultipleNodesCommand(NodeGraph* graph,
     for (std::list<NodeGuiPtr> ::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
         _nodes.push_back(*it);
     }
+    setText( tr("Add node(s)") );
 }
 
 AddMultipleNodesCommand::AddMultipleNodesCommand(NodeGraph* graph,
@@ -126,6 +128,7 @@ AddMultipleNodesCommand::AddMultipleNodesCommand(NodeGraph* graph,
     , _isUndone(false)
 {
     _nodes.push_back(node);
+    setText( tr("Add node") );
 }
 
 AddMultipleNodesCommand::~AddMultipleNodesCommand()
@@ -138,12 +141,13 @@ AddMultipleNodesCommand::~AddMultipleNodesCommand()
             }
         }
     }
-    setText( tr("Add node") );
 }
 
 void
 AddMultipleNodesCommand::undo()
 {
+    // connects and disconnects nodes that are deleted (kept for undo) at that time
+    const Node::DeletedNodeChangesAllowed_RAII restoring;
     _isUndone = true;
     std::list<ViewerInstance*> viewersToRefresh;
 
@@ -177,6 +181,8 @@ AddMultipleNodesCommand::undo()
 void
 AddMultipleNodesCommand::redo()
 {
+    // connects and disconnects nodes that are deleted (kept for undo) at that time
+    const Node::DeletedNodeChangesAllowed_RAII restoring;
     _isUndone = false;
     std::list<ViewerInstance*> viewersToRefresh;
     std::list<NodeGuiPtr> nodes;
@@ -270,6 +276,8 @@ RemoveMultipleNodesCommand::~RemoveMultipleNodesCommand()
 void
 RemoveMultipleNodesCommand::undo()
 {
+    // connects and disconnects nodes that are deleted (kept for undo) at that time
+    const Node::DeletedNodeChangesAllowed_RAII restoring;
     std::list<ViewerInstance*> viewersToRefresh;
     std::list<SequenceTime> allKeysToAdd;
     std::list<NodeToRemove>::iterator next = _nodes.begin();
@@ -321,6 +329,8 @@ RemoveMultipleNodesCommand::undo()
 void
 RemoveMultipleNodesCommand::redo()
 {
+    // connects and disconnects nodes that are deleted (kept for undo) at that time
+    const Node::DeletedNodeChangesAllowed_RAII restoring;
     _isRedone = true;
 
     std::list<ViewerInstance*> viewersToRefresh;
@@ -1374,6 +1384,8 @@ ExtractNodeUndoRedoCommand::~ExtractNodeUndoRedoCommand()
 void
 ExtractNodeUndoRedoCommand::undo()
 {
+    // connects and disconnects nodes that are deleted (kept for undo) at that time
+    const Node::DeletedNodeChangesAllowed_RAII restoring;
     std::set<ViewerInstance* > viewers;
 
     for (std::list<ExtractedTree>::iterator it = _trees.begin(); it != _trees.end(); ++it) {
@@ -1431,6 +1443,8 @@ ExtractNodeUndoRedoCommand::undo()
 void
 ExtractNodeUndoRedoCommand::redo()
 {
+    // connects and disconnects nodes that are deleted (kept for undo) at that time
+    const Node::DeletedNodeChangesAllowed_RAII restoring;
     std::set<ViewerInstance* > viewers;
 
     for (std::list<ExtractedTree>::iterator it = _trees.begin(); it != _trees.end(); ++it) {
@@ -1538,6 +1552,8 @@ GroupFromSelectionCommand::~GroupFromSelectionCommand()
 void
 GroupFromSelectionCommand::undo()
 {
+    // connects and disconnects nodes that are deleted (kept for undo) at that time
+    const Node::DeletedNodeChangesAllowed_RAII restoring;
     std::list<NodeGuiPtr> nodesToSelect;
 
     for (OutputLinks::iterator it = _outputLinks.begin(); it != _outputLinks.end(); ++it) {
@@ -1585,6 +1601,8 @@ GroupFromSelectionCommand::undo()
 void
 GroupFromSelectionCommand::redo()
 {
+    // connects and disconnects nodes that are deleted (kept for undo) at that time
+    const Node::DeletedNodeChangesAllowed_RAII restoring;
     // The group position will be at the centroid of all selected nodes
     QPointF groupPosition;
 
@@ -2090,6 +2108,8 @@ InlineGroupCommand::~InlineGroupCommand()
 void
 InlineGroupCommand::undo()
 {
+    // connects and disconnects nodes that are deleted (kept for undo) at that time
+    const Node::DeletedNodeChangesAllowed_RAII restoring;
     std::set<ViewerInstance*> viewers;
     std::list<NodeGuiPtr> nodesToSelect;
 
@@ -2125,6 +2145,8 @@ InlineGroupCommand::undo()
 void
 InlineGroupCommand::redo()
 {
+    // connects and disconnects nodes that are deleted (kept for undo) at that time
+    const Node::DeletedNodeChangesAllowed_RAII restoring;
     std::set<ViewerInstance*> viewers;
     std::list<NodeGuiPtr> nodesToSelect;
 

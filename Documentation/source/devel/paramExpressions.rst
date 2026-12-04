@@ -39,6 +39,13 @@ You would then access a parameter of Blur1 also by its script-name::
 In fact this is exactly like referencing :ref:`auto-declared<autoVar>` nodes via the *Script Editor*
 except that the *app* prefix was removed for nodes in the scope.
 
+A node of the scope is declared by its bare script-name when the expression names it: when its
+script-name is a word of the expression, in its code or in a string (as in ``eval("Blur1")``). An
+expression that uses ``eval``, ``exec``, ``compile``, ``locals``, ``vars``, ``dir`` or ``globals``
+gets every node of the scope, since it may build a name while it runs. Any expression can also
+reach a node through its group, for instance ``thisGroup.Blur1`` or
+``getattr(thisGroup, "Blur" + str(index))``.
+
 See :ref:`this section<nodeScriptName>` to learn how to determine the *script-name* of a node.
 
 See :ref:`this section<paramScriptName>` to learn how to determine the *script-name* of a parameter.
@@ -225,12 +232,14 @@ Natron can also link parameters without an expression:
 - **Ctrl+drag** (**Cmd+drag** on macOS) a parameter onto another parameter of the same type
   creates a *hard link*: the target parameter takes the value of the source.
 - **Ctrl+Shift+drag** (**Cmd+Shift+drag** on macOS) writes an expression for you on the target,
-  of the form ``app1.Node1.param.getValue() * curve(frame,0)`` when the source node is in the main
-  node graph, or ``thisGroup.Node1.param.getValue() * curve(frame,0)`` when it is inside a group
-  (the dimension passed to ``curve`` is the target dimension, or ``dimension`` when all dimensions
-  are linked). When both nodes are in the main node graph, remove the ``app1.`` prefix
-  (``Node1.param.getValue() * curve(frame,0)``), so that the expression keeps working when the
-  project is opened as another instance (see the warning above).
+  of the form ``Node1.param.getValue() * curve(frame,0)`` (the dimension passed to ``curve`` is the
+  target dimension, or ``dimension`` when all dimensions are linked). The source node gets the shortest
+  name that the scope of the target resolves: ``thisNode`` when both parameters are of the same node,
+  ``thisGroup`` when the source is the group that contains the target (``thisGroup.param``), its path
+  from the group of the target when the source is in that group or in a group inside it
+  (``Node1.param``, ``Group1.Node1.param``), and its path with the *app1* prefix only for a node outside
+  the scope, e.g. a top-level node from a parameter inside a group (``app1.Node1.param``), which breaks
+  when the project is opened as another instance (see the warning above).
 - Right-click a parameter, choose :menuselection:`Copy --> Copy Link`, then right-click the target and choose
   :guilabel:`Paste Link`.
 - From Python, use :func:`slaveTo(otherParam,thisDimension,otherDimension)<NatronEngine.Param.slaveTo>`

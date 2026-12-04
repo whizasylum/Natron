@@ -31,7 +31,9 @@
 #include <cassert>
 #include <stdexcept>
 #include <sstream> // stringstream
+#include <atomic>
 #include <cctype> // isspace
+#include <set>
 #include <cstring> // memcpy
 #include <iostream>
 
@@ -648,7 +650,7 @@ struct KnobHelperPrivate
 
     void parseListenersFromExpression(int dimension);
 
-    std::string declarePythonVariables(bool addTab, int dimension);
+    std::string declarePythonVariables(bool addTab, int dimension, const std::string& expression);
 
     bool shouldUseGuiCurve() const
     {
@@ -2415,23 +2417,43 @@ parseTokenFrom(int fromDim,
         throw std::invalid_argument("Invalid expr");
     }
 
-    //Find the start of the symbol
+    // Find the start of the symbol: back to an operator, a space, a comma or an opening parenthesis, bracket or brace
+    // that are not inside the parentheses, brackets or braces of the symbol itself, e.g.
+    // getattr(thisGroup, "Blur" + str(n)).size, which stopped at the space and the "+" inside them, so that the script
+    // that registers the dependencies was invalid. A string literal is skipped whole: the characters inside it are
+    // not counted.
     int i = (int)*tokenStart - 2;
-    int nClosingParenthesisMet = 0;
+    int depth = 0; // the parentheses, brackets and braces closed, from the end of the symbol
     while (i >= 0) {
-        if (str[i] == ')') {
-            ++nClosingParenthesisMet;
-        }
-        if ( std::isspace(str[i]) ||
-             ( str[i] == '=') ||
-             ( str[i] == '\n') ||
-             ( str[i] == '\t') ||
-             ( str[i] == '+') ||
-             ( str[i] == '-') ||
-             ( str[i] == '*') ||
-             ( str[i] == '/') ||
-             ( str[i] == '%') ||
-             ( ( str[i] == '(') && !nClosingParenthesisMet ) ) {
+        const char c = str[i];
+        if ( (c == '"') || (c == '\'') ) {
+            // back to the opening quote: a quote that an odd number of backslashes precede is escaped ("a\\" ends
+            // with an escaped backslash, not an escaped quote). The same in a raw string (r"..."), as Python reads
+            // it: "even in a raw literal, quotes can be escaped with a backslash, but the backslash remains in the
+            // result" (The Python Language Reference, String and Bytes literals), so r"a\" is not a string.
+            const auto isEscaped = [&str](int pos) {
+                int backslashes = 0;
+                for (int k = pos - 1; (k >= 0) && (str[k] == '\\'); --k) {
+                    ++backslashes;
+                }
+
+                return (backslashes % 2) == 1;
+            };
+            --i;
+            while ( (i >= 0) && !( (str[i] == c) && !isEscaped(i) ) ) {
+                --i;
+            }
+            if (i < 0) {
+                break; // no opening quote: the symbol starts at the start
+            }
+        } else if ( (c == ')') || (c == ']') || (c == '}') ) {
+            ++depth;
+        } else if ( (c == '(') || (c == '[') || (c == '{') ) {
+            if (depth == 0) {
+                break;
+            }
+            --depth;
+        } else if ( (depth == 0) && ( std::isspace( (unsigned char)c ) || std::strchr("=+-*/%,<>!&|^~:;", c) ) ) {
             break;
         }
         --i;
@@ -2472,9 +2494,22 @@ extractAllOcurrences(const std::string& str,
     return true;
 }
 
+namespace {
+// the nodes declared in the scopes of the expressions (see KnobHelper::getExpressionScopeNodesCount())
+std::atomic<unsigned long long> gExpressionScopeNodes(0);
+}
+
+// static
+unsigned long long
+KnobHelper::getExpressionScopeNodesCount()
+{
+    return gExpressionScopeNodes.load(std::memory_order_relaxed);
+}
+
 std::string
 KnobHelperPrivate::declarePythonVariables(bool addTab,
-                                          int dim)
+                                          int dim,
+                                          const std::string& expression)
 {
     if (!holder) {
         throw std::runtime_error("This parameter cannot have an expression");
@@ -2504,7 +2539,12 @@ KnobHelperPrivate::declarePythonVariables(bool addTab,
     //Define all nodes reachable through expressions in the scope
 
 
-    //Define all nodes in the same group reachable by their bare script-name
+    // Define the nodes of the same group that the expression names by their bare script-name: each word of the
+    // expression (an identifier, or a word in a string, as for eval("Blur1")) that is the name of a node, and its own
+    // node. Declaring every node of the group made each evaluation of an expression, and its compilation, linear in
+    // the number of nodes, so that loading a project with an expression on each node was quadratic (#2215). An
+    // expression that may name a node only at run time (eval(), exec(), compile(), locals(), vars(), dir(),
+    // globals()) still gets every node of the group, as before.
     std::string collectionScriptName;
     if (isParentGrp) {
         collectionScriptName = isParentGrp->getNode()->getFullyQualifiedName();
@@ -2512,7 +2552,47 @@ KnobHelperPrivate::declarePythonVariables(bool addTab,
         collectionScriptName = appID;
     }
     if (collection) {
-        NodesList siblings = collection->getNodes();
+        // the characters of a word: ASCII letters and digits, '_', and the bytes of the non-ASCII characters (UTF-8),
+        // whatever the locale (a Python identifier may have non-ASCII letters)
+        const auto isWordChar = [](unsigned char c) {
+            return ( (c >= 'a') && (c <= 'z') ) || ( (c >= 'A') && (c <= 'Z') ) || ( (c >= '0') && (c <= '9') ) || (c == '_') || (c >= 0x80);
+        };
+        static const std::set<std::string> kRunTimeNames = {"eval", "exec", "compile", "locals", "vars", "dir", "globals"};
+        NodesList siblings;
+        std::set<std::string> words;
+        bool allNodes = false;
+        if (effect) {
+            // its own node too: thisNode is defined from it below
+            siblings.push_back( effect->getNode() );
+            words.insert( effect->getNode()->getScriptName_mt_safe() );
+        }
+        for (std::size_t i = 0; i < expression.size() && !allNodes;) {
+            const unsigned char c = expression[i];
+            if ( !isWordChar(c) ) {
+                ++i;
+                continue;
+            }
+            std::size_t j = i + 1;
+            while ( ( j < expression.size() ) && isWordChar( (unsigned char)expression[j] ) ) {
+                ++j;
+            }
+            const std::string word = expression.substr(i, j - i);
+            i = j;
+            if ( (c >= '0') && (c <= '9') ) {
+                continue; // a number
+            }
+            if ( kRunTimeNames.count(word) ) {
+                allNodes = true;
+            } else if ( words.insert(word).second ) {
+                NodePtr sibling = collection->getNodeByName(word);
+                if (sibling) {
+                    siblings.push_back(sibling);
+                }
+            }
+        }
+        if (allNodes) {
+            siblings = collection->getNodes();
+        }
         for (NodesList::iterator it = siblings.begin(); it != siblings.end(); ++it) {
             if ( (*it)->isActivated() && !(*it)->getParentMultiInstance() ) {
                 std::string scriptName = (*it)->getScriptName_mt_safe();
@@ -2520,6 +2600,7 @@ KnobHelperPrivate::declarePythonVariables(bool addTab,
                     throw std::runtime_error(scriptName + " is a Python keyword");
                 }
                 std::string fullName = appID + "." + (*it)->getFullyQualifiedName();
+                gExpressionScopeNodes.fetch_add(1, std::memory_order_relaxed);
                 ss << tabStr << "if hasattr(";
                 if (isParentGrp) {
                     ss << appID << ".";
@@ -2617,7 +2698,7 @@ KnobHelperPrivate::parseListenersFromExpression(int dimension)
         return;
     }
 
-    std::string declarations = declarePythonVariables(false, dimension);
+    std::string declarations = declarePythonVariables(false, dimension, expressionCopy);
     std::stringstream ss;
     ss << "frame=0\n";
     ss << "view=0\n";
@@ -2716,7 +2797,7 @@ KnobHelper::validateExpression(const std::string& expression,
 
     std::stringstream ss;
     ss << "def "  << exprFuncName << "(frame, view):\n";
-    ss << _imp->declarePythonVariables(true, dimension);
+    ss << _imp->declarePythonVariables(true, dimension, expression);
 
 
     std::string script = ss.str();

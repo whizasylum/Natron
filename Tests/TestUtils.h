@@ -90,10 +90,12 @@ skipPart(const std::string& reason)
     std::cerr << "[  PARTIAL  ] " << currentTestName() << ": part not run: " << reason << std::endl;
 }
 
-// The budget of the counting tests that check that an operation stays linear in the size of the graph (#2215), in one
-// place: the cost of the operation is counted (render args set up, RoD requests...) on a graph of some size, and on one
-// kGrowthSizeRatio times larger. The count may grow twice as fast as the size: kGrowthSizeRatio times if linear,
-// kGrowthSizeRatio^2 times if quadratic. A count, unlike a time, can't make the test fail on a loaded machine.
+// The budget of the tests that check that an operation stays linear in the size of the graph (#2215), in one place:
+// the cost of the operation is measured on a graph of some size, and on one kGrowthSizeRatio times larger. The cost
+// may grow twice as fast as the size: kGrowthSizeRatio times if linear, kGrowthSizeRatio^2 times if quadratic. Most
+// of these tests count (render args set up, RoD requests, names read...): a count, unlike a time, can't make the test
+// fail on a loaded machine. The one that times (OperationCost.ReadingAParameterIsLinear) compares times in
+// microseconds, which a loaded machine can still change: it runs only in TestsPerf, alone.
 constexpr int kGrowthSizeRatio = 10;
 
 inline testing::AssertionResult
@@ -377,6 +379,43 @@ private:
     NATRON_NAMESPACE::KnobChoice* _knob;
     int _savedValue;
     std::map<QString, QByteArray> _ofxCacheFiles;
+};
+
+// Sets the preference "System RAM to keep free (% of total RAM)" for the lifetime of the object. Before it creates an
+// image, the cache evicts the images not in use while the free RAM is below that part of the total RAM
+// (AppManager::checkCacheFreeMemoryIsGoodEnough()). A test that depends on what the cache keeps sets it, so that it
+// does not depend on how much RAM the machine has free: at 0 %, nothing is evicted for that reason; at 90 %, the cache
+// evicts before each new image, unless the machine has more than 90 % of its RAM free.
+class ScopedRAMToKeepFree
+{
+public:
+    explicit ScopedRAMToKeepFree(int percent)
+        : _knob( std::dynamic_pointer_cast<NATRON_NAMESPACE::KnobInt>( NATRON_NAMESPACE::appPTR->getCurrentSettings()->getKnobByName("unreachableRAMPercent") ) )
+        , _old( _knob ? _knob->getValue() : 0 )
+    {
+        if (_knob) {
+            _knob->setValue(percent);
+        }
+    }
+
+    ScopedRAMToKeepFree(const ScopedRAMToKeepFree&) = delete;
+    ScopedRAMToKeepFree& operator=(const ScopedRAMToKeepFree&) = delete;
+
+    ~ScopedRAMToKeepFree()
+    {
+        if (_knob) {
+            _knob->setValue(_old);
+        }
+    }
+
+    bool isValid() const
+    {
+        return bool(_knob);
+    }
+
+private:
+    const NATRON_NAMESPACE::KnobIntPtr _knob;
+    const int _old;
 };
 
 // If the threads deadlock, nothing else can report it: abort after a while.

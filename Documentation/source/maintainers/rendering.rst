@@ -197,8 +197,7 @@ old ones as they are fixed:
   guard has tripped is cached: the ``ActionsCache`` setters and ``renderRoI``
   check it.
 
-The table lists the graph traversals, including the last ones that are still
-recursive and unguarded, with what bounds their depth. "Iterative" means
+The table lists the graph traversals, with what bounds their depth. "Iterative" means
 ``visitNodesDepthFirst`` or an explicit stack.
 
 .. list-table:: The graph traversals and how each one stays within the stack
@@ -263,28 +262,31 @@ recursive and unguarded, with what bounds their depth. "Iterative" means
    * - the metadata refresh after a metadata-changing edit (``EffectInstance::refreshMetadata_recursive``)
      - downstream
      - iterative (note 2)
-   * - the nodes upstream that need OpenGL (the ``needs`` lambda of ``ParallelRenderArgsSetter::setUpTree``, only when the frame has an OpenGL context)
+   * - the cycle check of a connection (``Node::isUpstreamOf``, main thread)
+     - upstream and downstream, in turn
+     - iterative, each node once; it stops at the first walk that ends, so that appending to a chain visits no node
+   * - the effects told that their inputs are connected, after a project load or the creation of a node tree (``AppInstance::notifyInputsRestored``)
      - upstream
-     - **recursive, not guarded**: each node once, but as deep as the tree, on a render thread, before any guard
+     - iterative, each node once, with the render args set up once per tree
+   * - the nodes upstream that need OpenGL (in ``ParallelRenderArgsSetter::setUpTree``, only when the frame has an OpenGL context)
+     - upstream
+     - iterative, each node once
    * - the nearest node that is not an :term:`identity` (``EffectInstance::getNearestNonIdentity``)
      - upstream
-     - **recursive, not guarded**: as deep as a run of identity nodes
-   * - the nearest enabled node:
-
-       | ``EffectInstance::getNearestNonDisabled``
-       | ``EffectInstance::getNearestNonDisabledPrevious``
+     - iterative (a loop along the identity inputs)
+   * - the nearest enabled node (``EffectInstance::getNearestNonDisabled``)
      - upstream
-     - **recursive, not guarded**: as deep as a run of disabled nodes
+     - iterative (a loop along the followed inputs)
    * - the dope sheet's walks (``Gui/DopeSheet.cpp``, main thread):
 
-       | ``getNearestTimeFromOutputs_recursive``
-       | ``getNearestReaderFromInputs_recursive``
-       | ``getInputsConnected_recursive``
+       | ``DopeSheet::getNearestTimeNodeFromOutputs``
+       | ``DopeSheet::getNearestReader``
+       | ``DopeSheetPrivate::getInputsConnected``
      - downstream, upstream
-     - **recursive, not guarded**: as deep as the graph; ``getInputsConnected_recursive`` has no visited set, so it visits a node once per path
+     - iterative, each node once
    * - making room around a new node (``NodeGui::moveBelowPositionRecursively``, ``moveAbovePositionRecursively``, main thread)
      - downstream, upstream
-     - **recursive, not guarded**: only through the nodes that overlap the moved one
+     - iterative, only through the nodes that overlap the moved one
 
 Notes:
 

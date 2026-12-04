@@ -29,10 +29,11 @@ Natron runs the script given on the command line while it creates the project, b
 event loop starts and before the main window is shown on screen. Do the test from a timer, so
 that it runs once the GUI is up::
 
-    Natron --no-dialogs --no-settings test_transform.py
+    Natron --no-dialogs --no-settings --cache-dir /tmp/natron-test-cache test_transform.py
 
 *--no-settings* uses the default preferences, so that the test does not depend on the user's
-preferences. In the script, *app* is the :doc:`GuiApp<PythonReference/NatronGui/GuiApp>` of the
+preferences, and :option:`--cache-dir` gives it caches of its own, which leave the user's disk caches
+alone. In the script, *app* is the :doc:`GuiApp<PythonReference/NatronGui/GuiApp>` of the
 project, and the PySide module that Natron uses (PySide2 with Qt 5, PySide6 with Qt 6) is
 available.
 
@@ -83,7 +84,7 @@ exits with 0 on success and 1 on failure. It needs the openfx-io and openfx-misc
 
 Run it and check the exit status::
 
-    Natron --no-dialogs --no-settings test_screenshot.py; echo "exit status: $?"
+    Natron --no-dialogs --no-settings --cache-dir /tmp/natron-test-cache test_screenshot.py; echo "exit status: $?"
 
 The GUI smoke test of the Natron sources, ``Tests/gui/run_gui_smoke_test.py``, is a longer
 version of this example that also checks that the screenshots are not black, and that
@@ -143,15 +144,17 @@ CMake registers each one as a ``ctest`` test named ``gui.<name>`` with the ``gui
 display and OpenGL: without them (e.g. on Linux without ``DISPLAY``: run them under ``xvfb-run``),
 they are reported as skipped. In CI (``CI`` set), they only run where the job sets
 ``NATRON_GUI_TESTS=1``, and are skipped otherwise: the Linux job of ``.github/workflows/ci.yml``
-sets it, and runs them under ``xvfb-run`` with the openbox window manager (they are skipped if there is no OpenGL context). Configure with ``-DNATRON_BUILD_GUI_TESTS=OFF`` (a CMake option, unlike the environment variable ``NATRON_GUI_TESTS``) not to
-register them. Their caches go to the build tree (``NATRON_DISK_CACHE_PATH``). The plug-ins of ``Tests/OfxTestPlugin`` are on their ``OFX_PLUGIN_PATH``,
+sets it, and runs them under ``xvfb-run`` with the openbox window manager (they are skipped if there is no OpenGL
+context). Configure with ``-DNATRON_BUILD_GUI_TESTS=OFF`` (a CMake option, unlike the environment variable
+``NATRON_GUI_TESTS``) not to register them. Their caches go to the build tree (:option:`--cache-dir`). The plug-ins of
+``Tests/OfxTestPlugin`` are on their ``OFX_PLUGIN_PATH``,
 before the user's one (with CMake older than 3.22, before the ``OFX_PLUGIN_PATH`` of the configure
 step); a test that needs another plug-in (e.g. openfx-misc's Transform) is skipped
 when that plug-in is not found.
 
 A test that needs no user interface is a headless test instead: ``Tests/gui/headless_<name>.py``,
-run by ``NatronRenderer --no-settings -t`` (the Natron settings are neither restored from the user's preferences
-nor saved in them; only the cache version is still read and written there) and
+run by ``NatronRenderer --no-settings --cache-dir <folder> -t`` (the Natron settings are neither restored from the
+user's preferences nor saved in them, and the caches go to the build tree, with their cache version) and
 registered as ``headless.<name>`` with the ``headless`` label. It
 uses the helpers of ``natronheadless.py`` (which only import ``NatronEngine``), and runs in CI on
 every platform.
@@ -226,7 +229,9 @@ status is 0 if the script returns normally, 77 if it is skipped (:func:`NatronGu
 display or no OpenGL), and 1 if it raises an exception (e.g. a failed ``assert``), if Natron fails to
 start, if a dialog or menu was unexpected, or if the test runs longer than ``NATRON_TEST_TIMEOUT``
 seconds (120 by default: the test is then killed, after printing the Python tracebacks of all
-threads). A crash ends Natron with the signal (ctest reports it as a failure). A
+threads). ctest gives each script 180 seconds; a script that needs longer has the line
+``# NatronGuiTest: timeout <seconds>``, with the reason next to it, which sets both timeouts (Natron's
+30 seconds before ctest's). A crash ends Natron with the signal (ctest reports it as a failure). A
 ``sys.exit(status)`` or :meth:`natron.quit(status)<NatronEngine.PyCoreApplication.quit>` in the
 script sets the exit status. The script still runs to its end after ``natron.quit()``, and if it
 fails afterwards, the test fails. The Python output is not buffered (``PYTHONUNBUFFERED=1``).
@@ -255,7 +260,8 @@ and work as usual. The test mode also isolates the test from the user's session:
 The test mode does not isolate everything:
 
 - a test run by hand (not through ``ctest``) uses the user's disk cache and OpenFX plug-in cache,
-  unless ``NATRON_DISK_CACHE_PATH`` is set (``ctest`` sets it to the build tree);
+  unless :option:`--cache-dir` is given or ``NATRON_DISK_CACHE_PATH`` is set (``ctest`` gives a folder
+  of the build tree);
 - a test that opens a project file, and is ended by the watchdog or a crash, leaves that project's
   ``.lock`` file: give the tests copies of the projects;
 - ``NATRON_TEST_NO_FOCUS=0`` (set explicitly) lets the windows take the focus;
@@ -319,6 +325,28 @@ the test ends: the test runs from one event of the event loop, and :func:`Natron
 does not delete it. Call ``QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)`` first
 (``process_deferred_deletes()`` in ``natronpanes.py``) to check that it was deleted.
 
+The helpers of ``natrontest.py`` drive the widgets that have no unique name: ``find_widgets()`` finds
+widgets by a predicate (and keeps their PySide wrappers: with PySide, deleting the wrapper of a widget can
+invalidate the wrappers of its children, which then raise "Internal C++ object already deleted"),
+``param_widgets()`` the fields of a parameter in the open settings panels, ``set_field()`` types in a field
+and presses *Return*, ``context_menu()`` chooses an item of the right-click menu of a widget,
+``click_page()`` shows a page of a settings panel, and ``undo()`` and ``redo()`` press the shortcuts of
+*Edit > Undo* and *Edit > Redo* in a panel or in the node graph.
+
+The functional tests of the main panels:
+
+- Node Graph: ``test_graph_create_connect.py`` (the *Tab* dialog, connecting and disconnecting arrows),
+  ``test_graph_select_edit.py`` (selection, moves, rename, disable, delete, rearrange),
+  ``test_graph_copy_paste.py`` (copy, cut, paste, duplicate, clone, declone),
+  ``test_graph_group_backdrop_view.py`` (group and ungroup, backdrops, framing, the navigator),
+  ``test_graph_insert_extract.py`` (dropping a node onto an arrow, extract, *Ctrl+click*, *Ctrl+F*, *Shift+X*);
+- Properties panel: ``test_param_edit.py`` (each parameter type, folding groups, pages),
+  ``test_param_animate_link_expr.py`` (keys, links, expressions, reset from the right-click menu),
+  ``test_param_drag_link.py`` (*Ctrl+drag* and *Ctrl+Shift+drag* links), ``test_properties_bin.py``
+  (several panels and the buttons of their header);
+- Script Editor: ``test_script_editor.py``;
+- Project: ``test_project_file.py`` (new, open, save, save as, recent files), ``test_preferences_dialog.py``.
+
 The NatronGuiTest module
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -367,6 +395,13 @@ synthetic Qt events to the widgets; the real mouse cursor and the keyboard are n
    it a *WindowActivate* event, once, as the activation by a real click would, without activating the
    window: e.g. the node graph's scene becomes active: its items are only active
    (``QGraphicsItem::isActive()``) in an active scene, and the node graph only picks active items.
+   The node graph coordinates stay those of the nodes when the view is panned or framed (*F*).
+   During a drag and drop started by the test (e.g. a *Ctrl+drag* of a parameter, which calls
+   ``QDrag::exec()`` and would follow the real mouse), the move and release events go to their target as
+   drag events instead, as ``QDrag::exec()`` sends them: to the nearest widget that accepts drops,
+   *DragEnter* and *DragLeave* as the pointer goes from a widget to another, *DragMove*, and *Drop* on the
+   release, with the modifiers of the event. A widget that refused the *DragEnter* or the last *DragMove*
+   gets no *Drop*, only a *DragLeave*.
 
 .. function:: drag(target, x0, y0, x1, y1, steps=10, button='left', modifiers='')
 
@@ -380,6 +415,19 @@ synthetic Qt events to the widgets; the real mouse cursor and the keyboard are n
    text of ``QKeySequence``, e.g. ``"F"``, ``"Ctrl+Z"``, ``"Backspace"``, ``"Return"``, or several keys
    separated by commas. As for a real key press, a key that the target does not handle itself
    triggers the matching shortcut of the window's menus, e.g. *Edit > Undo*.
+
+.. function:: getEdgeLine(node, inputNb)
+
+   Return the arrow of the input *inputNb* of *node* (its fully qualified name, e.g. ``"Group1.Blur1"``), or its
+   output arrow if *inputNb* is -1, as ``((x1, y1), (x2, y2))`` in the node graph coordinates of
+   :func:`penEvent`: (*x1*, *y1*) is the end at the node (the arrow head of an input), (*x2*, *y2*) the other end
+   (the source node, or the tail of an unconnected input). ``None`` if the arrow is hidden. A drag from a point
+   of an input arrow to a node connects the input to that node, and to an empty area disconnects it.
+
+.. function:: getVisibleRect(graph='NodeGraph')
+
+   Return the part of a node graph (as for :func:`penEvent`) shown in its view, as ``(x, y, width, height)``
+   in the node graph coordinates of :func:`penEvent`.
 
 .. function:: getDisplayedPixel(viewer, x, y)
 
