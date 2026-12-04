@@ -482,6 +482,52 @@ TEST(Geo3DTexture, ThePositionIsReadInSixtyFourthsOfAPixel)
     EXPECT_GT(c[0], b[0]);
 }
 
+TEST(Geo3DTexture, AlongTheRowsOfThePicture)
+{
+    // One white pixel, in a picture turned by 30 degrees about the centre of that pixel, and drawn scale times
+    // larger: the value of the pixel of the picture that is (a, b) pixels from it
+    const int size = 16, at = 8;
+    const TextureConstPtr texture = makeTexture( size, size, [](int x, int y) {
+            return (x == 8 && y == 8) ? 1. : 0.;
+        } );
+    const double c = std::cos(M_PI / 6.), s = std::sin(M_PI / 6.);
+    const auto value = [&](int a, int b, double scale, const TextureFilter& filter) {
+                           const double duv[4] = {c / scale / size, s / scale / size, -s / scale / size, c / scale / size};
+                           float rgba[4];
+
+                           texture->sample( (at + 0.5) / size + a * duv[0] + b * duv[1], (at + 0.5) / size + a * duv[2] + b * duv[3],
+                                            duv, filter, rgba );
+
+                           return rgba[0];
+                       };
+    const TextureFilter cubic(eFilterCubic, true), keys(eFilterKeys, true);
+
+    // The values are those of a 2D transform of the application whose pictures these must match.
+    // The neighbours in the row get a little of the pixel; those above and below, nothing: not what the
+    // rectangle that a pixel covers gives
+    EXPECT_NEAR(1., value(0, 0, 1., cubic), 1e-6);
+    EXPECT_NEAR(0.05376, value(1, 0, 1., cubic), 1e-5);
+    EXPECT_NEAR(0.05376, value(-1, 0, 1., cubic), 1e-5);
+    EXPECT_NEAR(0., value(0, 1, 1., cubic), 1e-6);
+    EXPECT_NEAR(0., value(0, -1, 1., cubic), 1e-6);
+    EXPECT_GT(value(0, 1, 1., eFilterCubic), 0.01);
+    // a filter with negative lobes
+    EXPECT_NEAR(0.10569, value(1, 0, 1., keys), 1e-5);
+    EXPECT_NEAR(-0.03129, value(0, 1, 1., keys), 1e-5);
+    EXPECT_NEAR(-0.04153, value(-1, 1, 1., keys), 1e-5);
+    EXPECT_NEAR(0.00410, value(1, 1, 1., keys), 1e-5);
+    EXPECT_NEAR(-0.02591, value(2, 0, 1., keys), 1e-5);
+    // larger
+    EXPECT_NEAR(0.38377, value(1, 0, 1.5, cubic), 1e-5);
+    EXPECT_NEAR(0.10396, value(0, 1, 1.5, cubic), 1e-5);
+    EXPECT_NEAR(0.11732, value(-1, 1, 1.5, cubic), 1e-5);
+    EXPECT_NEAR(0.00344, value(1, 1, 1.5, cubic), 1e-5);
+    // smaller: the filters are wider
+    EXPECT_NEAR(0.32008, value(0, 0, 0.5, cubic), 1e-5);
+    EXPECT_NEAR(0.07894, value(0, 0, 0.25, cubic), 1e-5);
+    EXPECT_NEAR(0.00023, value(1, 0, 0.25, cubic), 1e-5);
+}
+
 TEST(Geo3DTexture, ASmallerPictureTakesInAllThePixelsItCovers)
 {
     // stripes one pixel wide: drawn 4 times smaller, their mean, whatever the place

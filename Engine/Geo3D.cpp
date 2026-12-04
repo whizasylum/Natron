@@ -515,7 +515,8 @@ const int kFilterTable = 64;
 
 struct Taps
 {
-    int index[kMaxTaps];
+    int index[kMaxTaps]; // the pixel to read
+    int place[kMaxTaps]; // the pixel that the weight is for: not index past the edges
     double weight[kMaxTaps];
     int count;
 };
@@ -537,6 +538,7 @@ makeTaps(FilterEnum filter,
     const int nearest = (int)std::floor(pos);
 
     taps->count = 1;
+    taps->place[0] = nearest;
     taps->index[0] = ( blackOutside && ( (nearest < lo) || (nearest >= hi) ) ) ? lo - 1 : std::max( lo, std::min(nearest, hi - 1) );
     taps->weight[0] = 1.;
     if (filter == eFilterImpulse) {
@@ -558,6 +560,7 @@ makeTaps(FilterEnum filter,
             continue;
         }
         taps->index[count] = ( blackOutside && ( (i < lo) || (i >= hi) ) ) ? lo - 1 : std::max( lo, std::min(i, hi - 1) );
+        taps->place[count] = i;
         taps->weight[count] = w;
         ++count;
         sum += w;
@@ -572,11 +575,49 @@ makeTaps(FilterEnum filter,
 }
 } // namespace
 
+namespace {
+/// Adds the pixel (px, py) of the texture, w times, to a premultiplied RGBA sum
+inline void
+addPixel(const Texture& t,
+         int px,
+         int py,
+         double w,
+         double sum[4])
+{
+    if ( (px < t.bounds.x1) || (px >= t.bounds.x2) || (py < t.bounds.y1) || (py >= t.bounds.y2) ) {
+        return;
+    }
+    const float* p = t.pixels + ( (std::size_t)(py - t.bounds.y1) * t.bounds.width() + (px - t.bounds.x1) ) * t.nComps;
+    switch (t.nComps) {
+    case 4:
+        sum[0] += w * p[0];
+        sum[1] += w * p[1];
+        sum[2] += w * p[2];
+        sum[3] += w * p[3];
+        break;
+    case 3:
+        sum[0] += w * p[0];
+        sum[1] += w * p[1];
+        sum[2] += w * p[2];
+        sum[3] += w;
+        break;
+    case 1:
+        sum[3] += w * p[0];
+        break;
+    default:
+        sum[0] += w * p[0];
+        sum[1] += w * p[1];
+        sum[3] += w;
+        break;
+    }
+}
+} // namespace
+
 void
 Texture::sample(double u,
                 double v,
                 const double* duv,
-                FilterEnum filter,
+                const TextureFilter& filter,
                 float rgba[4]) const
 {
     rgba[0] = rgba[1] = rgba[2] = rgba[3] = 0.f;
@@ -594,7 +635,25 @@ Texture::sample(double u,
     // axis where it covers the most, as much as that coordinate changes from a pixel of the picture to its
     // neighbours; along the other, what gives the area in the texture of the pixel of the picture.
     double widthX = 1., widthY = 1.;
-    if (duv) {
+    // With alongRows: how much the position in the texture changes from a pixel of the picture to the next of its row
+    double alongX = 0., alongY = 0.;
+    const bool alongRows = filter.alongRows && duv && (filter.type != eFilterImpulse);
+    if (alongRows) {
+        alongX = duv[0] * format.width();
+        alongY = duv[2] * format.height();
+        if ( !(std::fabs(alongX) < 1e6) || !(std::fabs(alongY) < 1e6) ) {
+            alongX = alongY = 0.; // also NaN
+        }
+        // The filter that is centred on the place sampled is as wide as the step along the row; the other one as
+        // the step of its axis from a row of the picture to the next
+        const bool rows = std::fabs(alongX) >= std::fabs(alongY);
+        const double across = rows ? duv[3] * format.height() : duv[1] * format.width();
+        const double along = rows ? alongX : alongY;
+        ( rows ? widthX : widthY ) = std::fabs(along);
+        ( rows ? widthY : widthX ) = std::fabs(across);
+        widthX = (widthX > 1.) ? std::min(widthX, 1e6) : 1.; // also NaN
+        widthY = (widthY > 1.) ? std::min(widthY, 1e6) : 1.;
+    } else if (duv) {
         const double ux = duv[0] * format.width(), uy = duv[1] * format.width();
         const double vx = duv[2] * format.height(), vy = duv[3] * format.height();
         widthX = std::sqrt(ux * ux + uy * uy);
@@ -610,45 +669,35 @@ Texture::sample(double u,
         widthX = (widthX > 1.) ? std::min(widthX, 1e6) : 1.; // also NaN
         widthY = (widthY > 1.) ? std::min(widthY, 1e6) : 1.;
     }
-    Taps tx, ty;
-    makeTaps(filter, x, widthX, std::min(format.x1, bounds.x1), std::max(format.x2, bounds.x2), blackOutside, &tx);
-    makeTaps(filter, y, widthY, std::min(format.y1, bounds.y1), std::max(format.y2, bounds.y2), blackOutside, &ty);
+    const int loX = std::min(format.x1, bounds.x1), hiX = std::max(format.x2, bounds.x2);
+    const int loY = std::min(format.y1, bounds.y1), hiY = std::max(format.y2, bounds.y2);
     double sum[4] = {0., 0., 0., 0.};
-    const std::size_t rowSize = (std::size_t)bounds.width() * nComps;
-    for (int j = 0; j < ty.count; ++j) {
-        const int py = ty.index[j];
-        if ( (py < bounds.y1) || (py >= bounds.y2) ) {
-            continue;
-        }
-        const float* row = pixels + (std::size_t)(py - bounds.y1) * rowSize;
-        for (int i = 0; i < tx.count; ++i) {
-            const int px = tx.index[i];
-            if ( (px < bounds.x1) || (px >= bounds.x2) ) {
-                continue;
+    Taps tx, ty;
+    if (!alongRows) {
+        makeTaps(filter.type, x, widthX, loX, hiX, blackOutside, &tx);
+        makeTaps(filter.type, y, widthY, loY, hiY, blackOutside, &ty);
+        for (int j = 0; j < ty.count; ++j) {
+            for (int i = 0; i < tx.count; ++i) {
+                addPixel(*this, tx.index[i], ty.index[j], tx.weight[i] * ty.weight[j], sum);
             }
-            const double w = tx.weight[i] * ty.weight[j];
-            const float* p = row + (std::size_t)(px - bounds.x1) * nComps;
-            switch (nComps) {
-            case 4:
-                sum[0] += w * p[0];
-                sum[1] += w * p[1];
-                sum[2] += w * p[2];
-                sum[3] += w * p[3];
-                break;
-            case 3:
-                sum[0] += w * p[0];
-                sum[1] += w * p[1];
-                sum[2] += w * p[2];
-                sum[3] += w;
-                break;
-            case 1:
-                sum[3] += w * p[0];
-                break;
-            default:
-                sum[0] += w * p[0];
-                sum[1] += w * p[1];
-                sum[3] += w;
-                break;
+        }
+    } else if ( std::fabs(alongX) >= std::fabs(alongY) ) {
+        // The row of the picture goes mostly along the rows of the texture
+        const double slope = (alongX != 0.) ? alongY / alongX : 0.;
+        makeTaps(filter.type, x, widthX, loX, hiX, blackOutside, &tx);
+        for (int i = 0; i < tx.count; ++i) {
+            makeTaps(filter.type, y + slope * (tx.place[i] + 0.5 - x), widthY, loY, hiY, blackOutside, &ty);
+            for (int j = 0; j < ty.count; ++j) {
+                addPixel(*this, tx.index[i], ty.index[j], tx.weight[i] * ty.weight[j], sum);
+            }
+        }
+    } else {
+        const double slope = alongX / alongY;
+        makeTaps(filter.type, y, widthY, loY, hiY, blackOutside, &ty);
+        for (int j = 0; j < ty.count; ++j) {
+            makeTaps(filter.type, x + slope * (ty.place[j] + 0.5 - y), widthX, loX, hiX, blackOutside, &tx);
+            for (int i = 0; i < tx.count; ++i) {
+                addPixel(*this, tx.index[i], ty.index[j], tx.weight[i] * ty.weight[j], sum);
             }
         }
     }
@@ -662,7 +711,7 @@ Texture::sample(double u,
 
 void
 TextureMaterial::shade(const SurfacePoint& point,
-                       FilterEnum filter,
+                       const TextureFilter& filter,
                        float rgba[4]) const
 {
     if (_texture) {
@@ -688,7 +737,7 @@ ProjectionMaterial::ProjectionMaterial(const TextureConstPtr& texture,
 
 void
 ProjectionMaterial::shade(const SurfacePoint& point,
-                          FilterEnum filter,
+                          const TextureFilter& filter,
                           float rgba[4]) const
 {
     rgba[0] = rgba[1] = rgba[2] = rgba[3] = 0.f;
@@ -728,7 +777,7 @@ ProjectionMaterial::shade(const SurfacePoint& point,
 
 void
 MergedMaterial::shade(const SurfacePoint& point,
-                      FilterEnum filter,
+                      const TextureFilter& filter,
                       float rgba[4]) const
 {
     float a[4] = {0.f, 0.f, 0.f, 0.f};

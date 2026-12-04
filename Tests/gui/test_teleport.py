@@ -145,6 +145,9 @@ if paste_checked:
     src2 = source_name(pasted2[0])
     check(src2 is not None and src2 != gen.getScriptName(), "the Teleport pasted with its source has the source %r" % src2)
     check_link_hidden(pasted2[0], "pasted with its source")
+    # the copy of the source gets another name: further down, a part of "bg_plate" must be the name of one node
+    app.getNode(src2).setLabel("copy_of_source")
+    wait_idle()
 else:
     print("teleport: the system clipboard is not available, copy and paste NOT checked")
 
@@ -233,7 +236,7 @@ loaded = app.loadProject(path) or app
 wait_idle()
 after = sorted((n.getScriptName(), source_name(n)) for n in teleports(loaded))
 check(after == before, "after save and load the Teleport nodes are %r, expected %r" % (after, before))
-check(sum(1 for t in node_texts() if "bg_plate" in t and not t.startswith("bg_plate")) == len(before),
+check(sum(1 for t in node_texts() if any(s in t and not t.startswith(s) for s in ("bg_plate", "copy_of_source"))) == len(before),
       "after load the Teleport nodes do not show their sources: %r" % [t.encode("ascii", "replace") for t in node_texts()])
 n0 = len(edge_items())
 teleports(loaded)[0].getParam("showInputs").setValue(True)

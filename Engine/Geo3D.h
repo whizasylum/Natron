@@ -195,6 +195,27 @@ enum FilterEnum
 };
 
 /**
+ * @brief How a texture is resampled: the filter, and the pixels of the texture that it takes in.
+ *
+ * By default these are a rectangle around the place that is sampled, as large as what one pixel of the picture
+ * covers. With alongRows it is what a 2D transform of the picture does, one row of the picture after the other: a
+ * row of the picture is a line across the texture; along the axis of the texture that this line follows most, the
+ * filter is centred on the place that is sampled, and in each of the columns (or rows) that it takes in there,
+ * the filter of the other axis is centred on the line. A picture that is only turned stays as sharp as it was.
+ **/
+struct TextureFilter
+{
+    FilterEnum type;
+    bool alongRows;
+
+    TextureFilter(FilterEnum type_ = eFilterCubic,
+                  bool alongRows_ = false)
+        : type(type_), alongRows(alongRows_)
+    {
+    }
+};
+
+/**
  * @brief An image used as a texture: float pixels of nComps components (1: alpha, 3: RGB, 4: RGBA) over bounds;
  * the pixels outside bounds are transparent black. format is the rectangle that the texture coordinates
  * (0,0)-(1,1) cover. keepAlive owns the pixels.
@@ -219,7 +240,7 @@ struct Texture
      * is drawn smaller than it is, the filter is made as much wider, so that it takes in all the pixels of the
      * texture that one pixel of the picture covers.
      **/
-    void sample(double u, double v, const double* duv, FilterEnum filter, float rgba[4]) const;
+    void sample(double u, double v, const double* duv, const TextureFilter& filter, float rgba[4]) const;
 
     /**
      * @brief The colour of pixel (x, y). An image without alpha is opaque. Past the edge of the image (the
@@ -250,7 +271,7 @@ public:
     virtual ~Material() {}
 
     /// The premultiplied RGBA colour of the surface at a point
-    virtual void shade(const SurfacePoint& point, FilterEnum filter, float rgba[4]) const = 0;
+    virtual void shade(const SurfacePoint& point, const TextureFilter& filter, float rgba[4]) const = 0;
 };
 
 typedef std::shared_ptr<const Material> MaterialConstPtr;
@@ -269,7 +290,7 @@ public:
         _rgba[3] = a;
     }
 
-    virtual void shade(const SurfacePoint& /*point*/, FilterEnum /*filter*/, float rgba[4]) const OVERRIDE FINAL
+    virtual void shade(const SurfacePoint& /*point*/, const TextureFilter& /*filter*/, float rgba[4]) const OVERRIDE FINAL
     {
         rgba[0] = _rgba[0];
         rgba[1] = _rgba[1];
@@ -293,7 +314,7 @@ public:
     {
     }
 
-    virtual void shade(const SurfacePoint& point, FilterEnum filter, float rgba[4]) const OVERRIDE FINAL;
+    virtual void shade(const SurfacePoint& point, const TextureFilter& filter, float rgba[4]) const OVERRIDE FINAL;
 
 private:
 
@@ -317,7 +338,7 @@ public:
 
     ProjectionMaterial(const TextureConstPtr& texture, const Camera& camera, ProjectOnEnum projectOn, bool crop);
 
-    virtual void shade(const SurfacePoint& point, FilterEnum filter, float rgba[4]) const OVERRIDE FINAL;
+    virtual void shade(const SurfacePoint& point, const TextureFilter& filter, float rgba[4]) const OVERRIDE FINAL;
 
 private:
 
@@ -352,7 +373,7 @@ public:
     {
     }
 
-    virtual void shade(const SurfacePoint& point, FilterEnum filter, float rgba[4]) const OVERRIDE FINAL;
+    virtual void shade(const SurfacePoint& point, const TextureFilter& filter, float rgba[4]) const OVERRIDE FINAL;
 
 private:
 
@@ -410,7 +431,7 @@ typedef std::shared_ptr<const Scene> SceneConstPtr;
 
 struct RenderSettings
 {
-    FilterEnum filter;
+    TextureFilter filter;
     bool transparency; // false: every surface is opaque (alpha 1), whatever the alpha of its image
 
     RenderSettings()

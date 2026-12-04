@@ -316,8 +316,15 @@ Geo3DEffect::TransformKnobs::create(Geo3DEffect* effect,
     pivot = makeDouble( effect, page, "pivot_translate", tr("Pivot"), 3, 0., tr("The point about which the rotation, the scale and the skew are done.") );
     pivotRotate = makeDouble( effect, page, "pivot_rotate", tr("Pivot rotate"), 3, 0.,
                               tr("Turns the axes along which the rotation, the scale and the skew are done: about x, then y, then z, in degrees.") );
+    // The matrix is seldom looked at: in a group that is closed
+    KnobGroupPtr group = AppManager::createKnob<KnobGroup>( effect, tr("Local matrix") );
+    group->setName("local_matrix");
+    group->setDefaultValue(false);
+    group->setAnimationEnabled(false);
+    page->addKnob(group);
     useMatrix = makeBool( effect, page, "useMatrix", tr("Specify matrix"), false,
                           tr("The transform is the matrix below instead of the parameters above.") );
+    group->addKnob( useMatrix.lock() );
     for (int r = 0; r < 4; ++r) {
         for (int col = 0; col < 4; ++col) {
             // matrix11 ... matrix44: the row, then the column
@@ -328,6 +335,7 @@ Geo3DEffect::TransformKnobs::create(Geo3DEffect* effect,
             if (col < 3) {
                 knob->setAddNewLine(false);
             }
+            group->addKnob(knob);
             matrix[r][col] = knob;
         }
     }
@@ -1218,6 +1226,11 @@ ScanlineRender::initializeKnobs()
         }
         _filter = makeChoice( this, page, "filter", tr("Filter"), options, 2, tr("How the images of the objects are resampled.") );
     }
+    _filterAlongRows = makeBool( this, page, "filter_2d", tr("Filter as a 2D transform"), false,
+                                 tr("The images of the objects are resampled as a 2D transform resamples a picture, one row "
+                                    "of the picture after the other, instead of over what each pixel of the picture covers "
+                                    "of them. A picture that is only turned stays as sharp as it was. For a card that is "
+                                    "there to move a picture, not for the objects of a scene.") );
     {
         std::vector<ChoiceOption> options;
         options.push_back( option( "render camera", tr("As the camera says.") ) );
@@ -1423,7 +1436,8 @@ ScanlineRender::render(const RenderActionArgs& args)
             return eStatusFailed;
         }
         Geo3D::RenderSettings settings;
-        settings.filter = (Geo3D::FilterEnum)_filter.lock()->getValueAtTime(args.time);
+        settings.filter = Geo3D::TextureFilter( (Geo3D::FilterEnum)_filter.lock()->getValueAtTime(args.time),
+                                                _filterAlongRows.lock()->getValueAtTime(args.time) );
         settings.transparency = _transparency.lock()->getValueAtTime(args.time);
 
         const RectI& roi = args.roi;
