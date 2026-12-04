@@ -18,10 +18,12 @@
 # ***** END LICENSE BLOCK *****
 
 
-"""Headless test: the deep nodes (DeepRead, DeepMerge, DeepToImage) on the deep OpenEXR files of Tests/data/deep.
+"""Headless test: the deep nodes (DeepRead, DeepMerge, DeepToImage, DeepFromImage) on the deep OpenEXR files of
+Tests/data/deep.
 
-Skipped without the PFM writer of openfx-io (set OFX_PLUGIN_PATH), or without an OpenColorIO configuration for
-the writer (set OCIO). NATRON_TEST_DEEP_DATA is the directory of the files (set by Tests/CMakeLists.txt).
+Skipped without the PFM reader and writer of openfx-io (set OFX_PLUGIN_PATH), or without an OpenColorIO
+configuration for the writer (set OCIO). NATRON_TEST_DEEP_DATA is the directory of the files (set by
+Tests/CMakeLists.txt).
 
 Each case is rendered to a PFM file, whose red, green and blue are compared at every pixel with what
 deep_samples.py (in the directory of the files) computes from the samples:
@@ -34,6 +36,11 @@ deep_samples.py (in the directory of the files) computes from the samples:
     holdout       DeepMerge(B: B, A: A), holdout: the samples of B, held out by those of A in front of them
     disabled      the same DeepMerge, disabled: the samples of its input B
     group         DeepRead A -> Group(Input -> Dot -> Output) -> DeepToImage
+    from_image    Read gradient.pfm -> DeepFromImage (Z 15): the image, one opaque sample per pixel
+    image_in_a    DeepMerge(A, that DeepFromImage): the gradient behind the samples of A nearer than 15 and in front
+                  of the others; the image is asked by a deep node that another node renders
+    combine_plain that DeepMerge -> DeepToImage without "Volumetric composition": each sample whole
+    image_far     the same with Z animated: 15 at frame 1, 100 (behind everything) at frame 2
     reloaded      holdout again, after the project is saved, closed and loaded
 
 Then the errors: a file that is missing, a file that is not deep, and an image node connected to a deep input
@@ -41,6 +48,7 @@ all make the render fail, with a message on the node.
 """
 
 import os
+import struct
 import sys
 import tempfile
 
@@ -72,6 +80,20 @@ def make_write(app, source, path):
     natronheadless.set_option(write, "formatType", "input")
     write.getParam("ocioOutputSpace").set(write.getParam("ocioInputSpace").get())
     return write
+
+
+def gradient(x, y, ds):
+    """The opaque colour of the pixel (x, y) of the image given to DeepFromImage (y = 0 at the bottom)."""
+    return ((x + 1) / (ds.WIDTH + 1.), (y + 1) / (ds.HEIGHT + 1.), 0.5, 1.0)
+
+
+def write_gradient(path, ds):
+    """Writes gradient() as an RGB PFM file of the size of the deep files (little-endian floats, bottom row first)."""
+    with open(path, "wb") as f:
+        f.write(b"PF\n%d %d\n-1.0\n" % (ds.WIDTH, ds.HEIGHT))
+        for y in range(ds.HEIGHT):
+            for x in range(ds.WIDTH):
+                f.write(struct.pack("<3f", *gradient(x, y, ds)[:3]))
 
 
 def check_pixels(ds, name, path, expected):
@@ -111,7 +133,7 @@ def render_fails(app, out, name, node, message):
 
 def deep_nodes(app):
     """The test: raises Skipped if it cannot run here."""
-    natronheadless.require_plugins("fr.inria.openfx.WritePFM")
+    natronheadless.require_plugins("fr.inria.openfx.WritePFM", "fr.inria.openfx.ReadPFM")
     natronheadless.check(os.path.isfile(DATA + "/deepA.0001.exr"), "NATRON_TEST_DEEP_DATA is not the directory of the deep files")
     import deep_samples as ds
 
@@ -170,6 +192,55 @@ def deep_nodes(app):
         after_group = app.createNode("fr.inria.built-in.DeepToImage")
         after_group.connectInput(0, group)
         render_case(app, ds, out, "group", after_group, lambda x, y: ds.flatten(ds.samples_a(x, y, 1)))
+
+        # an image in the deep data
+        write_gradient(out + "/gradient.pfm", ds)
+        image = app.createReader(out + "/gradient.pfm")
+        natronheadless.check(image is not None, "no Read node for the gradient")
+        image.getParam("ocioOutputSpace").set(image.getParam("ocioInputSpace").get())
+        from_image = app.createNode("fr.inria.built-in.DeepFromImage")
+        natronheadless.check(from_image.connectInput(0, image), "DeepFromImage cannot be connected to a Read")
+        from_image.getParam("setZ").set(True)
+        from_image.getParam("z").set(15)
+
+        def image_sample(x, y, z=15.0):
+            return [(z, z, gradient(x, y, ds))]
+
+        render_case(app, ds, out, "from_image", from_image, lambda x, y: ds.flatten(image_sample(x, y)))
+        in_a = app.createNode("fr.inria.built-in.DeepMerge")
+        in_a.connectInput(0, a)
+        in_a.connectInput(1, from_image)
+        after_image = app.createNode("fr.inria.built-in.DeepToImage")
+        after_image.connectInput(0, in_a)
+
+        def image_in_a(x, y, frame=1, z=15.0):
+            return ds.flatten(ds.samples_a(x, y, frame) + image_sample(x, y, z))
+
+        render_case(app, ds, out, "image_in_a", after_image, image_in_a)
+        # the gradient is not simply over or under A: some samples of A are nearer than 15, others farther
+        near = sum(1 for x in range(ds.WIDTH) for y in range(ds.HEIGHT) for s in ds.samples_a(x, y, 1) if s[0] < 15)
+        far = sum(1 for x in range(ds.WIDTH) for y in range(ds.HEIGHT) for s in ds.samples_a(x, y, 1) if s[0] > 15)
+        natronheadless.check(near > 10 and far > 10, "the samples of A are not on both sides of the image (%d, %d)" % (near, far))
+        z = from_image.getParam("z")
+        z.setValueAtTime(15, 1)
+        z.setValueAtTime(100, 2)
+        render_case(app, ds, out, "image_far", after_image, lambda x, y: image_in_a(x, y, 2, 100.0), 2)
+        z.removeAnimation()
+        z.set(15)
+
+        # each sample whole: not the same image, the samples of A and B overlap in depth
+        plain = app.createNode("fr.inria.built-in.DeepToImage")
+        plain.connectInput(0, combine)
+        plain.getParam("volumetricComposition").set(False)
+
+        def combined_plain(x, y):
+            return ds.flatten_plain(ds.samples_a(x, y, 1) + ds.samples_b(x, y))
+
+        render_case(app, ds, out, "combine_plain", plain, combined_plain)
+        natronheadless.check(sum(1 for x in range(ds.WIDTH) for y in range(ds.HEIGHT)
+                                 if max(abs(u - v) for u, v in zip(combined_plain(x, y), ds.flatten(
+                                     ds.samples_a(x, y, 1) + ds.samples_b(x, y)))) > 0.01) >= 4,
+                             "the samples of the test files do not overlap: the volumetric composition is not tested")
 
         # the errors
         missing = deep_read(app, "no_such_file.####.exr", 1, 1)

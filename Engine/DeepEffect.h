@@ -143,8 +143,15 @@ public:
 
     virtual bool isHostChannelSelectorSupported(bool* defaultR, bool* defaultG, bool* defaultB, bool* defaultA) const OVERRIDE WARN_UNUSED_RETURN;
 
-    /// No image of the inputs is needed: the deep data is asked in render().
+    /// The images of the deep inputs are not needed: their deep data is asked in render(). Only the inputs that
+    /// are images (isDeepInput() false) are.
     virtual FramesNeededMap getFramesNeeded(double time, ViewIdx view) OVERRIDE WARN_UNUSED_RETURN;
+
+    /// False for an input that takes an image (see getImageInput()), not deep data
+    virtual bool isDeepInput(int /*inputNb*/) const
+    {
+        return true;
+    }
     virtual void purgeCaches() OVERRIDE;
 
 protected:
@@ -163,9 +170,24 @@ protected:
      **/
     DeepImageConstPtr getDeepInput(int inputNb, const DeepRenderArgs& args);
 
+    /**
+     * @brief The image of an input that is not deep (isDeepInput() false), as float pixels over args.roi, for the
+     * effects that make deep data from an image. plane is the layer wanted, the colour (RGBA) if null.
+     * Returns a null pointer when the input is not connected, has no such layer, or the render is aborted. The
+     * image may not cover all of args.roi: the pixels outside its bounds are transparent black.
+     **/
+    ImagePtr getImageInput(int inputNb, const DeepRenderArgs& args, const ImagePlaneDesc* plane = NULL);
+
     static bool isAborted(const DeepRenderArgs& args)
     {
         return args.requester && args.requester->aborted();
+    }
+
+    /// False to flatten each sample whole at its front depth, without splitting the samples that overlap in depth
+    /// (see DeepOps::flattenPixelVolumetric()). Read at each render.
+    virtual bool isFlattenVolumetric(double /*time*/) const
+    {
+        return true;
     }
 
     /// False for an effect that returns the image of its input unchanged: no need to keep it twice in the cache.

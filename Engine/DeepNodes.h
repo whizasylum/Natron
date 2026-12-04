@@ -40,11 +40,16 @@ NATRON_NAMESPACE_ENTER
 #define PLUGINID_NATRON_DEEPREAD    (NATRON_ORGANIZATION_DOMAIN_TOPLEVEL "." NATRON_ORGANIZATION_DOMAIN_SUB ".built-in.DeepRead")
 #define PLUGINID_NATRON_DEEPTOIMAGE (NATRON_ORGANIZATION_DOMAIN_TOPLEVEL "." NATRON_ORGANIZATION_DOMAIN_SUB ".built-in.DeepToImage")
 #define PLUGINID_NATRON_DEEPMERGE   (NATRON_ORGANIZATION_DOMAIN_TOPLEVEL "." NATRON_ORGANIZATION_DOMAIN_SUB ".built-in.DeepMerge")
+#define PLUGINID_NATRON_DEEPFROMIMAGE (NATRON_ORGANIZATION_DOMAIN_TOPLEVEL "." NATRON_ORGANIZATION_DOMAIN_SUB ".built-in.DeepFromImage")
 
 #define kDeepReadParamFilename "filename"
 #define kDeepReadParamFirstFrame "firstFrame"
 #define kDeepReadParamLastFrame "lastFrame"
 #define kDeepMergeParamOperation "operation"
+#define kDeepToImageParamVolumetric "volumetricComposition"
+#define kDeepFromImageParamSetZ "setZ"
+#define kDeepFromImageParamZ "z"
+#define kDeepFromImageParamPremult "premult"
 
 /**
  * @brief Flattens deep data to an image. Every deep effect does it for its own image (DeepEffect::render()):
@@ -93,11 +98,15 @@ public:
 
 private:
 
+    virtual void initializeKnobs() OVERRIDE FINAL;
     virtual DeepImageConstPtr renderDeep(const DeepRenderArgs& args) OVERRIDE FINAL;
+    virtual bool isFlattenVolumetric(double time) const OVERRIDE FINAL;
     virtual bool isDeepOutputCached() const OVERRIDE FINAL
     {
         return false;
     }
+
+    KnobBoolWPtr _volumetric;
 };
 
 /**
@@ -150,6 +159,65 @@ private:
     virtual DeepImageConstPtr renderDeep(const DeepRenderArgs& args) OVERRIDE FINAL;
 
     KnobChoiceWPtr _operation;
+};
+
+/**
+ * @brief Makes deep data from an image: one sample per pixel that is not transparent black, at the depth of the
+ * depth layer of the image (layer "depth", channel Z) or at a depth given by a parameter.
+ **/
+class DeepFromImage
+    : public DeepEffect
+{
+public:
+
+    static EffectInstance* BuildEffect(NodePtr n)
+    {
+        return new DeepFromImage(n);
+    }
+
+    DeepFromImage(NodePtr n)
+        : DeepEffect(n)
+    {
+    }
+
+    virtual std::string getPluginID() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return PLUGINID_NATRON_DEEPFROMIMAGE;
+    }
+
+    virtual std::string getPluginLabel() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return "DeepFromImage";
+    }
+
+    virtual std::string getPluginDescription() const OVERRIDE FINAL WARN_UNUSED_RETURN;
+    virtual int getNInputs() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return 1;
+    }
+
+    virtual bool isInputOptional(int /*inputNb*/) const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return false;
+    }
+
+    virtual std::string getInputLabel(int /*inputNb*/) const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return "Source";
+    }
+
+    virtual bool isDeepInput(int /*inputNb*/) const OVERRIDE FINAL
+    {
+        return false;
+    }
+
+private:
+
+    virtual void initializeKnobs() OVERRIDE FINAL;
+    virtual DeepImageConstPtr renderDeep(const DeepRenderArgs& args) OVERRIDE FINAL;
+
+    KnobBoolWPtr _setZ, _premult;
+    KnobDoubleWPtr _z;
 };
 
 struct DeepReadPrivate;

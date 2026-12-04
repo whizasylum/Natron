@@ -27,7 +27,9 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 NATRON_NAMESPACE_ENTER
@@ -169,6 +171,187 @@ DeepOps::flattenPixel(const float* samples,
         transparency *= (1.f - alpha);
     }
 }
+
+bool
+DeepOps::hasOverlap(const float* samples,
+                    std::size_t count,
+                    int stride)
+{
+    if (count < 2) {
+        return false;
+    }
+    float farthest = samples[DeepImage::eBack];
+    for (std::size_t i = 1; i < count; ++i) {
+        const float* s = samples + i * stride;
+        if (s[DeepImage::eFront] < farthest) {
+            return true;
+        }
+        farthest = std::max(farthest, s[DeepImage::eBack]);
+    }
+
+    return false;
+}
+
+namespace {
+/// Orders samples in a buffer by front then back
+struct BufferSampleOrder
+{
+    const float* samples;
+    int stride;
+
+    bool operator()(std::size_t a,
+                    std::size_t b) const
+    {
+        const float* sa = samples + a * stride;
+        const float* sb = samples + b * stride;
+
+        if (sa[DeepImage::eFront] != sb[DeepImage::eFront]) {
+            return sa[DeepImage::eFront] < sb[DeepImage::eFront];
+        }
+
+        return sa[DeepImage::eBack] < sb[DeepImage::eBack];
+    }
+};
+
+/**
+ * @brief Merges sample b into sample a, which fills the same range of depth ("Interpreting OpenEXR Deep Pixels",
+ * merging overlapping samples): the alpha is the one of both volumes together, and each colour is weighted by the
+ * density of its volume.
+ **/
+void
+mergeSameDepth(float* a,
+               const float* b,
+               int nChannels,
+               int alphaIndex)
+{
+    const double a1 = (alphaIndex >= 0) ? std::max( 0., std::min( 1., (double)a[DeepImage::eFirstChannel + alphaIndex] ) ) : 1.;
+    const double a2 = (alphaIndex >= 0) ? std::max( 0., std::min( 1., (double)b[DeepImage::eFirstChannel + alphaIndex] ) ) : 1.;
+    const double am = 1. - (1. - a1) * (1. - a2);
+    const double big = std::numeric_limits<float>::max();
+    double w1, w2; // what each colour is multiplied by
+
+    if ( (a1 == 1.) && (a2 == 1.) ) {
+        w1 = w2 = 0.5;
+    } else if (a1 == 1.) {
+        w1 = 1.;
+        w2 = 0.;
+    } else if (a2 == 1.) {
+        w1 = 0.;
+        w2 = 1.;
+    } else {
+        const double u1 = -std::log1p(-a1);
+        const double v1 = (u1 < a1 * big) ? u1 / a1 : 1.;
+        const double u2 = -std::log1p(-a2);
+        const double v2 = (u2 < a2 * big) ? u2 / a2 : 1.;
+        const double u = u1 + u2;
+        const double w = ( (u > 1.) || (am < u * big) ) ? am / u : 1.;
+        w1 = v1 * w;
+        w2 = v2 * w;
+    }
+    for (int c = 0; c < nChannels; ++c) {
+        if (c == alphaIndex) {
+            a[DeepImage::eFirstChannel + c] = (float)am;
+        } else {
+            a[DeepImage::eFirstChannel + c] = (float)(a[DeepImage::eFirstChannel + c] * w1 + b[DeepImage::eFirstChannel + c] * w2);
+        }
+    }
+}
+} // namespace
+
+void
+DeepOps::flattenPixelVolumetric(const float* samples,
+                                std::size_t count,
+                                int stride,
+                                int alphaIndex,
+                                const int* channels,
+                                int nOut,
+                                float* out,
+                                std::vector<float>& scratch)
+{
+    if ( !hasOverlap(samples, count, stride) ) {
+        flattenPixel(samples, count, stride, alphaIndex, channels, nOut, out);
+
+        return;
+    }
+    const int nChannels = stride - DeepImage::eFirstChannel;
+
+    // 1. the depths where a sample starts or ends
+    std::vector<float> depths;
+    depths.reserve(count * 2);
+    for (std::size_t i = 0; i < count; ++i) {
+        depths.push_back(samples[i * stride + DeepImage::eFront]);
+        depths.push_back(samples[i * stride + DeepImage::eBack]);
+    }
+    std::sort( depths.begin(), depths.end() );
+    depths.erase( std::unique( depths.begin(), depths.end() ), depths.end() );
+
+    // 2. each sample split at the depths inside it
+    scratch.clear();
+    for (std::size_t i = 0; i < count; ++i) {
+        const float* s = samples + i * stride;
+        const float front = s[DeepImage::eFront];
+        const float back = s[DeepImage::eBack];
+        std::vector<float>::const_iterator first = std::upper_bound(depths.begin(), depths.end(), front);
+        if ( !(back > front) || (first == depths.end() ) || (*first >= back) ) {
+            // without thickness, or nothing starts or ends inside it
+            scratch.insert(scratch.end(), s, s + stride);
+            continue;
+        }
+        const double alpha = (alphaIndex >= 0) ? std::max( 0., std::min( 1., (double)s[DeepImage::eFirstChannel + alphaIndex] ) ) : 1.;
+        float partFront = front;
+        for (std::vector<float>::const_iterator it = first;; ++it) {
+            const float partBack = ( ( it == depths.end() ) || (*it >= back) ) ? back : *it;
+            const double share = ( (double)partBack - partFront ) / ( (double)back - front );
+            // the alpha of the part, and what the colours are multiplied by
+            double partAlpha, scale;
+            if (alpha >= 1.) {
+                partAlpha = 1.;
+                scale = 1.;
+            } else if (alpha <= 0.) {
+                partAlpha = 0.;
+                scale = share;
+            } else {
+                partAlpha = -std::expm1( share * std::log1p(-alpha) );
+                scale = partAlpha / alpha;
+            }
+            const std::size_t at = scratch.size();
+            scratch.resize(at + stride);
+            float* part = &scratch[at];
+            part[DeepImage::eFront] = partFront;
+            part[DeepImage::eBack] = partBack;
+            for (int c = 0; c < nChannels; ++c) {
+                part[DeepImage::eFirstChannel + c] = (c == alphaIndex) ? (float)partAlpha : (float)(s[DeepImage::eFirstChannel + c] * scale);
+            }
+            if (partBack >= back) {
+                break;
+            }
+            partFront = partBack;
+        }
+    }
+
+    // 3. sorted, and the parts that fill the same range of depth merged into one
+    const std::size_t nParts = scratch.size() / stride;
+    std::vector<std::size_t> order(nParts);
+    for (std::size_t i = 0; i < nParts; ++i) {
+        order[i] = i;
+    }
+    BufferSampleOrder cmp = { &scratch[0], stride };
+    std::stable_sort(order.begin(), order.end(), cmp);
+    std::vector<float> tidy;
+    tidy.reserve( scratch.size() );
+    for (std::size_t i = 0; i < nParts; ++i) {
+        const float* part = &scratch[order[i] * stride];
+        const std::size_t n = tidy.size();
+        if ( (n >= (std::size_t)stride) && (part[DeepImage::eBack] > part[DeepImage::eFront]) &&
+             (tidy[n - stride + DeepImage::eFront] == part[DeepImage::eFront]) &&
+             (tidy[n - stride + DeepImage::eBack] == part[DeepImage::eBack]) ) {
+            mergeSameDepth(&tidy[n - stride], part, nChannels, alphaIndex);
+        } else {
+            tidy.insert(tidy.end(), part, part + stride);
+        }
+    }
+    flattenPixel(&tidy[0], tidy.size() / stride, stride, alphaIndex, channels, nOut, out);
+} // DeepOps::flattenPixelVolumetric
 
 namespace {
 /// The samples of one input for the pixel being merged, and where each of its channels goes in the output

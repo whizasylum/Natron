@@ -35,6 +35,7 @@
 #include "Engine/ImagePlaneDesc.h"
 #include "Engine/MemoryInfo.h"
 #include "Engine/Node.h"
+#include "Engine/RectD.h"
 #include "Engine/RenderScale.h"
 
 NATRON_NAMESPACE_ENTER
@@ -216,10 +217,48 @@ DeepEffect::isHostChannelSelectorSupported(bool* /*defaultR*/,
 }
 
 FramesNeededMap
-DeepEffect::getFramesNeeded(double /*time*/,
-                            ViewIdx /*view*/)
+DeepEffect::getFramesNeeded(double time,
+                            ViewIdx view)
 {
-    return FramesNeededMap();
+    FramesNeededMap ret;
+    RangeD range;
+
+    range.min = range.max = time;
+    FrameRangesMap views;
+    views.insert( std::make_pair( view, std::vector<RangeD>(1, range) ) );
+    for (int i = 0; i < getNInputs(); ++i) {
+        if ( !isDeepInput(i) && getInput(i) ) {
+            ret.insert( std::make_pair(i, views) );
+        }
+    }
+
+    return ret;
+}
+
+ImagePtr
+DeepEffect::getImageInput(int inputNb,
+                          const DeepRenderArgs& args,
+                          const ImagePlaneDesc* plane)
+{
+    if ( isAborted(args) || args.roi.isNull() ) {
+        return ImagePtr();
+    }
+    // The region in canonical coordinates: the deep data is at scale 1, with square pixels
+    RectD bounds;
+    bounds.x1 = args.roi.x1;
+    bounds.y1 = args.roi.y1;
+    bounds.x2 = args.roi.x2;
+    bounds.y2 = args.roi.y2;
+    RectI roiPixel;
+    // mapToClipPrefs: float pixels, and RGBA for the colour, whatever the input makes
+    ImagePtr image = getImage(inputNb, args.time, RenderScale(), args.view, &bounds, plane, true /*mapToClipPrefs*/,
+                              true /*dontUpscale*/, eStorageModeRAM, NULL, &roiPixel);
+    if ( image && ( (image->getBitDepth() != eImageBitDepthFloat) || (image->getMipmapLevel() != 0) ) ) {
+        throw std::runtime_error( tr("%1: the image of input %2 is not a float image at full resolution.")
+                                  .arg( QString::fromUtf8( getNode()->getLabel().c_str() ) ).arg(inputNb + 1).toStdString() );
+    }
+
+    return image;
 }
 
 DeepImageConstPtr
@@ -257,6 +296,9 @@ DeepEffect::getDeepInput(int inputNb,
     for (int guard = 0; source && guard < 1000000; ++guard) {
         NodePtr node = source->getNode();
         const bool disabled = node->isNodeDisabled();
+        if ( (guard == 0) && !isDeepInput(inputNb) ) {
+            throw std::logic_error("DeepEffect::getDeepInput: not a deep input");
+        }
         DeepEffect* deep = dynamic_cast<DeepEffect*>( source.get() );
         if (deep && !disabled) {
             return deep->getDeepImage(sourceArgs);
@@ -345,6 +387,8 @@ DeepEffect::render(const RenderActionArgs& args)
         deepArgs.view = args.view;
         deepArgs.requester = this;
         std::vector<int> channels;
+        std::vector<float> scratch;
+        const bool volumetric = isFlattenVolumetric(args.time);
         for (int y = args.roi.y1; y < args.roi.y2; ) {
             const int bandEnd = std::min( args.roi.y2, nextBandStart(y) );
             deepArgs.roi.set(args.roi.x1, y, args.roi.x2, bandEnd);
@@ -369,7 +413,11 @@ DeepEffect::render(const RenderActionArgs& args)
                     for (int x = args.roi.x1; x < args.roi.x2; ++x, dst += nComps) {
                         std::size_t count;
                         const float* samples = deep->getSamples(x, row, &count);
-                        DeepOps::flattenPixel(samples, count, stride, alphaIndex, &channels[0], nComps, dst);
+                        if (volumetric) {
+                            DeepOps::flattenPixelVolumetric(samples, count, stride, alphaIndex, &channels[0], nComps, dst, scratch);
+                        } else {
+                            DeepOps::flattenPixel(samples, count, stride, alphaIndex, &channels[0], nComps, dst);
+                        }
                     }
                 }
             }

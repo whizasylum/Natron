@@ -178,6 +178,31 @@ void flattenPixel(const float* samples,
                   float* out);
 
 /**
+ * @brief True if a sample of the pixel starts before another one, nearer, ends: the samples overlap in depth, and
+ * flattenPixel() and flattenPixelVolumetric() differ.
+ **/
+bool hasOverlap(const float* samples,
+                std::size_t count,
+                int stride);
+
+/**
+ * @brief Like flattenPixel(), with the samples that have a thickness (back > front) taken as volumes of uniform
+ * density, as "Interpreting OpenEXR Deep Pixels" defines it: the samples that overlap are first split at the
+ * depths where another sample starts or ends (a part of a sample has the alpha 1 - (1 - alpha)^(its share of
+ * the thickness), and its colour in proportion), then the parts that fill the same range of depth are merged
+ * into one sample, and the result is composited from the nearest to the farthest.
+ * Without overlap the result is the one of flattenPixel(). scratch is a buffer reused between calls.
+ **/
+void flattenPixelVolumetric(const float* samples,
+                            std::size_t count,
+                            int stride,
+                            int alphaIndex,
+                            const int* channels,
+                            int nOut,
+                            float* out,
+                            std::vector<float>& scratch);
+
+/**
  * @brief Merges images over roi. The result has the channels of all the inputs (a sample of an input without a
  * channel has 0 for it), in the order they are met. Null inputs are skipped; with eDeepMergeHoldout the first
  * entry of inputs is the image that is held out, and must be there.

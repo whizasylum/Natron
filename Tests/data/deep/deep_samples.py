@@ -2,7 +2,7 @@
 """The content of the deep OpenEXR files of this directory, and what the deep nodes must make of them.
 
 make_deep_files.py writes the files from samples_a() and samples_b(); the tests (Tests/gui/headless_deep_nodes.py,
-Tests/gui/test_deep_viewer.py) compute what they expect with flatten() and holdout(). No dependency.
+Tests/gui/test_deep_viewer.py) compute what they expect with flatten(), flatten_plain() and holdout(). No dependency.
 
     deepA.0001.exr, deepA.0002.exr  deep scan lines, 0 to 4 samples per pixel, not sorted by depth in the file
     deepB.0001.exr                  deep tiles (8x4), 0 to 2 samples per pixel
@@ -39,11 +39,54 @@ def samples_b(x, y, frame=1):
     return out
 
 
-def flatten(samples):
-    """The (r, g, b, a) of a pixel: its samples from the nearest to the farthest, each over the ones behind."""
+def flatten_plain(samples):
+    """The (r, g, b, a) of a pixel: its samples from the nearest to the farthest, each whole over the ones behind
+    (DeepToImage without "Volumetric composition")."""
     out = [0.0, 0.0, 0.0, 0.0]
     transparency = 1.0
     for _front, _back, rgba in sorted(samples, key=lambda s: (s[0], s[1])):
+        for c in range(4):
+            out[c] += rgba[c] * transparency
+        transparency *= 1.0 - rgba[3]
+    return tuple(out)
+
+
+def flatten(samples):
+    """The (r, g, b, a) of a pixel, the samples with a thickness being volumes of uniform density ("Interpreting
+    OpenEXR Deep Pixels"): what the deep nodes show. Between two depths where a sample starts or ends, the volumes
+    that are there are mixed; the samples without thickness are surfaces between those slices.
+    The same as flatten_plain() when no samples overlap."""
+    import math
+    depths = sorted(set(d for s in samples for d in s[:2]))
+    pieces = []     # (front, back, rgba), in the order of the composition
+    for i, depth in enumerate(depths):
+        pieces.extend(s for s in samples if s[0] == depth and s[1] == depth)
+        if i + 1 == len(depths):
+            break
+        end = depths[i + 1]
+        inside = [s for s in samples if s[1] > s[0] and s[0] <= depth and s[1] >= end]
+        if not inside:
+            continue
+        opaque = [s for s in inside if s[2][3] >= 1.0]
+        if opaque:
+            pieces.append((depth, end, tuple(sum(s[2][c] for s in opaque) / len(opaque) for c in range(4))))
+            continue
+        # optical depth of each volume in the slice, and its colour per unit of optical depth
+        total, colour, transparency = 0.0, [0.0, 0.0, 0.0], 1.0
+        for front, back, rgba in inside:
+            share = (end - depth) / (back - front)
+            u = -math.log1p(-rgba[3]) * share
+            total += u
+            transparency *= math.exp(-u)
+            for c in range(3):
+                # rgba / alpha is the colour of the volume; with no alpha the sample only emits light
+                colour[c] += rgba[c] / rgba[3] * u if rgba[3] > 0 else rgba[c] * share
+        alpha = 1.0 - transparency
+        scale = alpha / total if total > 0 else 1.0
+        pieces.append((depth, end, tuple(v * scale for v in colour) + (alpha,)))
+    out = [0.0, 0.0, 0.0, 0.0]
+    transparency = 1.0
+    for _front, _back, rgba in pieces:
         for c in range(4):
             out[c] += rgba[c] * transparency
         transparency *= 1.0 - rgba[3]

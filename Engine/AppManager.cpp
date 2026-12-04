@@ -1733,6 +1733,7 @@ AppManager::loadBuiltinNodePlugins(IOPluginsMap* /*readersMap*/,
     registerBuiltInPlugin<Teleport>(QString::fromUtf8(NATRON_IMAGES_PATH "teleport_icon.png"), false, false);
     registerBuiltInPlugin<DeepRead>(QString::fromUtf8(""), false, false);
     registerBuiltInPlugin<DeepMerge>(QString::fromUtf8(""), false, false);
+    registerBuiltInPlugin<DeepFromImage>(QString::fromUtf8(""), false, false);
     registerBuiltInPlugin<DeepToImage>(QString::fromUtf8(""), false, false);
     registerBuiltInPlugin<DiskCacheNode>(QString::fromUtf8(NATRON_IMAGES_PATH "diskcache_icon.png"), false, false);
     registerBuiltInPlugin<RotoPaint>(QString::fromUtf8(NATRON_IMAGES_PATH "GroupingIcons/Set2/paint_grouping_2.png"), false, false);
