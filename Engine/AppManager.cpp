@@ -134,6 +134,7 @@
 #include "Engine/Dot.h"
 #include "Engine/Teleport.h"
 #include "Engine/DeepNodes.h"
+#include "Engine/GeoNodes.h"
 #include "Engine/FileSystemModel.h"
 #include "Engine/GroupInput.h"
 #include "Engine/GroupOutput.h"
@@ -1756,6 +1757,17 @@ AppManager::loadBuiltinNodePlugins(IOPluginsMap* /*readersMap*/,
     registerBuiltInPlugin<DeepTransform>(QString::fromUtf8(""), false, false);
     registerBuiltInPlugin<DeepWrite>(QString::fromUtf8(""), false, false);
     registerBuiltInPlugin<DeepToImage>(QString::fromUtf8(""), false, false);
+    registerBuiltInPlugin<Axis>(QString::fromUtf8(""), false, false);
+    registerBuiltInPlugin<Camera>(QString::fromUtf8(""), false, false);
+    registerBuiltInPlugin<Card>(QString::fromUtf8(""), false, false);
+    registerBuiltInPlugin<Sphere>(QString::fromUtf8(""), false, false);
+    registerBuiltInPlugin<Cube>(QString::fromUtf8(""), false, false);
+    registerBuiltInPlugin<Cylinder>(QString::fromUtf8(""), false, false);
+    registerBuiltInPlugin<TransformGeo>(QString::fromUtf8(""), false, false);
+    registerBuiltInPlugin<SceneNode>(QString::fromUtf8(""), false, false);
+    registerBuiltInPlugin<Project3D>(QString::fromUtf8(""), false, false);
+    registerBuiltInPlugin<MergeMat>(QString::fromUtf8(""), false, false);
+    registerBuiltInPlugin<ScanlineRender>(QString::fromUtf8(""), false, false);
     registerBuiltInPlugin<DiskCacheNode>(QString::fromUtf8(NATRON_IMAGES_PATH "diskcache_icon.png"), false, false);
     registerBuiltInPlugin<RotoPaint>(QString::fromUtf8(NATRON_IMAGES_PATH "GroupingIcons/Set2/paint_grouping_2.png"), false, false);
     registerBuiltInPlugin<RotoNode>(QString::fromUtf8(NATRON_IMAGES_PATH "rotoNodeIcon.png"), false, false);

@@ -26,6 +26,7 @@ set(Tests_SOURCES
     Curve_Test.cpp
     DeepGraphRender_Test.cpp
     DeepImage_Test.cpp
+    Geo3D_Test.cpp
     DiskCache_Test.cpp
     DocumentationServer_Test.cpp
     ExpressionDepsRenderArgs_Test.cpp

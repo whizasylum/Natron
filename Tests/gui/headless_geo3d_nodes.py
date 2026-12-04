@@ -1,0 +1,240 @@
+# -*- coding: utf-8 -*-
+# ***** BEGIN LICENSE BLOCK *****
+# This file is part of Natron <https://natrongithub.github.io/>,
+# (C) 2018-2026 The Natron developers
+#
+# Natron is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# Natron is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Natron.  If not, see <http://www.gnu.org/licenses/gpl-2.0.html>
+# ***** END LICENSE BLOCK *****
+
+
+"""Headless test: the 3D nodes (Axis, Camera, Card, Sphere, TransformGeo, Scene, Project3D, ScanlineRender).
+
+Skipped without the PFM reader and writer of openfx-io (set OFX_PLUGIN_PATH), or without an OpenColorIO
+configuration for the writer (set OCIO).
+
+The picture is 64 x 36 and the image given to the objects is a gradient of that size. A camera with the default
+lens (focal 50, horizontal aperture 24.576) sees a width of 1 at the distance 50 / 24.576: a card, whose width is
+1, fills the picture exactly from there and the render is the image, pixel for pixel. Each case is rendered to a
+PFM file whose red, green and blue are compared at every pixel with what is expected:
+
+    card          Read -> Card -> ScanlineRender, Camera at that distance: the gradient
+    parent_axis   the same with the camera at the origin of an Axis that is at that distance
+    transform_geo the camera at the origin, the card moved away by a TransformGeo and its Axis
+    moved_away    the card moved out of the picture by a TransformGeo: black
+    disabled      that TransformGeo disabled: the gradient again (the geometry goes through a disabled node)
+    dot           the card through a Dot
+    background    a Card without an image, smaller, over the gradient as background: an opaque black
+                  rectangle, on the pixels whose centre it covers
+    scene         a Scene of the card and of that small card nearer to the camera: the same picture
+    projection    Project3D of the gradient from the camera onto a Sphere: seen by the same camera, the gradient
+                  where the sphere is and black around it
+    animated      the small card moves between frame 1 and frame 2: the scene is not kept from a frame to the other
+    reloaded      scene again, after the project is saved, closed and loaded
+"""
+
+import math
+import os
+import struct
+import tempfile
+
+import natronheadless
+
+WIDTH, HEIGHT = 64, 36
+DISTANCE = 50. / 24.576
+TOLERANCE = 2e-5
+PLUGIN = "fr.inria.built-in."
+
+
+def gradient(x, y):
+    """The colour of the pixel (x, y) of the image (y = 0 at the bottom)."""
+    return ((x + 1) / (WIDTH + 1.), (y + 1) / (HEIGHT + 1.), 0.5)
+
+
+def black(x, y):
+    return (0., 0., 0.)
+
+
+def write_gradient(path):
+    with open(path, "wb") as f:
+        f.write(b"PF\n%d %d\n-1.0\n" % (WIDTH, HEIGHT))
+        for y in range(HEIGHT):
+            for x in range(WIDTH):
+                f.write(struct.pack("<3f", *gradient(x, y)))
+
+
+def create(app, name, inputs=(), **params):
+    node = app.createNode(PLUGIN + name)
+    natronheadless.check(node is not None, "no %s node" % name)
+    for i, source in enumerate(inputs):
+        if source is not None:
+            natronheadless.check(node.connectInput(i, source), "%s: input %d cannot be connected" % (name, i))
+    for param, value in params.items():
+        p = node.getParam(param)
+        natronheadless.check(p is not None, "%s has no parameter %s" % (name, param))
+        if isinstance(value, tuple):
+            p.set(*value)
+        else:
+            p.set(value)
+    return node
+
+
+def make_write(app, source, path):
+    write = create(app, "Write", [source])
+    write.getParam("filename").set(path)
+    natronheadless.set_option(write, "encodingPluginChoice", "fr.inria.openfx.WritePFM")
+    natronheadless.set_option(write, "outputComponents", "RGB")
+    natronheadless.set_option(write, "formatType", "input")
+    write.getParam("ocioOutputSpace").set(write.getParam("ocioInputSpace").get())
+    return write
+
+
+def render_case(app, out, name, node, expected, frame=1, skip=None):
+    """Renders node and compares every pixel with expected(x, y), but those for which skip(x, y) is true."""
+    path = "%s/%s.%04d.pfm" % (out, name, frame)
+    write = make_write(app, node, "%s/%s.####.pfm" % (out, name))
+    app.render(write, frame, frame)
+    natronheadless.check_rendered(path)
+    points = [(x, y) for y in range(HEIGHT) for x in range(WIDTH) if skip is None or not skip(x, y)]
+    for (x, y), pixel in zip(points, natronheadless.read_pfm_pixels(path, points)):
+        want = expected(x, y)
+        natronheadless.check(max(abs(pixel[c] - want[c]) for c in range(3)) <= TOLERANCE,
+                             "%s at frame %d: pixel (%d, %d) is %r, expected %r" % (name, frame, x, y, pixel, want))
+    write.destroy()
+    print("%s at frame %d: %d pixels as expected" % (name, frame, len(points)))
+
+
+def small_card_covers(x, y, offset=0.):
+    """The pixels of a card of scale 0.25 that is 1 nearer to the camera than the card that fills the picture.
+
+    offset: how far it is moved along x, in the units of the scene.
+    """
+    zoom = DISTANCE / (DISTANCE - 1.)
+    half_w = 0.25 * zoom * WIDTH / 2.
+    half_h = half_w * HEIGHT / WIDTH
+    cx = WIDTH / 2. + offset * zoom * WIDTH
+    return abs(x + 0.5 - cx) < half_w and abs(y + 0.5 - HEIGHT / 2.) < half_h
+
+
+def geo3d_nodes(app):
+    """The test: raises Skipped if it cannot run here."""
+    natronheadless.require_plugins("fr.inria.openfx.WritePFM", "fr.inria.openfx.ReadPFM")
+    app.addFormat("geo3d %dx%d 1" % (WIDTH, HEIGHT))
+    fmt = app.getProjectParam("outputFormat")
+    options = [o for o in fmt.getOptions()]
+    natronheadless.check(any(o.startswith("geo3d") for o in options), "the format of the project cannot be set")
+    fmt.set([o.startswith("geo3d") for o in options].index(True))
+
+    with tempfile.TemporaryDirectory(prefix="natron_geo3d_nodes_", ignore_cleanup_errors=True) as tmp:
+        out = tmp.replace("\\", "/")
+        write_gradient(out + "/gradient.pfm")
+        image = app.createReader(out + "/gradient.pfm")
+        natronheadless.check(image is not None, "no Read node")
+        image.getParam("ocioOutputSpace").set(image.getParam("ocioInputSpace").get())
+
+        card = create(app, "Card", [image])
+        camera = create(app, "Camera", translate=(0., 0., DISTANCE))
+        render = create(app, "ScanlineRender", [None, card, camera])
+        render_case(app, out, "card", render, gradient)
+
+        # the camera on an axis
+        axis = create(app, "Axis", translate=(0., 0., DISTANCE))
+        on_axis = create(app, "Camera", [axis])
+        render.disconnectInput(2)
+        render.connectInput(2, on_axis)
+        render_case(app, out, "parent_axis", render, gradient)
+
+        # the card moved instead
+        away = create(app, "Axis", translate=(0., 0., -DISTANCE))
+        moved = create(app, "TransformGeo", [card, away])
+        still = create(app, "Camera")
+        render.disconnectInput(1)
+        render.connectInput(1, moved)
+        render.disconnectInput(2)
+        render.connectInput(2, still)
+        render_case(app, out, "transform_geo", render, gradient)
+
+        # out of the picture, then that node disabled
+        render.disconnectInput(2)
+        render.connectInput(2, camera)
+        away.getParam("translate").set(10., 0., 0.)
+        render_case(app, out, "moved_away", render, black)
+        moved.getParam("disableNode").set(True)
+        render_case(app, out, "disabled", render, gradient)
+        moved.getParam("disableNode").set(False)
+
+        dot = create(app, "Dot", [card])
+        render.disconnectInput(1)
+        render.connectInput(1, dot)
+        render_case(app, out, "dot", render, gradient)
+
+        # an object without an image is black and opaque; the background is under the scene
+        small = create(app, "Card", uniform_scale=0.25, translate=(0., 0., 1.))
+        small.setScriptName("Small")
+        natronheadless.check(small.getParam("image_aspect") is not None, "Card has no image_aspect")
+
+        def with_small(x, y, offset=0.):
+            return black(x, y) if small_card_covers(x, y, offset) else gradient(x, y)
+
+        natronheadless.check(sum(small_card_covers(x, y) for x in range(WIDTH) for y in range(HEIGHT)) == 32 * 18,
+                             "the small card is not where the test thinks")
+        over_bg = create(app, "ScanlineRender", [image, small, camera])
+        render_case(app, out, "background", over_bg, with_small)
+
+        scene = create(app, "Scene", [card, small])
+        render.disconnectInput(1)
+        render.connectInput(1, scene)
+        render.setScriptName("Render")
+        render_case(app, out, "scene", render, with_small)
+
+        # a projection seen by the camera that projects
+        projection = create(app, "Project3D", [image, camera])
+        sphere = create(app, "Sphere", [projection], radius=0.5, rows=40, columns=40)
+        projected = create(app, "ScanlineRender", [None, sphere, camera])
+        # the radius of the sphere in the picture, in pixels; its outline is made of straight faces
+        radius = 0.5 / math.sqrt(DISTANCE * DISTANCE - 0.25) * DISTANCE * WIDTH
+
+        def from_centre(x, y):
+            return math.hypot(x + 0.5 - WIDTH / 2., y + 0.5 - HEIGHT / 2.)
+
+        natronheadless.check(any(from_centre(x, y) > radius + 1 for x in range(WIDTH) for y in range(HEIGHT)),
+                             "the sphere fills the picture: the test does not see its outline")
+        render_case(app, out, "projection", projected,
+                    lambda x, y: gradient(x, y) if from_centre(x, y) < radius else black(x, y),
+                    skip=lambda x, y: abs(from_centre(x, y) - radius) <= 1.)
+
+        # animated: every frame has its own scene
+        translate = small.getParam("translate")
+        translate.setValueAtTime(0., 1, 0)
+        translate.setValueAtTime(0.1, 2, 0)
+        render_case(app, out, "animated", render, with_small, 1)
+        render_case(app, out, "animated", render, lambda x, y: with_small(x, y, 0.1), 2)
+        natronheadless.check(any(small_card_covers(x, y) != small_card_covers(x, y, 0.1)
+                                 for x in range(WIDTH) for y in range(HEIGHT)), "the card does not move in the picture")
+        translate.removeAnimation(0)
+        translate.set(0., 0., 1.)
+
+        # the project saved and loaded renders the same
+        project = out + "/geo3d.ntp"
+        app.saveProjectAs(project)
+        app.resetProject()
+        loaded = app.loadProject(project)
+        natronheadless.check(loaded is not None, "the project was not loaded")
+        natronheadless.check(loaded.getNode("Render") is not None, "no node Render in the project loaded")
+        natronheadless.check(abs(loaded.getNode("Small").getParam("uniform_scale").get() - 0.25) < 1e-9,
+                             "the scale of the card was not loaded")
+        render_case(loaded, out, "reloaded", loaded.getNode("Render"), with_small)
+        loaded.resetProject()
+
+
+natronheadless.run(geo3d_nodes)
