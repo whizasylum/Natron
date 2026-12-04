@@ -18,7 +18,8 @@
 # ***** END LICENSE BLOCK *****
 
 
-"""Headless test: the deep nodes (DeepRead, DeepMerge, DeepToImage, DeepFromImage, DeepConstant, DeepCrop) on the deep OpenEXR files of
+"""Headless test: the deep nodes (DeepRead, DeepMerge, DeepToImage, DeepFromImage, DeepConstant, DeepCrop, DeepRecolor,
+DeepTransform) on the deep OpenEXR files of
 Tests/data/deep.
 
 Skipped without the PFM reader and writer of openfx-io (set OFX_PLUGIN_PATH), or without an OpenColorIO
@@ -42,6 +43,9 @@ deep_samples.py (in the directory of the files) computes from the samples:
     combine_plain that DeepMerge -> DeepToImage without "Volumetric composition": each sample whole
     const_in_a    DeepMerge(A, DeepConstant of 4 slices from depth 12 to 20): the samples of A are inside the slices
     crop_z, crop_z_outside, crop_znear, crop_bbox, crop_bbox_outside   DeepCrop of that merge
+    recolor, recolor_target, recolor_in_b   DeepRecolor(A, the gradient): alone, with the alpha of the image, and
+                  merged with B
+    transform, transform_in_a   DeepTransform of B (pixels and depths), alone and merged with A
     image_far     the same with Z animated: 15 at frame 1, 100 (behind everything) at frame 2
     reloaded      holdout again, after the project is saved, closed and loaded
 
@@ -291,6 +295,45 @@ def deep_nodes(app):
         crop.getParam("keepOutsideBBox").set(True)
         render_case(app, ds, out, "crop_bbox_outside", crop,
                     lambda x, y: (0.0, 0.0, 0.0, 0.0) if in_box(x, y) else ds.flatten(a_in_const(x, y)))
+
+        # DeepRecolor: the samples of A with the colour of the gradient
+        recolor = app.createNode("fr.inria.built-in.DeepRecolor")
+        recolor.connectInput(0, a)
+        natronheadless.check(recolor.connectInput(1, image), "DeepRecolor cannot be connected to a Read")
+        render_case(app, ds, out, "recolor", recolor,
+                    lambda x, y: ds.flatten(ds.recolor(ds.samples_a(x, y, 1), gradient(x, y, ds))))
+        recolor.getParam("targetInputAlpha").set(True)
+        # the gradient is opaque: where A has samples, the image itself
+        render_case(app, ds, out, "recolor_target", recolor,
+                    lambda x, y: gradient(x, y, ds) if ds.samples_a(x, y, 1) else (0.0, 0.0, 0.0, 0.0))
+        natronheadless.check(all(max(abs(u - v) for u, v in zip(
+            ds.flatten(ds.recolor(ds.samples_a(x, y, 1), gradient(x, y, ds), True)), gradient(x, y, ds))) < 1e-9
+            for x in range(ds.WIDTH) for y in range(ds.HEIGHT) if ds.samples_a(x, y, 1)),
+            "recolor() with the alpha of the image does not give the image")
+        # and then merged with B: the samples keep their depths
+        recolor.getParam("targetInputAlpha").set(False)
+        recolored_in_b = app.createNode("fr.inria.built-in.DeepMerge")
+        recolored_in_b.connectInput(0, b)
+        recolored_in_b.connectInput(1, recolor)
+        render_case(app, ds, out, "recolor_in_b", recolored_in_b, lambda x, y: ds.flatten(
+            ds.samples_b(x, y) + ds.recolor(ds.samples_a(x, y, 1), gradient(x, y, ds))))
+
+        # DeepTransform: B moved by (3, -2) pixels and its depths by * 0.5 + 6 (18.25 -> 15.125, 12.5 - 13 ->
+        # 12.25 - 12.5), then merged with A
+        move = app.createNode("fr.inria.built-in.DeepTransform")
+        move.connectInput(0, b)
+        move.getParam("translate").set(3, -2, 6)
+        move.getParam("zScale").set(0.5)
+
+        def moved_b(x, y):
+            return [(f * 0.5 + 6, k * 0.5 + 6, rgba) for f, k, rgba in ds.samples_b(x - 3, y + 2)]
+
+        render_case(app, ds, out, "transform", move, lambda x, y: ds.flatten(moved_b(x, y)))
+        moved_in_a = app.createNode("fr.inria.built-in.DeepMerge")
+        moved_in_a.connectInput(0, a)
+        moved_in_a.connectInput(1, move)
+        render_case(app, ds, out, "transform_in_a", moved_in_a,
+                    lambda x, y: ds.flatten(ds.samples_a(x, y, 1) + moved_b(x, y)))
 
         # the errors
         missing = deep_read(app, "no_such_file.####.exr", 1, 1)

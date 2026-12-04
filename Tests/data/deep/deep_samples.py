@@ -107,6 +107,32 @@ def crop_z(samples, near, far, keep_outside=False):
     return [s for s in samples if (near <= s[0] <= far) != keep_outside]
 
 
+def recolor(samples, pixel, target_alpha=False):
+    """DeepRecolor: the samples with the colour of pixel (premultiplied r, g, b, a) shared in proportion to their
+    alpha; with target_alpha their alpha is changed so that together they have the alpha of pixel."""
+    import math
+    if not samples:
+        return []
+    deep_alpha = 1.0
+    for s in samples:
+        deep_alpha *= 1.0 - s[2][3]
+    deep_alpha = 1.0 - deep_alpha
+    alphas = [s[2][3] for s in samples]
+    if target_alpha and pixel[3] != deep_alpha:
+        if 0.0 < deep_alpha < 1.0 and pixel[3] < 1.0:
+            power = math.log(1.0 - pixel[3]) / math.log(1.0 - deep_alpha)
+            alphas = [1.0 - (1.0 - a) ** power for a in alphas]
+        else:
+            alphas = [1.0 - (1.0 - pixel[3]) ** (1.0 / len(samples))] * len(samples)
+    out = []
+    for (front, back, _rgba), a in zip(samples, alphas):
+        if pixel[3] > 0:
+            out.append((front, back, tuple(v / pixel[3] * a for v in pixel[:3]) + (a,)))
+        else:
+            out.append((front, back, tuple(v / len(samples) for v in pixel[:3]) + (a,)))
+    return out
+
+
 def holdout(main, holders):
     """The samples of main, each multiplied by the transparency of the samples of holders strictly in front."""
     out = []

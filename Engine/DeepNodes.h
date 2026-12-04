@@ -49,6 +49,11 @@ NATRON_NAMESPACE_ENTER
 #define kDeepToImageParamVolumetric "volumetricComposition"
 #define PLUGINID_NATRON_DEEPCONSTANT (NATRON_ORGANIZATION_DOMAIN_TOPLEVEL "." NATRON_ORGANIZATION_DOMAIN_SUB ".built-in.DeepConstant")
 #define PLUGINID_NATRON_DEEPCROP (NATRON_ORGANIZATION_DOMAIN_TOPLEVEL "." NATRON_ORGANIZATION_DOMAIN_SUB ".built-in.DeepCrop")
+#define PLUGINID_NATRON_DEEPRECOLOR (NATRON_ORGANIZATION_DOMAIN_TOPLEVEL "." NATRON_ORGANIZATION_DOMAIN_SUB ".built-in.DeepRecolor")
+#define kDeepRecolorParamTargetInputAlpha "targetInputAlpha"
+#define PLUGINID_NATRON_DEEPTRANSFORM (NATRON_ORGANIZATION_DOMAIN_TOPLEVEL "." NATRON_ORGANIZATION_DOMAIN_SUB ".built-in.DeepTransform")
+#define kDeepTransformParamTranslate "translate"
+#define kDeepTransformParamZScale "zScale"
 #define kDeepConstantParamColor "color"
 #define kDeepConstantParamFront "front"
 #define kDeepConstantParamBack "back"
@@ -344,6 +349,121 @@ private:
 
     KnobBoolWPtr _useZNear, _useZFar, _keepOutsideZ, _useBBox, _keepOutsideBBox;
     KnobDoubleWPtr _zNear, _zFar, _bboxBottomLeft, _bboxTopRight;
+};
+
+/**
+ * @brief Gives the samples of deep data the colour of an image: in each pixel the colour of the image is shared
+ * between the samples so that, flattened, they give that colour.
+ **/
+class DeepRecolor
+    : public DeepEffect
+{
+public:
+
+    static EffectInstance* BuildEffect(NodePtr n)
+    {
+        return new DeepRecolor(n);
+    }
+
+    DeepRecolor(NodePtr n)
+        : DeepEffect(n)
+    {
+    }
+
+    virtual std::string getPluginID() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return PLUGINID_NATRON_DEEPRECOLOR;
+    }
+
+    virtual std::string getPluginLabel() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return "DeepRecolor";
+    }
+
+    virtual std::string getPluginDescription() const OVERRIDE FINAL WARN_UNUSED_RETURN;
+    virtual int getNInputs() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return 2;
+    }
+
+    virtual bool isInputOptional(int inputNb) const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return inputNb != 0;
+    }
+
+    virtual std::string getInputLabel(int inputNb) const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return inputNb == 0 ? "Depth" : "Color";
+    }
+
+    virtual bool isDeepInput(int inputNb) const OVERRIDE FINAL
+    {
+        return inputNb == 0;
+    }
+
+private:
+
+    virtual void initializeKnobs() OVERRIDE FINAL;
+    virtual DeepImageConstPtr renderDeep(const DeepRenderArgs& args) OVERRIDE FINAL;
+
+    KnobBoolWPtr _targetInputAlpha;
+};
+
+/**
+ * @brief Moves the samples: in the image by a whole number of pixels, and in depth (depth * scale + translation).
+ **/
+class DeepTransform
+    : public DeepEffect
+{
+public:
+
+    static EffectInstance* BuildEffect(NodePtr n)
+    {
+        return new DeepTransform(n);
+    }
+
+    DeepTransform(NodePtr n)
+        : DeepEffect(n)
+    {
+    }
+
+    virtual std::string getPluginID() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return PLUGINID_NATRON_DEEPTRANSFORM;
+    }
+
+    virtual std::string getPluginLabel() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return "DeepTransform";
+    }
+
+    virtual std::string getPluginDescription() const OVERRIDE FINAL WARN_UNUSED_RETURN;
+    virtual int getNInputs() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return 1;
+    }
+
+    virtual bool isInputOptional(int /*inputNb*/) const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return false;
+    }
+
+    virtual std::string getInputLabel(int /*inputNb*/) const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return "Deep";
+    }
+
+    virtual StatusEnum getRegionOfDefinition(U64 hash, double time, const RenderScale & scale, ViewIdx view, RectD* rod) OVERRIDE FINAL WARN_UNUSED_RETURN;
+
+private:
+
+    virtual void initializeKnobs() OVERRIDE FINAL;
+    virtual DeepImageConstPtr renderDeep(const DeepRenderArgs& args) OVERRIDE FINAL;
+
+    /// The translation in the image at a time, in whole pixels
+    void getPixelTranslation(double time, int* tx, int* ty) const;
+
+    KnobDoubleWPtr _translate, _zScale;
 };
 
 struct DeepReadPrivate;

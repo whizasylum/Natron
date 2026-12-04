@@ -1736,6 +1736,8 @@ AppManager::loadBuiltinNodePlugins(IOPluginsMap* /*readersMap*/,
     registerBuiltInPlugin<DeepFromImage>(QString::fromUtf8(""), false, false);
     registerBuiltInPlugin<DeepConstant>(QString::fromUtf8(""), false, false);
     registerBuiltInPlugin<DeepCrop>(QString::fromUtf8(""), false, false);
+    registerBuiltInPlugin<DeepRecolor>(QString::fromUtf8(""), false, false);
+    registerBuiltInPlugin<DeepTransform>(QString::fromUtf8(""), false, false);
     registerBuiltInPlugin<DeepToImage>(QString::fromUtf8(""), false, false);
     registerBuiltInPlugin<DiskCacheNode>(QString::fromUtf8(NATRON_IMAGES_PATH "diskcache_icon.png"), false, false);
     registerBuiltInPlugin<RotoPaint>(QString::fromUtf8(NATRON_IMAGES_PATH "GroupingIcons/Set2/paint_grouping_2.png"), false, false);

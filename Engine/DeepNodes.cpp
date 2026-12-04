@@ -399,6 +399,267 @@ DeepCrop::renderDeep(const DeepRenderArgs& args)
 } // DeepCrop::renderDeep
 
 std::string
+DeepRecolor::getPluginDescription() const
+{
+    return "Gives the samples of the Depth input the colour of the image of the Color input (premultiplied): in each "
+           "pixel the colour is shared between the samples in proportion to their alpha, so that the samples "
+           "flattened give the colour of the image where the two inputs have the same alpha.";
+}
+
+void
+DeepRecolor::initializeKnobs()
+{
+    KnobPagePtr page = AppManager::createKnob<KnobPage>( this, tr("Controls") );
+    KnobBoolPtr target = AppManager::createKnob<KnobBool>( this, tr("Target input alpha") );
+
+    target->setName(kDeepRecolorParamTargetInputAlpha);
+    target->setAnimationEnabled(false);
+    target->setDefaultValue(false);
+    target->setHintToolTip( tr("When checked, the alpha of the samples is changed too, so that the samples flattened "
+                               "have the alpha of the image, and exactly its colour. When unchecked, the samples keep "
+                               "their alpha.") );
+    page->addKnob(target);
+    _targetInputAlpha = target;
+}
+
+DeepImageConstPtr
+DeepRecolor::renderDeep(const DeepRenderArgs& args)
+{
+    DeepImageConstPtr input = getDeepInput(0, args);
+
+    if ( !input || isAborted(args) ) {
+        return input;
+    }
+    ImagePtr colour = getImageInput(1, args);
+    if ( !colour || isAborted(args) ) {
+        return isAborted(args) ? DeepImageConstPtr() : input;
+    }
+    const bool targetAlpha = _targetInputAlpha.lock()->getValueAtTime(args.time);
+
+    // The channels of the input, with R, G, B and A added if they are not there
+    std::vector<std::string> channels = input->getChannels();
+    static const char* const names[4] = { "R", "G", "B", "A" };
+    int rgba[4];
+    for (int c = 0; c < 4; ++c) {
+        std::vector<std::string>::const_iterator found = std::find(channels.begin(), channels.end(), names[c]);
+        if ( found == channels.end() ) {
+            rgba[c] = (int)channels.size();
+            channels.push_back(names[c]);
+        } else {
+            rgba[c] = (int)( found - channels.begin() );
+        }
+    }
+    const int inAlpha = input->getAlphaIndex();
+    const int inStride = input->getStride();
+    const int inChannels = input->getChannelsCount();
+    DeepImagePtr ret = std::make_shared<DeepImage>(args.roi, channels);
+    const int stride = ret->getStride();
+    std::vector<unsigned int> counts( (std::size_t)args.roi.width() * args.roi.height(), 0 );
+    {
+        std::size_t i = 0;
+        for (int y = args.roi.y1; y < args.roi.y2; ++y) {
+            for (int x = args.roi.x1; x < args.roi.x2; ++x, ++i) {
+                counts[i] = (unsigned int)input->getSampleCount(x, y);
+            }
+        }
+    }
+    ret->allocate(counts);
+
+    const int nComps = (int)colour->getComponentsCount();
+    const RectI colourBounds = colour->getBounds();
+    Image::ReadAccess acc( colour.get() );
+    for (int y = args.roi.y1; y < args.roi.y2; ++y) {
+        if ( isAborted(args) ) {
+            return DeepImageConstPtr();
+        }
+        for (int x = args.roi.x1; x < args.roi.x2; ++x) {
+            std::size_t count;
+            const float* src = input->getSamples(x, y, &count);
+            if (!count) {
+                continue;
+            }
+            // the colour of the image at this pixel, transparent black outside it
+            double pix[4] = { 0., 0., 0., 0. };
+            const float* p = colourBounds.contains(x, y) ? (const float*)acc.pixelAt(x, y) : NULL;
+            if (p) {
+                if (nComps == 1) {
+                    pix[3] = p[0];
+                } else {
+                    for (int c = 0; c < std::min(nComps, 4); ++c) {
+                        pix[c] = p[c];
+                    }
+                    if (nComps < 4) {
+                        pix[3] = 1.;
+                    }
+                }
+            }
+            const double imageAlpha = std::max( 0., std::min(1., pix[3]) );
+            // the alpha of the samples flattened
+            double transparency = 1.;
+            for (std::size_t s = 0; s < count; ++s) {
+                const double a = (inAlpha >= 0) ? std::max( 0., std::min( 1., (double)src[s * inStride + DeepImage::eFirstChannel + inAlpha] ) ) : 1.;
+                transparency *= 1. - a;
+            }
+            const double deepAlpha = 1. - transparency;
+            // the exponent that gives the samples the alpha of the image: (1 - a)^power
+            double power = 1.;
+            bool evenly = false; // the alpha cannot be reached by a power: each sample gets the same alpha
+            if (targetAlpha) {
+                if ( (deepAlpha <= 0.) || (deepAlpha >= 1.) || (imageAlpha >= 1.) ) {
+                    evenly = (imageAlpha != deepAlpha);
+                } else {
+                    power = std::log1p(-imageAlpha) / std::log1p(-deepAlpha);
+                }
+            }
+            // the colour of the image without its alpha; an image without alpha here only gives light
+            const double unpremult = (imageAlpha > 0.) ? 1. / imageAlpha : 0.;
+            float* dst = ret->getMutableSamples(x, y, &count);
+            for (std::size_t s = 0; s < count; ++s, src += inStride, dst += stride) {
+                dst[DeepImage::eFront] = src[DeepImage::eFront];
+                dst[DeepImage::eBack] = src[DeepImage::eBack];
+                std::copy(src + DeepImage::eFirstChannel, src + DeepImage::eFirstChannel + inChannels, dst + DeepImage::eFirstChannel);
+                double a = (inAlpha >= 0) ? std::max( 0., std::min( 1., (double)src[DeepImage::eFirstChannel + inAlpha] ) ) : 1.;
+                if (targetAlpha) {
+                    if (evenly) {
+                        a = (imageAlpha >= 1.) ? 1. : -std::expm1(std::log1p(-imageAlpha) / count);
+                    } else if (power != 1.) {
+                        a = (a >= 1.) ? 1. : -std::expm1( power * std::log1p(-a) );
+                    }
+                }
+                dst[DeepImage::eFirstChannel + rgba[3]] = (float)a;
+                for (int c = 0; c < 3; ++c) {
+                    dst[DeepImage::eFirstChannel + rgba[c]] = (float)( (imageAlpha > 0.) ? pix[c] * unpremult * a : pix[c] / count );
+                }
+            }
+        }
+    }
+
+    return ret;
+} // DeepRecolor::renderDeep
+
+std::string
+DeepTransform::getPluginDescription() const
+{
+    return "Moves the samples. In the image, by the x and y of Translate rounded to whole pixels: the samples are not "
+           "filtered. In depth: the depths are multiplied by Z scale, then the z of Translate is added.";
+}
+
+void
+DeepTransform::initializeKnobs()
+{
+    KnobPagePtr page = AppManager::createKnob<KnobPage>( this, tr("Controls") );
+    KnobDoublePtr translate = AppManager::createKnob<KnobDouble>(this, tr("Translate"), 3);
+
+    translate->setName(kDeepTransformParamTranslate);
+    for (int i = 0; i < 3; ++i) {
+        translate->setDefaultValue(0., i);
+    }
+    translate->setHintToolTip( tr("x and y: pixels, rounded to whole pixels. z: added to the depths.") );
+    page->addKnob(translate);
+    _translate = translate;
+
+    KnobDoublePtr zScale = AppManager::createKnob<KnobDouble>( this, tr("Z scale") );
+    zScale->setName(kDeepTransformParamZScale);
+    zScale->setDefaultValue(1.);
+    zScale->setHintToolTip( tr("Multiplies the depths, before the translation.") );
+    page->addKnob(zScale);
+    _zScale = zScale;
+}
+
+void
+DeepTransform::getPixelTranslation(double time,
+                                   int* tx,
+                                   int* ty) const
+{
+    KnobDoublePtr k = _translate.lock();
+
+    *tx = (int)std::floor(k->getValueAtTime(time, 0) + 0.5);
+    *ty = (int)std::floor(k->getValueAtTime(time, 1) + 0.5);
+}
+
+StatusEnum
+DeepTransform::getRegionOfDefinition(U64 hash,
+                                     double time,
+                                     const RenderScale & scale,
+                                     ViewIdx view,
+                                     RectD* rod)
+{
+    const StatusEnum stat = DeepEffect::getRegionOfDefinition(hash, time, scale, view, rod);
+
+    if (stat == eStatusFailed) {
+        return stat;
+    }
+    int tx, ty;
+    getPixelTranslation(time, &tx, &ty);
+    rod->x1 += tx;
+    rod->x2 += tx;
+    rod->y1 += ty;
+    rod->y2 += ty;
+
+    return stat;
+}
+
+DeepImageConstPtr
+DeepTransform::renderDeep(const DeepRenderArgs& args)
+{
+    int tx, ty;
+
+    getPixelTranslation(args.time, &tx, &ty);
+    const double tz = _translate.lock()->getValueAtTime(args.time, 2);
+    const double zScale = _zScale.lock()->getValueAtTime(args.time);
+    DeepRenderArgs inputArgs = args;
+    inputArgs.roi.x1 -= tx;
+    inputArgs.roi.x2 -= tx;
+    inputArgs.roi.y1 -= ty;
+    inputArgs.roi.y2 -= ty;
+    DeepImageConstPtr input = getDeepInput(0, inputArgs);
+    if ( !input || isAborted(args) ) {
+        return input;
+    }
+    if ( (tx == 0) && (ty == 0) && (tz == 0.) && (zScale == 1.) ) {
+        return input;
+    }
+    DeepImagePtr ret = std::make_shared<DeepImage>( args.roi, input->getChannels() );
+    const int stride = ret->getStride();
+    std::vector<unsigned int> counts( (std::size_t)args.roi.width() * args.roi.height(), 0 );
+    {
+        std::size_t i = 0;
+        for (int y = args.roi.y1; y < args.roi.y2; ++y) {
+            for (int x = args.roi.x1; x < args.roi.x2; ++x, ++i) {
+                counts[i] = (unsigned int)input->getSampleCount(x - tx, y - ty);
+            }
+        }
+    }
+    ret->allocate(counts);
+    for (int y = args.roi.y1; y < args.roi.y2; ++y) {
+        if ( isAborted(args) ) {
+            return DeepImageConstPtr();
+        }
+        for (int x = args.roi.x1; x < args.roi.x2; ++x) {
+            std::size_t count;
+            const float* src = input->getSamples(x - tx, y - ty, &count);
+            if (!count) {
+                continue;
+            }
+            float* dst = ret->getMutableSamples(x, y, &count);
+            std::copy(src, src + count * stride, dst);
+            for (std::size_t s = 0; s < count; ++s, dst += stride) {
+                const float front = (float)(dst[DeepImage::eFront] * zScale + tz);
+                const float back = (float)(dst[DeepImage::eBack] * zScale + tz);
+                // a negative scale turns the sample around
+                dst[DeepImage::eFront] = std::min(front, back);
+                dst[DeepImage::eBack] = std::max(front, back);
+            }
+        }
+    }
+    if (zScale < 0.) {
+        ret->sortSamples();
+    }
+
+    return ret;
+} // DeepTransform::renderDeep
+
+std::string
 DeepFromImage::getPluginDescription() const
 {
     return "Makes deep data from an image: each pixel that is not transparent black gives one sample, at the depth read "
