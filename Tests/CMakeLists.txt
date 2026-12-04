@@ -25,6 +25,7 @@ set(Tests_SOURCES
     CacheHolderID_Test.cpp
     Curve_Test.cpp
     DeepGraphRender_Test.cpp
+    DeepImage_Test.cpp
     DiskCache_Test.cpp
     DocumentationServer_Test.cpp
     ExpressionDepsRenderArgs_Test.cpp
@@ -544,6 +545,10 @@ set_property(TEST headless.pyplug_rebound_app headless.unsaved_project_path APPE
 set_property(TEST headless.append_natron_path APPEND PROPERTY ENVIRONMENT
     "NATRON_PLUGIN_PATH=${CMAKE_CURRENT_SOURCE_DIR}/data/append-natron-path/init"
     "NATRON_TEST_APPENDED_PATH=${CMAKE_CURRENT_SOURCE_DIR}/data/append-natron-path/appended"
+    "PYTHONDONTWRITEBYTECODE=1")
+# the deep OpenEXR files of the deep nodes test
+set_property(TEST headless.deep_nodes APPEND PROPERTY ENVIRONMENT
+    "NATRON_TEST_DEEP_DATA=${CMAKE_CURRENT_SOURCE_DIR}/data/deep"
     "PYTHONDONTWRITEBYTECODE=1")
 # natron-python, which does not run Natron's Python initialization: a PySide call with an argument of
 # the wrong type raises TypeError (#2127)

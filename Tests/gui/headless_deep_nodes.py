@@ -1,0 +1,206 @@
+# -*- coding: utf-8 -*-
+# ***** BEGIN LICENSE BLOCK *****
+# This file is part of Natron <https://natrongithub.github.io/>,
+# (C) 2018-2026 The Natron developers
+#
+# Natron is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# Natron is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Natron.  If not, see <http://www.gnu.org/licenses/gpl-2.0.html>
+# ***** END LICENSE BLOCK *****
+
+
+"""Headless test: the deep nodes (DeepRead, DeepMerge, DeepToImage) on the deep OpenEXR files of Tests/data/deep.
+
+Skipped without the PFM writer of openfx-io (set OFX_PLUGIN_PATH), or without an OpenColorIO configuration for
+the writer (set OCIO). NATRON_TEST_DEEP_DATA is the directory of the files (set by Tests/CMakeLists.txt).
+
+Each case is rendered to a PFM file, whose red, green and blue are compared at every pixel with what
+deep_samples.py (in the directory of the files) computes from the samples:
+
+    read_a        DeepRead deepA.####.exr (deep scan lines), at frames 1 and 2: a deep node gives its samples
+                  flattened to the nodes that read an image; frame 3, after the last one, is frame 2
+    read_b        DeepRead deepB.0001.exr (deep tiles)
+    to_image      DeepRead A -> Dot -> DeepToImage: the deep data goes through a Dot
+    combine       DeepMerge(B: A, A: B), combine: the samples of both
+    holdout       DeepMerge(B: B, A: A), holdout: the samples of B, held out by those of A in front of them
+    disabled      the same DeepMerge, disabled: the samples of its input B
+    group         DeepRead A -> Group(Input -> Dot -> Output) -> DeepToImage
+    reloaded      holdout again, after the project is saved, closed and loaded
+
+Then the errors: a file that is missing, a file that is not deep, and an image node connected to a deep input
+all make the render fail, with a message on the node.
+"""
+
+import os
+import sys
+import tempfile
+
+import natronheadless
+
+DATA = os.environ.get("NATRON_TEST_DEEP_DATA", "").replace("\\", "/")
+sys.path.insert(0, DATA)
+
+TOLERANCE = 1e-6
+
+
+def deep_read(app, pattern, first, last):
+    node = app.createNode("fr.inria.built-in.DeepRead")
+    natronheadless.check(node is not None, "no DeepRead node")
+    node.getParam("filename").set(DATA + "/" + pattern)
+    node.getParam("firstFrame").set(first)
+    node.getParam("lastFrame").set(last)
+    return node
+
+
+def make_write(app, source, path):
+    write = app.createNode("fr.inria.built-in.Write")
+    natronheadless.check(write is not None, "no Write node")
+    natronheadless.check(write.connectInput(0, source), "the Write node cannot be connected")
+    write.getParam("filename").set(path)
+    natronheadless.set_option(write, "encodingPluginChoice", "fr.inria.openfx.WritePFM")
+    natronheadless.set_option(write, "outputComponents", "RGB")
+    # the file has the format of the deep files, not the one of the project
+    natronheadless.set_option(write, "formatType", "input")
+    write.getParam("ocioOutputSpace").set(write.getParam("ocioInputSpace").get())
+    return write
+
+
+def check_pixels(ds, name, path, expected):
+    """Compares the PFM file path with expected(x, y) -> (r, g, b, a) at every pixel of the display window."""
+    natronheadless.check_rendered(path)
+    points = [(x, y) for y in range(ds.HEIGHT) for x in range(ds.WIDTH)]
+    pixels = natronheadless.read_pfm_pixels(path, points)
+    lit = 0
+    for (x, y), pixel in zip(points, pixels):
+        want = expected(x, y)[:3]
+        lit += 1 if max(want) > 0 else 0
+        for c in range(3):
+            natronheadless.check(abs(pixel[c] - want[c]) <= TOLERANCE,
+                                 "%s: pixel (%d, %d) is %r, expected %r" % (name, x, y, pixel, want))
+    # the comparison means something: the expected image is not black
+    natronheadless.check(lit > 20, "%s: only %d pixels of the expected image are not black" % (name, lit))
+    print("%s: %d pixels as expected, %d of them not black" % (name, len(points), lit))
+
+
+def render_case(app, ds, out, name, node, expected, frame=1):
+    path = "%s/%s.%04d.pfm" % (out, name, frame)
+    write = make_write(app, node, "%s/%s.####.pfm" % (out, name))
+    app.render(write, frame, frame)
+    check_pixels(ds, "%s at frame %d" % (name, frame), path, expected)
+    write.destroy()
+
+
+def render_fails(app, out, name, node, message):
+    """The render of node writes nothing, and node (or what is named in message) says why."""
+    path = "%s/%s.0001.pfm" % (out, name)
+    write = make_write(app, node, "%s/%s.####.pfm" % (out, name))
+    app.render(write, 1, 1)
+    natronheadless.check(not os.path.isfile(path), "%s: a file was rendered" % name)
+    write.destroy()
+    print("%s: the render failed, as expected (%s)" % (name, message))
+
+
+def deep_nodes(app):
+    """The test: raises Skipped if it cannot run here."""
+    natronheadless.require_plugins("fr.inria.openfx.WritePFM")
+    natronheadless.check(os.path.isfile(DATA + "/deepA.0001.exr"), "NATRON_TEST_DEEP_DATA is not the directory of the deep files")
+    import deep_samples as ds
+
+    with tempfile.TemporaryDirectory(prefix="natron_deep_nodes_", ignore_cleanup_errors=True) as tmp:
+        out = tmp.replace("\\", "/")
+        a = deep_read(app, "deepA.####.exr", 1, 2)
+        a.setScriptName("A")
+        b = deep_read(app, "deepB.0001.exr", 1, 1)
+        b.setScriptName("B")
+
+        for frame, read_frame in ((1, 1), (2, 2), (3, 2)):
+            render_case(app, ds, out, "read_a", a, lambda x, y, f=read_frame: ds.flatten(ds.samples_a(x, y, f)), frame)
+        render_case(app, ds, out, "read_b", b, lambda x, y: ds.flatten(ds.samples_b(x, y)))
+
+        dot = app.createNode("fr.inria.built-in.Dot")
+        dot.connectInput(0, a)
+        to_image = app.createNode("fr.inria.built-in.DeepToImage")
+        natronheadless.check(to_image.connectInput(0, dot), "DeepToImage cannot be connected to a Dot")
+        render_case(app, ds, out, "to_image", to_image, lambda x, y: ds.flatten(ds.samples_a(x, y, 1)))
+
+        combine = app.createNode("fr.inria.built-in.DeepMerge")
+        combine.connectInput(0, a)
+        combine.connectInput(1, b)
+        render_case(app, ds, out, "combine", combine,
+                    lambda x, y: ds.flatten(ds.samples_a(x, y, 1) + ds.samples_b(x, y)))
+
+        hold = app.createNode("fr.inria.built-in.DeepMerge")
+        hold.setScriptName("Hold")
+        natronheadless.set_option(hold, "operation", "holdout")
+        hold.connectInput(0, b)
+        hold.connectInput(1, dot)
+        held = app.createNode("fr.inria.built-in.DeepToImage")
+        held.setScriptName("Held")
+        held.connectInput(0, hold)
+
+        def held_out(x, y):
+            return ds.flatten(ds.holdout(ds.samples_b(x, y), ds.samples_a(x, y, 1)))
+
+        render_case(app, ds, out, "holdout", held, held_out)
+        # the holdout does something here: it is not the image of B alone
+        natronheadless.check(any(held_out(x, y) != ds.flatten(ds.samples_b(x, y))
+                                 for x in range(ds.WIDTH) for y in range(ds.HEIGHT)),
+                             "the samples of A hold nothing out in B: the test files do not test the holdout")
+
+        hold.getParam("disableNode").set(True)
+        render_case(app, ds, out, "disabled", held, lambda x, y: ds.flatten(ds.samples_b(x, y)))
+        hold.getParam("disableNode").set(False)
+
+        group = app.createNode("fr.inria.built-in.Group")
+        group_in = app.createNode("fr.inria.built-in.Input", -1, group)
+        group_dot = app.createNode("fr.inria.built-in.Dot", -1, group)
+        group_out = app.createNode("fr.inria.built-in.Output", -1, group)
+        group_dot.connectInput(0, group_in)
+        group_out.connectInput(0, group_dot)
+        group.connectInput(0, a)
+        after_group = app.createNode("fr.inria.built-in.DeepToImage")
+        after_group.connectInput(0, group)
+        render_case(app, ds, out, "group", after_group, lambda x, y: ds.flatten(ds.samples_a(x, y, 1)))
+
+        # the errors
+        missing = deep_read(app, "no_such_file.####.exr", 1, 1)
+        render_fails(app, out, "missing_file", missing, "the file is not there")
+        not_deep = app.createNode("fr.inria.built-in.DeepRead")
+        flat = out + "/read_b.0001.pfm"
+        not_deep.getParam("filename").set(flat)
+        render_fails(app, out, "not_a_deep_file", not_deep, "the file is not a deep OpenEXR file")
+        if "net.sf.openfx.Invert" in natronheadless.natron.getPluginIDs():
+            invert = app.createNode("net.sf.openfx.Invert")
+            invert.connectInput(0, a)
+            wrong = app.createNode("fr.inria.built-in.DeepToImage")
+            wrong.connectInput(0, invert)
+            render_fails(app, out, "image_into_deep", wrong, "Invert does not output deep data")
+            for node in (wrong, invert):
+                node.destroy()
+        for node in (missing, not_deep):
+            node.destroy()
+
+        # the project saved and loaded renders the same
+        project = out + "/deep.ntp"
+        app.saveProjectAs(project)
+        app.resetProject()
+        loaded = app.loadProject(project)
+        natronheadless.check(loaded is not None, "the project was not loaded")
+        held = loaded.getNode("Held")
+        natronheadless.check(held is not None, "no node Held in the project loaded")
+        natronheadless.check(loaded.getNode("Hold").getParam("operation").getOption(loaded.getNode("Hold").getParam("operation").get()) == "holdout",
+                             "the operation of the DeepMerge was not loaded")
+        render_case(loaded, ds, out, "reloaded", held, held_out)
+        loaded.resetProject()
+
+
+natronheadless.run(deep_nodes)

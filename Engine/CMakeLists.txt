@@ -82,6 +82,7 @@ target_link_libraries(NatronEngine
         Boost::headers
         Boost::serialization
         PkgConfig::Cairo
+        OpenEXR::OpenEXR
     PRIVATE
         ${SHIBOKEN_LIB}
         ${PYSIDE_LIB}
