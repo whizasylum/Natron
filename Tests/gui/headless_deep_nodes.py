@@ -18,7 +18,7 @@
 # ***** END LICENSE BLOCK *****
 
 
-"""Headless test: the deep nodes (DeepRead, DeepMerge, DeepToImage, DeepFromImage) on the deep OpenEXR files of
+"""Headless test: the deep nodes (DeepRead, DeepMerge, DeepToImage, DeepFromImage, DeepConstant, DeepCrop) on the deep OpenEXR files of
 Tests/data/deep.
 
 Skipped without the PFM reader and writer of openfx-io (set OFX_PLUGIN_PATH), or without an OpenColorIO
@@ -40,6 +40,8 @@ deep_samples.py (in the directory of the files) computes from the samples:
     image_in_a    DeepMerge(A, that DeepFromImage): the gradient behind the samples of A nearer than 15 and in front
                   of the others; the image is asked by a deep node that another node renders
     combine_plain that DeepMerge -> DeepToImage without "Volumetric composition": each sample whole
+    const_in_a    DeepMerge(A, DeepConstant of 4 slices from depth 12 to 20): the samples of A are inside the slices
+    crop_z, crop_z_outside, crop_znear, crop_bbox, crop_bbox_outside   DeepCrop of that merge
     image_far     the same with Z animated: 15 at frame 1, 100 (behind everything) at frame 2
     reloaded      holdout again, after the project is saved, closed and loaded
 
@@ -241,6 +243,54 @@ def deep_nodes(app):
                                  if max(abs(u - v) for u, v in zip(combined_plain(x, y), ds.flatten(
                                      ds.samples_a(x, y, 1) + ds.samples_b(x, y)))) > 0.01) >= 4,
                              "the samples of the test files do not overlap: the volumetric composition is not tested")
+
+        # a constant cut in 4 slices, from 12 to 20: volumes that the samples of A cross
+        colour = (0.125, 0.25, 0.0625, 0.5)
+        const = app.createNode("fr.inria.built-in.DeepConstant")
+        const.getParam("color").set(*colour)
+        const.getParam("front").set(12)
+        const.getParam("back").set(20)
+        const.getParam("nsamples").set(4)
+        in_const = app.createNode("fr.inria.built-in.DeepMerge")
+        in_const.connectInput(0, a)
+        in_const.connectInput(1, const)
+
+        def a_in_const(x, y):
+            return ds.samples_a(x, y, 1) + ds.constant(colour, 12.0, 20.0, 4)
+
+        render_case(app, ds, out, "const_in_a", in_const, lambda x, y: ds.flatten(a_in_const(x, y)))
+        natronheadless.check(max(abs(u - v) for u, v in zip(ds.flatten(ds.constant(colour, 12.0, 20.0, 4)), colour)) < 1e-12,
+                             "the slices of a constant do not make its colour")
+        natronheadless.check(sum(1 for x in range(ds.WIDTH) for y in range(ds.HEIGHT)
+                                 if max(abs(u - v) for u, v in zip(ds.flatten(a_in_const(x, y)),
+                                                                   ds.flatten_plain(a_in_const(x, y)))) > 0.001) > 40,
+                             "the samples of A do not cross the constant: the volumetric composition is not tested")
+
+        # DeepCrop
+        crop = app.createNode("fr.inria.built-in.DeepCrop")
+        crop.connectInput(0, in_const)
+        crop.getParam("zNear").set(14)
+        crop.getParam("zFar").set(19)
+        render_case(app, ds, out, "crop_z", crop, lambda x, y: ds.flatten(ds.crop_z(a_in_const(x, y), 14, 19)))
+        crop.getParam("keepOutsideZRange").set(True)
+        render_case(app, ds, out, "crop_z_outside", crop,
+                    lambda x, y: ds.flatten(ds.crop_z(a_in_const(x, y), 14, 19, True)))
+        crop.getParam("keepOutsideZRange").set(False)
+        crop.getParam("useZFar").set(False)
+        render_case(app, ds, out, "crop_znear", crop, lambda x, y: ds.flatten(ds.crop_z(a_in_const(x, y), 14, 1e30)))
+        crop.getParam("useZNear").set(False)
+        crop.getParam("useBBox").set(True)
+        crop.getParam("bboxBottomLeft").set(4, 2)
+        crop.getParam("bboxTopRight").set(10, 7)
+
+        def in_box(x, y):
+            return 4 <= x < 10 and 2 <= y < 7
+
+        render_case(app, ds, out, "crop_bbox", crop,
+                    lambda x, y: ds.flatten(a_in_const(x, y)) if in_box(x, y) else (0.0, 0.0, 0.0, 0.0))
+        crop.getParam("keepOutsideBBox").set(True)
+        render_case(app, ds, out, "crop_bbox_outside", crop,
+                    lambda x, y: (0.0, 0.0, 0.0, 0.0) if in_box(x, y) else ds.flatten(a_in_const(x, y)))
 
         # the errors
         missing = deep_read(app, "no_such_file.####.exr", 1, 1)

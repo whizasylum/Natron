@@ -47,6 +47,21 @@ NATRON_NAMESPACE_ENTER
 #define kDeepReadParamLastFrame "lastFrame"
 #define kDeepMergeParamOperation "operation"
 #define kDeepToImageParamVolumetric "volumetricComposition"
+#define PLUGINID_NATRON_DEEPCONSTANT (NATRON_ORGANIZATION_DOMAIN_TOPLEVEL "." NATRON_ORGANIZATION_DOMAIN_SUB ".built-in.DeepConstant")
+#define PLUGINID_NATRON_DEEPCROP (NATRON_ORGANIZATION_DOMAIN_TOPLEVEL "." NATRON_ORGANIZATION_DOMAIN_SUB ".built-in.DeepCrop")
+#define kDeepConstantParamColor "color"
+#define kDeepConstantParamFront "front"
+#define kDeepConstantParamBack "back"
+#define kDeepConstantParamSamples "nsamples"
+#define kDeepCropParamUseZNear "useZNear"
+#define kDeepCropParamZNear "zNear"
+#define kDeepCropParamUseZFar "useZFar"
+#define kDeepCropParamZFar "zFar"
+#define kDeepCropParamKeepOutsideZ "keepOutsideZRange"
+#define kDeepCropParamUseBBox "useBBox"
+#define kDeepCropParamBBoxBottomLeft "bboxBottomLeft"
+#define kDeepCropParamBBoxTopRight "bboxTopRight"
+#define kDeepCropParamKeepOutsideBBox "keepOutsideBBox"
 #define kDeepFromImageParamSetZ "setZ"
 #define kDeepFromImageParamZ "z"
 #define kDeepFromImageParamPremult "premult"
@@ -218,6 +233,117 @@ private:
 
     KnobBoolWPtr _setZ, _premult;
     KnobDoubleWPtr _z;
+};
+
+/**
+ * @brief Deep data that is the same in every pixel of the project format: a colour between two depths, in one
+ * sample or cut in several slices that together have that colour.
+ **/
+class DeepConstant
+    : public DeepEffect
+{
+public:
+
+    static EffectInstance* BuildEffect(NodePtr n)
+    {
+        return new DeepConstant(n);
+    }
+
+    DeepConstant(NodePtr n)
+        : DeepEffect(n)
+    {
+    }
+
+    virtual std::string getPluginID() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return PLUGINID_NATRON_DEEPCONSTANT;
+    }
+
+    virtual std::string getPluginLabel() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return "DeepConstant";
+    }
+
+    virtual std::string getPluginDescription() const OVERRIDE FINAL WARN_UNUSED_RETURN;
+    virtual int getNInputs() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return 0;
+    }
+
+    virtual bool isInputOptional(int /*inputNb*/) const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return false;
+    }
+
+    virtual bool isGenerator() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return true;
+    }
+
+    virtual StatusEnum getRegionOfDefinition(U64 hash, double time, const RenderScale & scale, ViewIdx view, RectD* rod) OVERRIDE FINAL WARN_UNUSED_RETURN;
+    virtual StatusEnum getPreferredMetadata(NodeMetadata& metadata) OVERRIDE FINAL;
+
+private:
+
+    virtual void initializeKnobs() OVERRIDE FINAL;
+    virtual DeepImageConstPtr renderDeep(const DeepRenderArgs& args) OVERRIDE FINAL;
+
+    KnobColorWPtr _color;
+    KnobDoubleWPtr _front, _back;
+    KnobIntWPtr _samples;
+};
+
+/**
+ * @brief Removes the samples outside a range of depth and outside a rectangle (or inside them).
+ **/
+class DeepCrop
+    : public DeepEffect
+{
+public:
+
+    static EffectInstance* BuildEffect(NodePtr n)
+    {
+        return new DeepCrop(n);
+    }
+
+    DeepCrop(NodePtr n)
+        : DeepEffect(n)
+    {
+    }
+
+    virtual std::string getPluginID() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return PLUGINID_NATRON_DEEPCROP;
+    }
+
+    virtual std::string getPluginLabel() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return "DeepCrop";
+    }
+
+    virtual std::string getPluginDescription() const OVERRIDE FINAL WARN_UNUSED_RETURN;
+    virtual int getNInputs() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return 1;
+    }
+
+    virtual bool isInputOptional(int /*inputNb*/) const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return false;
+    }
+
+    virtual std::string getInputLabel(int /*inputNb*/) const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return "Deep";
+    }
+
+private:
+
+    virtual void initializeKnobs() OVERRIDE FINAL;
+    virtual DeepImageConstPtr renderDeep(const DeepRenderArgs& args) OVERRIDE FINAL;
+
+    KnobBoolWPtr _useZNear, _useZFar, _keepOutsideZ, _useBBox, _keepOutsideBBox;
+    KnobDoubleWPtr _zNear, _zFar, _bboxBottomLeft, _bboxTopRight;
 };
 
 struct DeepReadPrivate;

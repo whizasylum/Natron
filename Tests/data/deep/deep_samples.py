@@ -93,6 +93,20 @@ def flatten(samples):
     return tuple(out)
 
 
+def constant(rgba, front, back, count):
+    """The samples of a pixel of a DeepConstant: count slices between front and back that together are rgba."""
+    alpha = 1.0 - (1.0 - rgba[3]) ** (1.0 / count)
+    scale = alpha / rgba[3]
+    step = (back - front) / float(count)
+    return [(front + step * i, front + step * (i + 1), tuple(v * scale for v in rgba[:3]) + (alpha,))
+            for i in range(count)]
+
+
+def crop_z(samples, near, far, keep_outside=False):
+    """DeepCrop: the samples whose front is in [near, far], or the others."""
+    return [s for s in samples if (near <= s[0] <= far) != keep_outside]
+
+
 def holdout(main, holders):
     """The samples of main, each multiplied by the transparency of the samples of holders strictly in front."""
     out = []

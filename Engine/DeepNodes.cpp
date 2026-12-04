@@ -33,7 +33,13 @@
 #include <list>
 #include <memory>
 
+#include <cmath>
+
+#include "Engine/AppInstance.h"
 #include "Engine/AppManager.h"
+#include "Engine/Format.h"
+#include "Engine/NodeMetadata.h"
+#include "Engine/Project.h"
 #include "Engine/Image.h"
 #include "Engine/ImagePlaneDesc.h"
 #include "Engine/KnobTypes.h"
@@ -86,6 +92,311 @@ DeepToImage::renderDeep(const DeepRenderArgs& args)
 
     return input;
 }
+
+std::string
+DeepConstant::getPluginDescription() const
+{
+    return "Deep data that is the same in every pixel of the project format: a colour (premultiplied) between the "
+           "depths Front and Back. With several samples the range of depth is cut in slices of the same thickness, "
+           "which together have the colour and the alpha given.";
+}
+
+void
+DeepConstant::initializeKnobs()
+{
+    KnobPagePtr page = AppManager::createKnob<KnobPage>( this, tr("Controls") );
+    KnobColorPtr color = AppManager::createKnob<KnobColor>(this, tr("Color"), 4);
+
+    color->setName(kDeepConstantParamColor);
+    for (int i = 0; i < 4; ++i) {
+        color->setDefaultValue(0., i);
+    }
+    color->setHintToolTip( tr("The colour and the alpha of every pixel once the samples are flattened. The colour is "
+                              "premultiplied by the alpha.") );
+    page->addKnob(color);
+    _color = color;
+
+    KnobDoublePtr front = AppManager::createKnob<KnobDouble>( this, tr("Front") );
+    front->setName(kDeepConstantParamFront);
+    front->setDefaultValue(0.);
+    front->setHintToolTip( tr("The depth where the samples start.") );
+    page->addKnob(front);
+    _front = front;
+
+    KnobDoublePtr back = AppManager::createKnob<KnobDouble>( this, tr("Back") );
+    back->setName(kDeepConstantParamBack);
+    back->setDefaultValue(1.);
+    back->setHintToolTip( tr("The depth where the samples end. With the depth of Front, the samples have no thickness.") );
+    page->addKnob(back);
+    _back = back;
+
+    KnobIntPtr samples = AppManager::createKnob<KnobInt>( this, tr("Samples") );
+    samples->setName(kDeepConstantParamSamples);
+    samples->setDefaultValue(1);
+    samples->setMinimum(1);
+    samples->setHintToolTip( tr("The number of samples of each pixel.") );
+    page->addKnob(samples);
+    _samples = samples;
+}
+
+StatusEnum
+DeepConstant::getRegionOfDefinition(U64 /*hash*/,
+                                    double /*time*/,
+                                    const RenderScale & /*scale*/,
+                                    ViewIdx /*view*/,
+                                    RectD* rod)
+{
+    Format format;
+
+    getApp()->getProject()->getProjectDefaultFormat(&format);
+    *rod = format.toCanonicalFormat();
+
+    return eStatusOK;
+}
+
+StatusEnum
+DeepConstant::getPreferredMetadata(NodeMetadata& metadata)
+{
+    Format format;
+
+    getApp()->getProject()->getProjectDefaultFormat(&format);
+    metadata.setOutputFormat(format);
+    metadata.setOutputPremult(eImagePremultiplicationPremultiplied);
+
+    return eStatusOK;
+}
+
+DeepImageConstPtr
+DeepConstant::renderDeep(const DeepRenderArgs& args)
+{
+    static const char* const names[4] = { "R", "G", "B", "A" };
+    const std::vector<std::string> channels(names, names + 4);
+    double rgba[4];
+
+    for (int i = 0; i < 4; ++i) {
+        rgba[i] = _color.lock()->getValueAtTime(args.time, i);
+    }
+    double front = _front.lock()->getValueAtTime(args.time);
+    double back = _back.lock()->getValueAtTime(args.time);
+    if (back < front) {
+        std::swap(front, back);
+    }
+    const int n = std::max( 1, _samples.lock()->getValueAtTime(args.time) );
+    Format format;
+    getApp()->getProject()->getProjectDefaultFormat(&format);
+    DeepImagePtr ret = std::make_shared<DeepImage>(args.roi, channels);
+    if ( !args.roi.intersects(format) || ( (rgba[0] == 0.) && (rgba[1] == 0.) && (rgba[2] == 0.) && (rgba[3] == 0.) ) ) {
+        return ret;
+    }
+    const RectI region = args.roi.intersect(format);
+
+    // The samples of one pixel: n slices that composited one over the other give the colour
+    const double alpha = std::max( 0., std::min(1., rgba[3]) );
+    double sliceAlpha, scale;
+    if (alpha >= 1.) {
+        // the first slice hides the others: all the colour is in it
+        sliceAlpha = 1.;
+        scale = 1.;
+    } else if (alpha <= 0.) {
+        sliceAlpha = 0.;
+        scale = 1. / n;
+    } else {
+        sliceAlpha = -std::expm1(std::log1p(-alpha) / n);
+        scale = sliceAlpha / alpha;
+    }
+    const int stride = ret->getStride();
+    std::vector<float> pixel( (std::size_t)n * stride );
+    for (int i = 0; i < n; ++i) {
+        float* s = &pixel[(std::size_t)i * stride];
+        s[DeepImage::eFront] = (float)( front + (back - front) * i / n );
+        s[DeepImage::eBack] = (float)( front + (back - front) * (i + 1) / n );
+        const bool hidden = (alpha >= 1.) && (i > 0);
+        for (int c = 0; c < 3; ++c) {
+            s[DeepImage::eFirstChannel + c] = hidden ? 0.f : (float)(rgba[c] * scale);
+        }
+        s[DeepImage::eFirstChannel + 3] = (float)sliceAlpha;
+    }
+
+    std::vector<unsigned int> counts( (std::size_t)args.roi.width() * args.roi.height(), 0 );
+    for (int y = region.y1; y < region.y2; ++y) {
+        unsigned int* row = &counts[(std::size_t)(y - args.roi.y1) * args.roi.width() + (region.x1 - args.roi.x1)];
+        std::fill(row, row + region.width(), (unsigned int)n);
+    }
+    ret->allocate(counts);
+    for (int y = region.y1; y < region.y2; ++y) {
+        if ( isAborted(args) ) {
+            return DeepImageConstPtr();
+        }
+        for (int x = region.x1; x < region.x2; ++x) {
+            std::size_t count;
+            float* dst = ret->getMutableSamples(x, y, &count);
+            std::copy(pixel.begin(), pixel.end(), dst);
+        }
+    }
+
+    return ret;
+} // DeepConstant::renderDeep
+
+std::string
+DeepCrop::getPluginDescription() const
+{
+    return "Removes the samples that are outside a range of depth, and the samples of the pixels outside a rectangle. "
+           "Each test can be turned around, to keep what is outside. A sample is kept or removed whole, by the depth "
+           "of its front.";
+}
+
+void
+DeepCrop::initializeKnobs()
+{
+    KnobPagePtr page = AppManager::createKnob<KnobPage>( this, tr("Controls") );
+    KnobBoolPtr useZNear = AppManager::createKnob<KnobBool>( this, tr("Use Z near") );
+
+    useZNear->setName(kDeepCropParamUseZNear);
+    useZNear->setAnimationEnabled(false);
+    useZNear->setDefaultValue(true);
+    useZNear->setHintToolTip( tr("Removes the samples nearer than Z near.") );
+    page->addKnob(useZNear);
+    _useZNear = useZNear;
+
+    KnobDoublePtr zNear = AppManager::createKnob<KnobDouble>( this, tr("Z near") );
+    zNear->setName(kDeepCropParamZNear);
+    zNear->setDefaultValue(1.);
+    zNear->setAddNewLine(false);
+    page->addKnob(zNear);
+    _zNear = zNear;
+
+    KnobBoolPtr useZFar = AppManager::createKnob<KnobBool>( this, tr("Use Z far") );
+    useZFar->setName(kDeepCropParamUseZFar);
+    useZFar->setAnimationEnabled(false);
+    useZFar->setDefaultValue(true);
+    useZFar->setHintToolTip( tr("Removes the samples farther than Z far.") );
+    page->addKnob(useZFar);
+    _useZFar = useZFar;
+
+    KnobDoublePtr zFar = AppManager::createKnob<KnobDouble>( this, tr("Z far") );
+    zFar->setName(kDeepCropParamZFar);
+    zFar->setDefaultValue(2.);
+    zFar->setAddNewLine(false);
+    page->addKnob(zFar);
+    _zFar = zFar;
+
+    KnobBoolPtr keepOutsideZ = AppManager::createKnob<KnobBool>( this, tr("Keep outside Z range") );
+    keepOutsideZ->setName(kDeepCropParamKeepOutsideZ);
+    keepOutsideZ->setAnimationEnabled(false);
+    keepOutsideZ->setDefaultValue(false);
+    keepOutsideZ->setHintToolTip( tr("Keeps the samples that the range of depth removes, and removes the others.") );
+    page->addKnob(keepOutsideZ);
+    _keepOutsideZ = keepOutsideZ;
+
+    KnobBoolPtr useBBox = AppManager::createKnob<KnobBool>( this, tr("Use bbox") );
+    useBBox->setName(kDeepCropParamUseBBox);
+    useBBox->setAnimationEnabled(false);
+    useBBox->setDefaultValue(false);
+    useBBox->setHintToolTip( tr("Removes the samples of the pixels outside the rectangle.") );
+    page->addKnob(useBBox);
+    _useBBox = useBBox;
+
+    KnobDoublePtr bottomLeft = AppManager::createKnob<KnobDouble>(this, tr("Bbox bottom left"), 2);
+    bottomLeft->setName(kDeepCropParamBBoxBottomLeft);
+    bottomLeft->setDefaultValue(0., 0);
+    bottomLeft->setDefaultValue(0., 1);
+    bottomLeft->setHintToolTip( tr("The left and the bottom of the rectangle, in pixels.") );
+    page->addKnob(bottomLeft);
+    _bboxBottomLeft = bottomLeft;
+
+    KnobDoublePtr topRight = AppManager::createKnob<KnobDouble>(this, tr("Bbox top right"), 2);
+    topRight->setName(kDeepCropParamBBoxTopRight);
+    topRight->setDefaultValue(0., 0);
+    topRight->setDefaultValue(0., 1);
+    topRight->setHintToolTip( tr("The right and the top of the rectangle, in pixels: the first column and row outside it.") );
+    page->addKnob(topRight);
+    _bboxTopRight = topRight;
+
+    KnobBoolPtr keepOutsideBBox = AppManager::createKnob<KnobBool>( this, tr("Keep outside bbox") );
+    keepOutsideBBox->setName(kDeepCropParamKeepOutsideBBox);
+    keepOutsideBBox->setAnimationEnabled(false);
+    keepOutsideBBox->setDefaultValue(false);
+    keepOutsideBBox->setHintToolTip( tr("Keeps the samples of the pixels outside the rectangle, and removes the others.") );
+    page->addKnob(keepOutsideBBox);
+    _keepOutsideBBox = keepOutsideBBox;
+}
+
+DeepImageConstPtr
+DeepCrop::renderDeep(const DeepRenderArgs& args)
+{
+    DeepImageConstPtr input = getDeepInput(0, args);
+
+    if ( !input || isAborted(args) ) {
+        return input;
+    }
+    const bool useZNear = _useZNear.lock()->getValueAtTime(args.time);
+    const bool useZFar = _useZFar.lock()->getValueAtTime(args.time);
+    const bool keepOutsideZ = _keepOutsideZ.lock()->getValueAtTime(args.time);
+    const bool useBBox = _useBBox.lock()->getValueAtTime(args.time);
+    const bool keepOutsideBBox = _keepOutsideBBox.lock()->getValueAtTime(args.time);
+    const float zNear = (float)_zNear.lock()->getValueAtTime(args.time);
+    const float zFar = (float)_zFar.lock()->getValueAtTime(args.time);
+    if (!useZNear && !useZFar && !useBBox) {
+        return input;
+    }
+    RectI bbox;
+    {
+        KnobDoublePtr bottomLeft = _bboxBottomLeft.lock();
+        KnobDoublePtr topRight = _bboxTopRight.lock();
+        bbox.x1 = (int)std::floor(bottomLeft->getValueAtTime(args.time, 0) + 0.5);
+        bbox.y1 = (int)std::floor(bottomLeft->getValueAtTime(args.time, 1) + 0.5);
+        bbox.x2 = (int)std::floor(topRight->getValueAtTime(args.time, 0) + 0.5);
+        bbox.y2 = (int)std::floor(topRight->getValueAtTime(args.time, 1) + 0.5);
+    }
+    const int stride = input->getStride();
+    const bool useZ = useZNear || useZFar;
+    DeepImagePtr ret = std::make_shared<DeepImage>( args.roi, input->getChannels() );
+    std::vector<unsigned int> counts( (std::size_t)args.roi.width() * args.roi.height(), 0 );
+
+    // two passes: the number of samples kept in each pixel, then the samples
+    for (int pass = 0; pass < 2; ++pass) {
+        std::size_t i = 0;
+        for (int y = args.roi.y1; y < args.roi.y2; ++y) {
+            for (int x = args.roi.x1; x < args.roi.x2; ++x, ++i) {
+                if ( useBBox && (bbox.contains(x, y) == keepOutsideBBox) ) {
+                    continue;
+                }
+                std::size_t count;
+                const float* src = input->getSamples(x, y, &count);
+                if (!count) {
+                    continue;
+                }
+                std::size_t unused;
+                float* dst = (pass == 1 && counts[i]) ? ret->getMutableSamples(x, y, &unused) : NULL;
+                unsigned int kept = 0;
+                for (std::size_t s = 0; s < count; ++s, src += stride) {
+                    if (useZ) {
+                        const float z = src[DeepImage::eFront];
+                        const bool inRange = ( !useZNear || (z >= zNear) ) && ( !useZFar || (z <= zFar) );
+                        if (inRange == keepOutsideZ) {
+                            continue;
+                        }
+                    }
+                    if (dst) {
+                        std::copy(src, src + stride, dst + (std::size_t)kept * stride);
+                    }
+                    ++kept;
+                }
+                if (pass == 0) {
+                    counts[i] = kept;
+                }
+            }
+        }
+        if (pass == 0) {
+            ret->allocate(counts);
+        }
+        if ( isAborted(args) ) {
+            return DeepImageConstPtr();
+        }
+    }
+
+    return ret;
+} // DeepCrop::renderDeep
 
 std::string
 DeepFromImage::getPluginDescription() const
