@@ -671,13 +671,13 @@ void
 DeepFromImage::initializeKnobs()
 {
     KnobPagePtr page = AppManager::createKnob<KnobPage>( this, tr("Controls") );
-    KnobBoolPtr premult = AppManager::createKnob<KnobBool>( this, tr("Premultiply") );
+    KnobBoolPtr premult = AppManager::createKnob<KnobBool>( this, tr("Premultiplied") );
 
     premult->setName(kDeepFromImageParamPremult);
     premult->setAnimationEnabled(false);
     premult->setDefaultValue(false);
-    premult->setHintToolTip( tr("Multiplies the colour by the alpha: check it when the image is not premultiplied. "
-                                "The samples of deep data are premultiplied.") );
+    premult->setHintToolTip( tr("Check it when the colour of the image is already multiplied by its alpha. When unchecked, "
+                                "the colour is multiplied by the alpha: the samples of deep data are premultiplied.") );
     page->addKnob(premult);
     _premult = premult;
 
@@ -766,7 +766,7 @@ DeepFromImage::renderDeep(const DeepRenderArgs& args)
                     rgba[3] = 1.f;
                 }
             }
-            if (premult) {
+            if (!premult) {
                 rgba[0] *= rgba[3];
                 rgba[1] *= rgba[3];
                 rgba[2] *= rgba[3];
@@ -804,7 +804,10 @@ DeepMerge::getPluginDescription() const
     return "Merges the samples of deep data.\n"
            "- combine: the result has all the samples of both inputs.\n"
            "- holdout: the result has the samples of B, each one made darker by the samples of A that are in front of it. "
-           "The samples of A themselves are not in the result.";
+           "The samples of A themselves are not in the result.\n"
+           "- plus: the result has all the samples of both inputs, and the samples that fill the same range of depth "
+           "are added.\n"
+           "The samples that have a thickness are split where a sample of the other input starts or ends.";
 }
 
 void
@@ -819,18 +822,56 @@ DeepMerge::initializeKnobs()
         std::vector<ChoiceOption> choices;
         choices.push_back( ChoiceOption("combine", "", tr("All the samples of A and B.").toStdString() ) );
         choices.push_back( ChoiceOption("holdout", "", tr("The samples of B, held out by the samples of A in front of them.").toStdString() ) );
+        choices.push_back( ChoiceOption("plus", "", tr("All the samples of A and B; the samples that fill the same range of depth are added.").toStdString() ) );
         operation->populateChoices(choices);
     }
     operation->setDefaultValue(0);
     page->addKnob(operation);
     _operation = operation;
+
+    KnobBoolPtr dropHidden = AppManager::createKnob<KnobBool>( this, tr("Drop hidden samples") );
+    dropHidden->setName(kDeepMergeParamDropHidden);
+    dropHidden->setAnimationEnabled(false);
+    dropHidden->setDefaultValue(false);
+    dropHidden->setHintToolTip( tr("With combine and plus: the samples that start behind the nearest opaque sample of the "
+                                   "pixel are left out of the result.") );
+    page->addKnob(dropHidden);
+    _dropHidden = dropHidden;
+
+    KnobBoolPtr volumetricHoldout = AppManager::createKnob<KnobBool>( this, tr("Volumetric holdout") );
+    volumetricHoldout->setName(kDeepMergeParamVolumetricHoldout);
+    volumetricHoldout->setAnimationEnabled(false);
+    volumetricHoldout->setDefaultValue(false);
+    volumetricHoldout->setHintToolTip( tr("With holdout: the samples of B are kept as they are, and the samples of A are "
+                                          "added to the result in black, with their alpha. The result is held out once "
+                                          "it is flattened, and can still be merged with other deep data.") );
+    page->addKnob(volumetricHoldout);
+    _volumetricHoldout = volumetricHoldout;
+
+    KnobBoolPtr legacy = AppManager::createKnob<KnobBool>( this, tr("Legacy") );
+    legacy->setName(kDeepMergeParamLegacy);
+    legacy->setAnimationEnabled(false);
+    legacy->setDefaultValue(false);
+    legacy->setHintToolTip( tr("The behaviour of the first version of the node, for old projects: no sample is merged "
+                               "with another one, combine does not split the samples, and in a holdout a sample of B "
+                               "is not held out by a sample of A at the same depth, and only in part by a volume of A "
+                               "that it is in.") );
+    page->addKnob(legacy);
+    _legacy = legacy;
 }
 
 DeepImageConstPtr
 DeepMerge::renderDeep(const DeepRenderArgs& args)
 {
     KnobChoicePtr operationKnob = _operation.lock();
-    const DeepMergeOperationEnum operation = ( operationKnob && (operationKnob->getValueAtTime(args.time) == 1) ) ? eDeepMergeHoldout : eDeepMergeCombine;
+    const int operationIndex = operationKnob ? operationKnob->getValueAtTime(args.time) : 0;
+    const DeepMergeOperationEnum operation = (operationIndex == 1) ? eDeepMergeHoldout : ( (operationIndex == 2) ? eDeepMergePlus : eDeepMergeCombine );
+    DeepMergeOptions options;
+
+    options.operation = operation;
+    options.dropHidden = _dropHidden.lock()->getValueAtTime(args.time);
+    options.volumetricHoldout = _volumetricHoldout.lock()->getValueAtTime(args.time);
+    options.legacy = _legacy.lock()->getValueAtTime(args.time);
     std::vector<DeepImageConstPtr> inputs;
 
     for (int i = 0; i < getNInputs(); ++i) {
@@ -844,14 +885,10 @@ DeepMerge::renderDeep(const DeepRenderArgs& args)
             // nothing to hold out
             return std::make_shared<DeepImage>( args.roi, std::vector<std::string>() );
         }
-        if (inputs[1]) {
-            return inputs[1];
-        }
-    } else if (!inputs[1]) {
-        return inputs[0];
     }
 
-    return DeepOps::merge(inputs, args.roi, operation);
+    // also with one input: its own samples may have to be split, merged or dropped
+    return DeepOps::merge(inputs, args.roi, options);
 }
 
 NATRON_NAMESPACE_EXIT

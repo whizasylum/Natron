@@ -162,12 +162,14 @@ def deep_nodes(app):
         render_case(app, ds, out, "to_image", to_image, lambda x, y: ds.flatten(ds.samples_a(x, y, 1)))
 
         combine = app.createNode("fr.inria.built-in.DeepMerge")
+        combine.getParam("legacy").set(True)   # the model of deep_samples.py: whole samples
         combine.connectInput(0, a)
         combine.connectInput(1, b)
         render_case(app, ds, out, "combine", combine,
                     lambda x, y: ds.flatten(ds.samples_a(x, y, 1) + ds.samples_b(x, y)))
 
         hold = app.createNode("fr.inria.built-in.DeepMerge")
+        hold.getParam("legacy").set(True)   # the model of deep_samples.py: whole samples
         hold.setScriptName("Hold")
         natronheadless.set_option(hold, "operation", "holdout")
         hold.connectInput(0, b)
@@ -215,6 +217,7 @@ def deep_nodes(app):
 
         render_case(app, ds, out, "from_image", from_image, lambda x, y: ds.flatten(image_sample(x, y)))
         in_a = app.createNode("fr.inria.built-in.DeepMerge")
+        in_a.getParam("legacy").set(True)   # the model of deep_samples.py: whole samples
         in_a.connectInput(0, a)
         in_a.connectInput(1, from_image)
         after_image = app.createNode("fr.inria.built-in.DeepToImage")
@@ -257,6 +260,7 @@ def deep_nodes(app):
         const.getParam("back").set(20)
         const.getParam("nsamples").set(4)
         in_const = app.createNode("fr.inria.built-in.DeepMerge")
+        in_const.getParam("legacy").set(True)   # the model of deep_samples.py: whole samples
         in_const.connectInput(0, a)
         in_const.connectInput(1, const)
 
@@ -314,6 +318,7 @@ def deep_nodes(app):
         # and then merged with B: the samples keep their depths
         recolor.getParam("targetInputAlpha").set(False)
         recolored_in_b = app.createNode("fr.inria.built-in.DeepMerge")
+        recolored_in_b.getParam("legacy").set(True)   # the model of deep_samples.py: whole samples
         recolored_in_b.connectInput(0, b)
         recolored_in_b.connectInput(1, recolor)
         render_case(app, ds, out, "recolor_in_b", recolored_in_b, lambda x, y: ds.flatten(
@@ -331,6 +336,7 @@ def deep_nodes(app):
 
         render_case(app, ds, out, "transform", move, lambda x, y: ds.flatten(moved_b(x, y)))
         moved_in_a = app.createNode("fr.inria.built-in.DeepMerge")
+        moved_in_a.getParam("legacy").set(True)   # the model of deep_samples.py: whole samples
         moved_in_a.connectInput(0, a)
         moved_in_a.connectInput(1, move)
         render_case(app, ds, out, "transform_in_a", moved_in_a,
@@ -351,6 +357,7 @@ def deep_nodes(app):
                         lambda x, y, f=frame: ds.flatten(ds.samples_a(x, y, f) + ds.samples_b(x, y)), frame)
         # the samples themselves are the same, not only their sum: held out by B, as the samples of the merge are
         held_written = app.createNode("fr.inria.built-in.DeepMerge")
+        held_written.getParam("legacy").set(True)   # the model of deep_samples.py: whole samples
         held_written.connectInput(0, written)
         held_written.connectInput(1, b)
         held_written.getParam("operation").set(1)

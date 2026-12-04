@@ -133,13 +133,65 @@ def recolor(samples, pixel, target_alpha=False):
     return out
 
 
-def holdout(main, holders):
-    """The samples of main, each multiplied by the transparency of the samples of holders strictly in front."""
+def _split(sample, depths):
+    """The parts of a sample cut at the depths strictly inside it: a part has the alpha 1 - (1 - alpha)^share."""
+    front, back, rgba = sample
+    cuts = [d for d in sorted(set(depths)) if front < d < back]
+    if not cuts:
+        return [sample]
     out = []
-    for front, back, rgba in main:
-        transparency = 1.0
-        for holder_front, _holder_back, holder_rgba in holders:
-            if holder_front < front:
-                transparency *= 1.0 - holder_rgba[3]
-        out.append((front, back, tuple(v * transparency for v in rgba)))
+    edges = [front] + cuts + [back]
+    for part_front, part_back in zip(edges[:-1], edges[1:]):
+        share = (part_back - part_front) / (back - front)
+        alpha = min(max(rgba[3], 0.0), 1.0)
+        if alpha >= 1.0:
+            part_alpha, scale = 1.0, 1.0
+        elif alpha <= 0.0:
+            part_alpha, scale = 0.0, share
+        else:
+            part_alpha = 1.0 - (1.0 - alpha) ** share
+            scale = part_alpha / alpha
+        out.append((part_front, part_back, tuple(v * scale for v in rgba[:3]) + (part_alpha,)))
     return out
+
+
+def holdout(main, holders):
+    """The legacy holdout of DeepMerge: the samples of main, split at the depths of holders. A part is multiplied
+    by the transparency of the holders in front of it (a surface at the depth of a surface is not in front of it),
+    by a share of the transparency of a volume that a surface is in, and where a part and a volume fill the same
+    depths both are uniform densities."""
+    import math
+    depths = [d for h in holders for d in (h[0], h[1])]
+    out = []
+    for sample in main:
+        for front, back, rgba in _split(sample, depths):
+            volume = back > front
+            before, density, hidden = 1.0, 0.0, False
+            for h_front, h_back, h_rgba in holders:
+                a = min(max(h_rgba[3], 0.0), 1.0)
+                if not h_back > h_front:
+                    if (h_front <= front) if volume else (h_front < front):
+                        before *= 1.0 - a
+                elif h_back <= front:
+                    before *= 1.0 - a
+                elif h_front < (back if volume else front):
+                    if a >= 1.0:
+                        hidden = True
+                        break
+                    u = -math.log1p(-a)
+                    before *= math.exp(-u * (front - h_front) / (h_back - h_front))
+                    if volume:
+                        density += u * (back - front) / (h_back - h_front)
+            alpha = min(max(rgba[3], 0.0), 1.0)
+            if hidden:
+                ratio = 0.0
+            elif density <= 0.0 or alpha >= 1.0:
+                ratio = before
+            elif alpha <= 0.0:
+                ratio = before * -math.expm1(-density) / density
+            else:
+                own = -math.log1p(-alpha)
+                ratio = before * own / (own + density) * -math.expm1(-(own + density)) / alpha
+            if ratio > 0.0 or not holders:
+                out.append((front, back, tuple(v * ratio for v in rgba)))
+    return sorted(out, key=lambda smp: (smp[0], smp[1]))

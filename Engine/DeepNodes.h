@@ -46,6 +46,9 @@ NATRON_NAMESPACE_ENTER
 #define kDeepReadParamFirstFrame "firstFrame"
 #define kDeepReadParamLastFrame "lastFrame"
 #define kDeepMergeParamOperation "operation"
+#define kDeepMergeParamDropHidden "dropHidden"
+#define kDeepMergeParamVolumetricHoldout "volumetricHoldout"
+#define kDeepMergeParamLegacy "legacy"
 #define kDeepToImageParamVolumetric "volumetricComposition"
 #define PLUGINID_NATRON_DEEPCONSTANT (NATRON_ORGANIZATION_DOMAIN_TOPLEVEL "." NATRON_ORGANIZATION_DOMAIN_SUB ".built-in.DeepConstant")
 #define PLUGINID_NATRON_DEEPCROP (NATRON_ORGANIZATION_DOMAIN_TOPLEVEL "." NATRON_ORGANIZATION_DOMAIN_SUB ".built-in.DeepCrop")
@@ -184,6 +187,9 @@ private:
     virtual DeepImageConstPtr renderDeep(const DeepRenderArgs& args) OVERRIDE FINAL;
 
     KnobChoiceWPtr _operation;
+    KnobBoolWPtr _dropHidden;
+    KnobBoolWPtr _volumetricHoldout;
+    KnobBoolWPtr _legacy;
 };
 
 /**

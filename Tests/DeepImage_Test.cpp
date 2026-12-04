@@ -203,19 +203,109 @@ TEST(DeepImage, MergeCombine)
     EXPECT_FLOAT_EQ(0.f, s[0 * stride + DeepImage::eFirstChannel + 4]);
 }
 
+namespace {
+/// A 1x1 image at (0, 0) whose samples are given as (front, back, red, alpha); green and blue are 0
+DeepImagePtr
+quadImage(const float* values,
+          std::size_t nValues)
+{
+    RectI bounds;
+
+    bounds.set(0, 0, 1, 1);
+    DeepImagePtr img = std::make_shared<DeepImage>( bounds, rgbaChannels() );
+    std::vector<unsigned int> counts( 1, (unsigned int)(nValues / 4) );
+    img->allocate(counts);
+    std::size_t n;
+    float* s = img->getMutableSamples(0, 0, &n);
+    for (std::size_t i = 0; i < n; ++i, s += img->getStride()) {
+        s[DeepImage::eFront] = values[i * 4];
+        s[DeepImage::eBack] = values[i * 4 + 1];
+        s[DeepImage::eFirstChannel] = values[i * 4 + 2];
+        s[DeepImage::eFirstChannel + 3] = values[i * 4 + 3];
+    }
+    img->sortSamples();
+
+    return img;
+}
+
+/// Merges two such images and checks the samples of the result, given as (front, back, red, alpha)
+void
+expectMerge(const char* what,
+            const std::vector<float>& first,
+            const std::vector<float>& second,
+            const DeepMergeOptions& options,
+            const std::vector<float>& expected,
+            double tolerance = 2e-5)
+{
+    SCOPED_TRACE(what);
+    std::vector<DeepImageConstPtr> inputs;
+    inputs.push_back( quadImage( &first[0], first.size() ) );
+    inputs.push_back( quadImage( &second[0], second.size() ) );
+    RectI roi;
+    roi.set(0, 0, 1, 1);
+    DeepImagePtr out = DeepOps::merge(inputs, roi, options);
+    std::size_t n;
+    const float* s = out->getSamples(0, 0, &n);
+    ASSERT_EQ(expected.size() / 4, n);
+    for (std::size_t i = 0; i < n; ++i, s += out->getStride()) {
+        EXPECT_FLOAT_EQ(expected[i * 4], s[DeepImage::eFront]) << "sample " << i;
+        EXPECT_FLOAT_EQ(expected[i * 4 + 1], s[DeepImage::eBack]) << "sample " << i;
+        EXPECT_NEAR(expected[i * 4 + 2], s[DeepImage::eFirstChannel], tolerance) << "red of sample " << i;
+        EXPECT_NEAR(expected[i * 4 + 3], s[DeepImage::eFirstChannel + 3], tolerance) << "alpha of sample " << i;
+    }
+}
+
+std::vector<float>
+vec(float a0, float a1, float a2, float a3,
+    float b0 = -1, float b1 = 0, float b2 = 0, float b3 = 0,
+    float c0 = -1, float c1 = 0, float c2 = 0, float c3 = 0)
+{
+    std::vector<float> v;
+
+    v.push_back(a0); v.push_back(a1); v.push_back(a2); v.push_back(a3);
+    if (b0 >= 0) {
+        v.push_back(b0); v.push_back(b1); v.push_back(b2); v.push_back(b3);
+    }
+    if (c0 >= 0) {
+        v.push_back(c0); v.push_back(c1); v.push_back(c2); v.push_back(c3);
+    }
+
+    return v;
+}
+
+DeepMergeOptions
+mergeOptions(DeepMergeOperationEnum operation,
+             bool legacy = false,
+             bool dropHidden = false,
+             bool volumetricHoldout = false)
+{
+    DeepMergeOptions o;
+
+    o.operation = operation;
+    o.legacy = legacy;
+    o.dropHidden = dropHidden;
+    o.volumetricHoldout = volumetricHoldout;
+
+    return o;
+}
+} // namespace
+
 TEST(DeepImage, MergeHoldout)
 {
+    // samples without thickness, legacy: only the samples of the first input, each multiplied by the transparency
+    // of what is strictly in front
+    const float target[] = { 1.f, 1.f, 0.8f, 0.5f,   2.f, 2.f, 0.8f, 0.5f,   4.f, 4.f, 0.8f, 0.5f };
+    const float holder[] = { 2.f, 2.f, 0.f, 0.5f,   3.f, 3.f, 0.f, 0.75f };
     std::vector<DeepImageConstPtr> inputs;
 
-    inputs.push_back( makeImage( triples(1.f, 0.8f, 0.5f, 2.f, 0.8f, 0.5f, 4.f, 0.8f, 0.5f) ) );
-    inputs.push_back( makeImage( triples(2.f, 0.f, 0.5f, 3.f, 0.f, 0.75f) ) );
+    inputs.push_back( quadImage(target, 12) );
+    inputs.push_back( quadImage(holder, 8) );
     RectI roi;
-    roi.set(10, 5, 12, 6);
+    roi.set(0, 0, 1, 1);
     DeepImagePtr out = DeepOps::merge(inputs, roi, eDeepMergeHoldout);
     std::size_t n;
-    const float* s = out->getSamples(10, 5, &n);
+    const float* s = out->getSamples(0, 0, &n);
 
-    // only the samples of the first input, each multiplied by the transparency of what is strictly in front
     ASSERT_EQ( (std::size_t)3, n );
     const int stride = out->getStride();
     const float held[3] = { 1.f, 1.f, 0.5f * 0.25f };
@@ -228,6 +318,76 @@ TEST(DeepImage, MergeHoldout)
     // nothing to hold out is an error of the caller
     std::vector<DeepImageConstPtr> none(2);
     EXPECT_THROW(DeepOps::merge(none, roi, eDeepMergeHoldout), std::invalid_argument);
+}
+
+// The values of these tests were measured in Nuke 15.2v7 (DeepMerge2, and DeepMerge for the legacy ones) on the
+// same samples, written as 32-bit float files: see the fork's notes on deep compositing.
+TEST(DeepImage, MergeMeasured)
+{
+    // a volume from 2 to 12 of alpha 0.8, whose colour is 0.2 of its alpha; another from 6 to 16 of alpha 0.7,
+    // colour 0.6 of its alpha; surfaces of alpha 0.5 and 0.4 at depth 8 and one of alpha 0.25 at 5
+    const std::vector<float> vol = vec(2, 12, 0.16f, 0.8f);
+    const std::vector<float> vol2 = vec(6, 16, 0.42f, 0.7f);
+    const std::vector<float> red8 = vec(8, 8, 0.5f, 0.5f);
+    const std::vector<float> other8 = vec(8, 8, 0.f, 0.4f);
+    const std::vector<float> near5 = vec(5, 5, 0.f, 0.25f);
+    const std::vector<float> opaque8 = vec(8, 8, 0.f, 1.f);
+    const std::vector<float> far20 = vec(20, 20, 0.06f, 0.6f);
+
+    // combine: two surfaces at the same depth become one sample
+    expectMerge("combine, same depth", red8, other8, mergeOptions(eDeepMergeCombine), vec(8, 8, 0.40300f, 0.7f), 1e-4);
+    // combine: the volumes are split where the other one starts or ends, and the parts of the same range merged
+    expectMerge("combine, volumes", vol, vol2, mergeOptions(eDeepMergeCombine),
+                vec(2, 6, 0.094939f, 0.47469f,   6, 12, 0.30249f, 0.81512f,   12, 16, 0.22933f, 0.38222f), 2e-4);
+    // legacy combine: nothing is split or merged
+    expectMerge("legacy combine", red8, other8, mergeOptions(eDeepMergeCombine, true),
+                vec(8, 8, 0.5f, 0.5f,   8, 8, 0.f, 0.4f) );
+    // plus: the samples of the same range are added, alpha included
+    expectMerge("plus, same depth", red8, vec(8, 8, 0.25f, 0.4f), mergeOptions(eDeepMergePlus), vec(8, 8, 0.75f, 0.9f) );
+    expectMerge("plus, other depth", red8, near5, mergeOptions(eDeepMergePlus), vec(5, 5, 0.f, 0.25f,   8, 8, 0.5f, 0.5f) );
+    // drop hidden: what starts behind the nearest opaque sample goes; the part of a volume that starts at its
+    // depth stays
+    expectMerge("drop hidden", far20, vec(8, 8, 0.f, 1.f,   5, 5, 0.f, 0.25f), mergeOptions(eDeepMergeCombine, false, true),
+                vec(5, 5, 0.f, 0.25f,   8, 8, 0.f, 1.f) );
+    expectMerge("drop hidden, volume", vol, opaque8, mergeOptions(eDeepMergeCombine, false, true),
+                vec(2, 8, 0.123854f, 0.61927f,   8, 8, 0.f, 1.f,   8, 12, 0.094939f, 0.47469f), 2e-4);
+
+    // holdout: by a surface in front, at the same depth (held out, unlike legacy), behind (not held out)
+    expectMerge("holdout, in front", red8, near5, mergeOptions(eDeepMergeHoldout), vec(8, 8, 0.375f, 0.375f) );
+    expectMerge("holdout, same depth", red8, other8, mergeOptions(eDeepMergeHoldout), vec(8, 8, 0.3f, 0.3f) );
+    expectMerge("legacy holdout, same depth", red8, other8, mergeOptions(eDeepMergeHoldout, true), vec(8, 8, 0.5f, 0.5f) );
+    expectMerge("holdout, behind", near5, red8, mergeOptions(eDeepMergeHoldout), vec(5, 5, 0.f, 0.25f) );
+    // a surface in a volume: all the volume holds out, or with legacy the part of it in front of the surface
+    expectMerge("holdout, surface in a volume", red8, vol, mergeOptions(eDeepMergeHoldout), vec(8, 8, 0.1f, 0.1f) );
+    expectMerge("legacy holdout, surface in a volume", red8, vol, mergeOptions(eDeepMergeHoldout, true),
+                vec(8, 8, 0.19037f, 0.19037f) );
+    // a volume by a surface inside it: split at the surface
+    expectMerge("holdout, volume by a surface", vol, red8, mergeOptions(eDeepMergeHoldout),
+                vec(2, 8, 0.123854f, 0.61927f,   8, 12, 0.047469f, 0.23735f) );
+    expectMerge("legacy holdout, volume by a surface", vol, red8, mergeOptions(eDeepMergeHoldout, true),
+                vec(2, 8, 0.123854f, 0.61927f,   8, 12, 0.047469f, 0.23735f) );
+    expectMerge("holdout, volume by an opaque surface", vol, opaque8, mergeOptions(eDeepMergeHoldout),
+                vec(2, 8, 0.123854f, 0.61927f) );
+    // a volume by a volume
+    expectMerge("holdout, volume by a volume", vol, vol2, mergeOptions(eDeepMergeHoldout),
+                vec(2, 6, 0.094939f, 0.47469f,   6, 12, 0.060143f, 0.30071f) );
+    expectMerge("holdout, volume by a volume in front", vol2, vol, mergeOptions(eDeepMergeHoldout),
+                vec(6, 12, 0.061729f, 0.10288f,   12, 16, 0.045864f, 0.07644f) );
+    // legacy: both volumes are densities in the same range, the alpha measured is 0.4663
+    expectMerge("legacy holdout, volume by a volume", vol, vol2, mergeOptions(eDeepMergeHoldout, true),
+                vec(2, 6, 0.094939f, 0.47469f,   6, 12, 0.09326f, 0.4663f), 2e-4);
+    expectMerge("holdout, far by a volume", far20, vol, mergeOptions(eDeepMergeHoldout), vec(20, 20, 0.012f, 0.12f) );
+
+    // volumetric holdout: the samples that hold out are in the result, in black
+    expectMerge("volumetric holdout, in front", red8, near5, mergeOptions(eDeepMergeHoldout, false, false, true),
+                vec(5, 5, 0.f, 0.25f,   8, 8, 0.5f, 0.5f) );
+    expectMerge("volumetric holdout, surface in a volume", red8, vol, mergeOptions(eDeepMergeHoldout, false, false, true),
+                vec(2, 8, 0.f, 0.61927f,   8, 8, 0.5f, 0.5f,   8, 12, 0.f, 0.47469f) );
+    expectMerge("volumetric holdout, volume by a surface", vol, red8, mergeOptions(eDeepMergeHoldout, false, false, true),
+                vec(2, 8, 0.123854f, 0.61927f,   8, 8, 0.f, 0.5f,   8, 12, 0.094939f, 0.47469f) );
+    // where both fill the same range the sample is held out and the other one left out
+    expectMerge("volumetric holdout, volume by a volume", vol, vol2, mergeOptions(eDeepMergeHoldout, false, false, true),
+                vec(2, 6, 0.094939f, 0.47469f,   6, 12, 0.060143f, 0.30071f,   12, 16, 0.f, 0.3822f) );
 }
 
 namespace {

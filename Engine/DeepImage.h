@@ -157,7 +157,46 @@ enum DeepMergeOperationEnum
     /// All the samples of all the inputs
     eDeepMergeCombine = 0,
     /// The samples of the first input, each made darker by the samples of the other inputs that are in front of it
-    eDeepMergeHoldout
+    eDeepMergeHoldout,
+    /// All the samples of all the inputs; the ones that fill the same range of depth are added
+    eDeepMergePlus
+};
+
+/**
+ * @brief The settings of DeepOps::merge().
+ *
+ * Without legacy, the samples that have a thickness are first split at the depths where another sample starts or
+ * ends, so that two samples either fill the same range of depth or do not overlap. Then:
+ * - combine: the samples of the same range are merged into one (the alpha of both, each colour weighted by the
+ *   density of its sample);
+ * - plus: the samples of the same range are added, alpha included;
+ * - holdout: a sample of the first input is multiplied by the transparency of the samples of the other inputs
+ *   that start at its front depth or nearer. With volumetricHoldout the samples of the first input are kept as
+ *   they are and the samples of the other inputs are added to the result in black, with their alpha (the result
+ *   flattened is the holdout): only where both fill the same range is the sample of the first input multiplied
+ *   by the transparency of the other, which is then left out.
+ *
+ * With legacy, no sample is merged and combine does not split any. In a holdout a sample without thickness is
+ * multiplied by the transparency of the samples strictly nearer, and by a part of the transparency of the volume
+ * it is in, in proportion to the depth gone through; a sample with a thickness is split at the depths of the
+ * other inputs, and where it overlaps a volume both are taken as uniform densities.
+ *
+ * dropHidden (combine and plus): the samples that start behind the nearest opaque sample are left out.
+ **/
+struct DeepMergeOptions
+{
+    DeepMergeOperationEnum operation;
+    bool legacy;
+    bool dropHidden;
+    bool volumetricHoldout;
+
+    DeepMergeOptions()
+        : operation(eDeepMergeCombine)
+        , legacy(false)
+        , dropHidden(false)
+        , volumetricHoldout(false)
+    {
+    }
 };
 
 namespace DeepOps {
@@ -207,6 +246,11 @@ void flattenPixelVolumetric(const float* samples,
  * channel has 0 for it), in the order they are met. Null inputs are skipped; with eDeepMergeHoldout the first
  * entry of inputs is the image that is held out, and must be there.
  **/
+DeepImagePtr merge(const std::vector<DeepImageConstPtr>& inputs,
+                   const RectI& roi,
+                   const DeepMergeOptions& options);
+
+/// merge() with the legacy behaviour (see DeepMergeOptions) and no other setting
 DeepImagePtr merge(const std::vector<DeepImageConstPtr>& inputs,
                    const RectI& roi,
                    DeepMergeOperationEnum operation);

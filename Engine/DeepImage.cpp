@@ -354,23 +354,202 @@ DeepOps::flattenPixelVolumetric(const float* samples,
 } // DeepOps::flattenPixelVolumetric
 
 namespace {
-/// The samples of one input for the pixel being merged, and where each of its channels goes in the output
+/// An input of a merge, and where each of its channels goes in the output (-1: nowhere)
 struct MergeSource
 {
     const DeepImage* image;
-    std::vector<int> channelMap; // index in the output channels of each channel of the image
-    const float* samples;
-    std::size_t count;
-    std::size_t next; // first sample not yet copied
+    std::vector<int> channelMap;
 };
+
+double
+clampedAlpha(const float* sample,
+             int alphaIndex)
+{
+    return (alphaIndex >= 0) ? std::max( 0., std::min( 1., (double)sample[DeepImage::eFirstChannel + alphaIndex] ) ) : 1.;
 }
+
+/**
+ * @brief Appends to dst the sample s (stride floats), split at the values of depths (sorted, without repeat) that
+ * are strictly inside it: a part has the alpha 1 - (1 - alpha)^(its share of the thickness) and its other
+ * channels in proportion.
+ **/
+void
+appendSplit(const float* s,
+            int stride,
+            int alphaIndex,
+            const std::vector<float>& depths,
+            std::vector<float>& dst)
+{
+    const float front = s[DeepImage::eFront];
+    const float back = s[DeepImage::eBack];
+    std::vector<float>::const_iterator first = std::upper_bound(depths.begin(), depths.end(), front);
+
+    if ( !(back > front) || ( first == depths.end() ) || (*first >= back) ) {
+        dst.insert(dst.end(), s, s + stride);
+
+        return;
+    }
+    const int nChannels = stride - DeepImage::eFirstChannel;
+    const double alpha = clampedAlpha(s, alphaIndex);
+    float partFront = front;
+    for (std::vector<float>::const_iterator it = first;; ++it) {
+        const float partBack = ( ( it == depths.end() ) || (*it >= back) ) ? back : *it;
+        const double share = ( (double)partBack - partFront ) / ( (double)back - front );
+        double partAlpha, scale;
+        if (alpha >= 1.) {
+            partAlpha = 1.;
+            scale = 1.;
+        } else if (alpha <= 0.) {
+            partAlpha = 0.;
+            scale = share;
+        } else {
+            partAlpha = -std::expm1( share * std::log1p(-alpha) );
+            scale = partAlpha / alpha;
+        }
+        const std::size_t at = dst.size();
+        dst.resize(at + stride);
+        float* part = &dst[at];
+        part[DeepImage::eFront] = partFront;
+        part[DeepImage::eBack] = partBack;
+        for (int c = 0; c < nChannels; ++c) {
+            part[DeepImage::eFirstChannel + c] = (c == alphaIndex) ? (float)partAlpha : (float)(s[DeepImage::eFirstChannel + c] * scale);
+        }
+        if (partBack >= back) {
+            break;
+        }
+        partFront = partBack;
+    }
+}
+
+/// Sorts samples (stride floats each) by front then back; the samples that compare equal keep their order
+void
+sortBuffer(std::vector<float>& samples,
+           int stride,
+           std::vector<float>& tmp,
+           std::vector<std::size_t>& order)
+{
+    const std::size_t n = samples.size() / stride;
+
+    if (n < 2) {
+        return;
+    }
+    order.resize(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        order[i] = i;
+    }
+    BufferSampleOrder cmp = { &samples[0], stride };
+    std::stable_sort(order.begin(), order.end(), cmp);
+    tmp.resize( samples.size() );
+    for (std::size_t i = 0; i < n; ++i) {
+        std::copy( samples.begin() + order[i] * stride, samples.begin() + (order[i] + 1) * stride, tmp.begin() + i * stride );
+    }
+    samples.swap(tmp);
+}
+
+void
+addDepths(const std::vector<float>& samples,
+          int stride,
+          std::vector<float>& depths)
+{
+    for (std::size_t i = 0; i < samples.size(); i += stride) {
+        depths.push_back(samples[i + DeepImage::eFront]);
+        depths.push_back(samples[i + DeepImage::eBack]);
+    }
+}
+
+void
+splitBuffer(std::vector<float>& samples,
+            int stride,
+            int alphaIndex,
+            const std::vector<float>& depths,
+            std::vector<float>& tmp)
+{
+    tmp.clear();
+    for (std::size_t i = 0; i < samples.size(); i += stride) {
+        appendSplit(&samples[i], stride, alphaIndex, depths, tmp);
+    }
+    samples.swap(tmp);
+}
+
+/// Stride and alpha index of the samples of the inputs that hold out: front, back, alpha
+enum { eHolderStride = 3, eHolderAlphaIndex = 0 };
+
+/**
+ * @brief The legacy holdout: what the part [front, back] of a sample of alpha partAlpha, already split at the
+ * depths of the holders, is multiplied by.
+ **/
+double
+legacyHeldRatio(float front,
+                float back,
+                double partAlpha,
+                const std::vector<float>& holders)
+{
+    const bool isVolume = back > front;
+    double before = 1.; // the transparency of what is in front of the part
+    double density = 0.; // of the volumes that the part is in, over its thickness
+
+    for (std::size_t i = 0; i < holders.size(); i += eHolderStride) {
+        const float hFront = holders[i + DeepImage::eFront];
+        const float hBack = holders[i + DeepImage::eBack];
+        const double a = clampedAlpha(&holders[i], eHolderAlphaIndex);
+        if ( !(hBack > hFront) ) {
+            // a surface: in front of a volume that starts there, not of a surface at the same depth
+            if ( isVolume ? (hFront <= front) : (hFront < front) ) {
+                before *= (1. - a);
+            }
+        } else if (hBack <= front) {
+            before *= (1. - a);
+        } else if (hFront < (isVolume ? back : front) ) {
+            // the part is in this volume
+            if (a >= 1.) {
+                return 0.;
+            }
+            const double u = -std::log1p(-a);
+            const double thickness = (double)hBack - hFront;
+            before *= std::exp(-u * ( (double)front - hFront ) / thickness);
+            if (isVolume) {
+                density += u * ( (double)back - front ) / thickness;
+            }
+        }
+    }
+    if ( (density <= 0.) || (partAlpha >= 1.) ) {
+        return before;
+    }
+    if (partAlpha <= 0.) {
+        return before * -std::expm1(-density) / density;
+    }
+    // two uniform densities in the same range: the share of the first one in what both absorb
+    const double own = -std::log1p(-partAlpha);
+    const double total = own + density;
+
+    return before * (own / total) * -std::expm1(-total) / partAlpha;
+}
+} // namespace
 
 DeepImagePtr
 DeepOps::merge(const std::vector<DeepImageConstPtr>& inputs,
                const RectI& roi,
                DeepMergeOperationEnum operation)
 {
-    if ( (operation == eDeepMergeHoldout) && ( inputs.empty() || !inputs[0] ) ) {
+    DeepMergeOptions options;
+
+    options.operation = operation;
+    options.legacy = true;
+
+    return merge(inputs, roi, options);
+}
+
+DeepImagePtr
+DeepOps::merge(const std::vector<DeepImageConstPtr>& inputs,
+               const RectI& roi,
+               const DeepMergeOptions& options)
+{
+    const bool holdout = (options.operation == eDeepMergeHoldout);
+    const bool plus = (options.operation == eDeepMergePlus);
+    // plus is nothing without the split of the samples
+    const bool legacy = options.legacy && !plus;
+
+    if ( holdout && ( inputs.empty() || !inputs[0] ) ) {
         throw std::invalid_argument("DeepOps::merge: nothing to hold out");
     }
 
@@ -383,15 +562,13 @@ DeepOps::merge(const std::vector<DeepImageConstPtr>& inputs,
         }
         MergeSource s;
         s.image = inputs[i].get();
-        s.samples = NULL;
-        s.count = s.next = 0;
         const std::vector<std::string>& inChannels = s.image->getChannels();
         s.channelMap.resize( inChannels.size() );
         for (std::size_t c = 0; c < inChannels.size(); ++c) {
             std::vector<std::string>::iterator found = std::find(channels.begin(), channels.end(), inChannels[c]);
             if ( found != channels.end() ) {
                 s.channelMap[c] = (int)( found - channels.begin() );
-            } else if ( (operation == eDeepMergeHoldout) && (i > 0) ) {
+            } else if ( holdout && (i > 0) ) {
                 s.channelMap[c] = -1;
             } else {
                 s.channelMap[c] = (int)channels.size();
@@ -402,92 +579,198 @@ DeepOps::merge(const std::vector<DeepImageConstPtr>& inputs,
     }
 
     DeepImagePtr ret = std::make_shared<DeepImage>(roi, channels);
-    const std::size_t nSources = (operation == eDeepMergeHoldout) ? 1 : sources.size();
     std::vector<unsigned int> counts;
-    if ( !roi.isNull() ) {
-        counts.reserve( (std::size_t)roi.width() * roi.height() );
-        for (int y = roi.y1; y < roi.y2; ++y) {
-            for (int x = roi.x1; x < roi.x2; ++x) {
-                std::size_t n = 0;
-                for (std::size_t s = 0; s < nSources; ++s) {
-                    n += sources[s].image->getSampleCount(x, y);
-                }
-                counts.push_back( (unsigned int)n );
-            }
-        }
-    }
-    ret->allocate(counts);
-    if ( roi.isNull() || sources.empty() ) {
+    if ( roi.isNull() ) {
+        ret->allocate(counts);
+
         return ret;
     }
+    counts.reserve( (std::size_t)roi.width() * roi.height() );
 
-    const int outStride = ret->getStride();
+    const int stride = ret->getStride();
+    const int nChannels = stride - DeepImage::eFirstChannel;
+    const int alphaIndex = ret->getAlphaIndex();
+    std::vector<float> all; // the samples of the result, pixel after pixel
+    std::vector<float> samples, holders, depths, tmp, black;
+    std::vector<std::size_t> order;
+    std::vector<char> used;
+
     for (int y = roi.y1; y < roi.y2; ++y) {
         for (int x = roi.x1; x < roi.x2; ++x) {
-            std::size_t outCount;
-            float* out = ret->getMutableSamples(x, y, &outCount);
-            if (!outCount) {
-                continue;
-            }
+            // the samples of the pixel with the channels of the result; the ones that hold out apart
+            samples.clear();
+            holders.clear();
             for (std::size_t s = 0; s < sources.size(); ++s) {
-                sources[s].samples = sources[s].image->getSamples(x, y, &sources[s].count);
-                sources[s].next = 0;
-            }
-
-            if (operation == eDeepMergeHoldout) {
-                // The samples of the first input, each multiplied by the transparency of the samples of the other
-                // inputs that are strictly in front of it. Each input is sorted: one pass over all of them.
-                MergeSource& main = sources[0];
-                std::vector<float> transparency(sources.size(), 1.f);
-                for (std::size_t i = 0; i < main.count; ++i, out += outStride) {
-                    const float* in = main.samples + i * main.image->getStride();
-                    float held = 1.f;
-                    for (std::size_t s = 1; s < sources.size(); ++s) {
-                        MergeSource& h = sources[s];
-                        const int hStride = h.image->getStride();
-                        const int hAlpha = h.image->getAlphaIndex();
-                        while ( (h.next < h.count) && (h.samples[h.next * hStride + DeepImage::eFront] < in[DeepImage::eFront]) ) {
-                            const float a = (hAlpha >= 0) ? h.samples[h.next * hStride + DeepImage::eFirstChannel + hAlpha] : 1.f;
-                            transparency[s] *= (1.f - a);
-                            ++h.next;
-                        }
-                        held *= transparency[s];
+                const MergeSource& src = sources[s];
+                std::size_t n;
+                const float* in = src.image->getSamples(x, y, &n);
+                const int inStride = src.image->getStride();
+                if ( holdout && (s > 0) ) {
+                    const int inAlpha = src.image->getAlphaIndex();
+                    for (std::size_t i = 0; i < n; ++i, in += inStride) {
+                        holders.push_back(in[DeepImage::eFront]);
+                        holders.push_back(in[DeepImage::eBack]);
+                        holders.push_back( (float)clampedAlpha(in, inAlpha) );
                     }
-                    out[DeepImage::eFront] = in[DeepImage::eFront];
-                    out[DeepImage::eBack] = in[DeepImage::eBack];
-                    for (std::size_t c = 0; c < main.channelMap.size(); ++c) {
-                        out[DeepImage::eFirstChannel + main.channelMap[c]] = in[DeepImage::eFirstChannel + c] * held;
+                    continue;
+                }
+                for (std::size_t i = 0; i < n; ++i, in += inStride) {
+                    const std::size_t at = samples.size();
+                    samples.resize(at + stride, 0.f);
+                    samples[at + DeepImage::eFront] = in[DeepImage::eFront];
+                    samples[at + DeepImage::eBack] = in[DeepImage::eBack];
+                    for (std::size_t c = 0; c < src.channelMap.size(); ++c) {
+                        if (src.channelMap[c] >= 0) {
+                            samples[at + DeepImage::eFirstChannel + src.channelMap[c]] = in[DeepImage::eFirstChannel + c];
+                        }
                     }
                 }
+            }
+            const std::size_t pixelStart = all.size();
+            if ( samples.empty() ) {
+                counts.push_back(0);
                 continue;
             }
 
-            // Combine: the sorted lists of the inputs are merged into one sorted list. At the same depth the
-            // sample of the first input comes first.
-            for (std::size_t i = 0; i < outCount; ++i, out += outStride) {
-                MergeSource* best = NULL;
-                const float* bestSample = NULL;
-                for (std::size_t s = 0; s < sources.size(); ++s) {
-                    MergeSource& src = sources[s];
-                    if (src.next >= src.count) {
+            if (!holdout) {
+                if (!legacy) {
+                    depths.clear();
+                    addDepths(samples, stride, depths);
+                    std::sort( depths.begin(), depths.end() );
+                    depths.erase( std::unique( depths.begin(), depths.end() ), depths.end() );
+                    splitBuffer(samples, stride, alphaIndex, depths, tmp);
+                }
+                // at the same depth the sample of the first input comes first
+                sortBuffer(samples, stride, tmp, order);
+                for (std::size_t i = 0; i < samples.size(); i += stride) {
+                    const float* in = &samples[i];
+                    const std::size_t n = all.size();
+                    if ( !legacy && (n > pixelStart) && (all[n - stride + DeepImage::eFront] == in[DeepImage::eFront]) &&
+                         (all[n - stride + DeepImage::eBack] == in[DeepImage::eBack]) ) {
+                        if (plus) {
+                            for (int c = 0; c < nChannels; ++c) {
+                                all[n - stride + DeepImage::eFirstChannel + c] += in[DeepImage::eFirstChannel + c];
+                            }
+                        } else {
+                            mergeSameDepth(&all[n - stride], in, nChannels, alphaIndex);
+                        }
+                    } else {
+                        all.insert(all.end(), in, in + stride);
+                    }
+                }
+                if (options.dropHidden) {
+                    // sorted by front: everything that starts behind the first opaque sample goes
+                    for (std::size_t i = pixelStart; i < all.size(); i += stride) {
+                        if (clampedAlpha(&all[i], alphaIndex) >= 1.) {
+                            const float opaqueDepth = all[i + DeepImage::eFront];
+                            std::size_t end = i + stride;
+                            while ( ( end < all.size() ) && (all[end + DeepImage::eFront] <= opaqueDepth) ) {
+                                end += stride;
+                            }
+                            all.resize(end);
+                            break;
+                        }
+                    }
+                }
+            } else if (legacy) {
+                depths.clear();
+                addDepths(holders, eHolderStride, depths);
+                std::sort( depths.begin(), depths.end() );
+                depths.erase( std::unique( depths.begin(), depths.end() ), depths.end() );
+                splitBuffer(samples, stride, alphaIndex, depths, tmp);
+                sortBuffer(samples, stride, tmp, order);
+                for (std::size_t i = 0; i < samples.size(); i += stride) {
+                    const float* in = &samples[i];
+                    const double ratio = legacyHeldRatio(in[DeepImage::eFront], in[DeepImage::eBack], clampedAlpha(in, alphaIndex), holders);
+                    if ( (ratio <= 0.) && !holders.empty() ) {
                         continue;
                     }
-                    const float* sample = src.samples + src.next * src.image->getStride();
-                    if ( !best || (sample[DeepImage::eFront] < bestSample[DeepImage::eFront]) ||
-                         ( (sample[DeepImage::eFront] == bestSample[DeepImage::eFront]) &&
-                           (sample[DeepImage::eBack] < bestSample[DeepImage::eBack]) ) ) {
-                        best = &src;
-                        bestSample = sample;
+                    const std::size_t at = all.size();
+                    all.insert(all.end(), in, in + stride);
+                    for (int c = 0; c < nChannels; ++c) {
+                        all[at + DeepImage::eFirstChannel + c] = (float)(in[DeepImage::eFirstChannel + c] * ratio);
                     }
                 }
-                assert(best);
-                out[DeepImage::eFront] = bestSample[DeepImage::eFront];
-                out[DeepImage::eBack] = bestSample[DeepImage::eBack];
-                for (std::size_t c = 0; c < best->channelMap.size(); ++c) {
-                    out[DeepImage::eFirstChannel + best->channelMap[c]] = bestSample[DeepImage::eFirstChannel + c];
+            } else {
+                depths.clear();
+                addDepths(samples, stride, depths);
+                addDepths(holders, eHolderStride, depths);
+                std::sort( depths.begin(), depths.end() );
+                depths.erase( std::unique( depths.begin(), depths.end() ), depths.end() );
+                splitBuffer(samples, stride, alphaIndex, depths, tmp);
+                sortBuffer(samples, stride, tmp, order);
+                splitBuffer(holders, eHolderStride, eHolderAlphaIndex, depths, tmp);
+                sortBuffer(holders, eHolderStride, tmp, order);
+                const std::size_t nHolders = holders.size() / eHolderStride;
+                used.assign(nHolders, 0);
+                std::size_t next = 0; // first holder that starts behind the sample
+                double inFront = 1.; // transparency of the holders before next
+                for (std::size_t i = 0; i < samples.size(); i += stride) {
+                    const float* in = &samples[i];
+                    double ratio;
+                    if (options.volumetricHoldout) {
+                        ratio = 1.;
+                        for (std::size_t h = 0; h < nHolders; ++h) {
+                            const float* holder = &holders[h * eHolderStride];
+                            if ( (holder[DeepImage::eFront] == in[DeepImage::eFront]) && (holder[DeepImage::eBack] == in[DeepImage::eBack]) ) {
+                                ratio *= 1. - holder[DeepImage::eFirstChannel];
+                                used[h] = 1;
+                            }
+                        }
+                    } else {
+                        while ( (next < nHolders) && (holders[next * eHolderStride + DeepImage::eFront] <= in[DeepImage::eFront]) ) {
+                            inFront *= 1. - holders[next * eHolderStride + DeepImage::eFirstChannel];
+                            ++next;
+                        }
+                        ratio = inFront;
+                    }
+                    if (ratio <= 0.) {
+                        continue;
+                    }
+                    const std::size_t at = all.size();
+                    all.insert(all.end(), in, in + stride);
+                    for (int c = 0; c < nChannels; ++c) {
+                        all[at + DeepImage::eFirstChannel + c] = (float)(in[DeepImage::eFirstChannel + c] * ratio);
+                    }
                 }
-                ++best->next;
+                if ( options.volumetricHoldout && (alphaIndex >= 0) ) {
+                    // the holders, in black
+                    bool added = false;
+                    for (std::size_t h = 0; h < nHolders; ++h) {
+                        const float* holder = &holders[h * eHolderStride];
+                        if ( used[h] || (holder[DeepImage::eFirstChannel] <= 0.f) ) {
+                            continue;
+                        }
+                        const std::size_t at = all.size();
+                        all.resize(at + stride, 0.f);
+                        all[at + DeepImage::eFront] = holder[DeepImage::eFront];
+                        all[at + DeepImage::eBack] = holder[DeepImage::eBack];
+                        all[at + DeepImage::eFirstChannel + alphaIndex] = holder[DeepImage::eFirstChannel];
+                        added = true;
+                    }
+                    if (added) {
+                        black.assign( all.begin() + pixelStart, all.end() );
+                        sortBuffer(black, stride, tmp, order);
+                        std::copy( black.begin(), black.end(), all.begin() + pixelStart );
+                    }
+                }
             }
+            counts.push_back( (unsigned int)( (all.size() - pixelStart) / stride ) );
+        }
+    }
+
+    ret->allocate(counts);
+    const float* src = all.empty() ? NULL : &all[0];
+    std::size_t i = 0;
+    for (int y = roi.y1; y < roi.y2; ++y) {
+        for (int x = roi.x1; x < roi.x2; ++x, ++i) {
+            if (!counts[i]) {
+                continue;
+            }
+            std::size_t n;
+            float* dst = ret->getMutableSamples(x, y, &n);
+            std::copy(src, src + n * stride, dst);
+            src += n * stride;
         }
     }
 
