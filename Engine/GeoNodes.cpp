@@ -1350,6 +1350,34 @@ ScanlineRender::getPreferredMetadata(NodeMetadata& metadata)
     return eStatusOK;
 }
 
+// The layer depth, as an EXR file names it: one channel, Z
+static const ImagePlaneDesc&
+depthPlane()
+{
+    static const ImagePlaneDesc plane( "depth", "depth", "", std::vector<std::string>(1, "Z") );
+
+    return plane;
+}
+
+EffectInstance::ComponentsNeededStatusEnum
+ScanlineRender::getComponentsNeededAndProduced(double time,
+                                               ViewIdx view,
+                                               EffectInstance::ComponentsNeededMap* comps,
+                                               double* passThroughTime,
+                                               int* passThroughView,
+                                               int* passThroughInput)
+{
+    *passThroughTime = time;
+    *passThroughView = view;
+    *passThroughInput = getInput(0) ? 0 : -1;
+    std::list<ImagePlaneDesc>& produced = (*comps)[-1];
+    produced.push_back( ImagePlaneDesc::getRGBAComponents() );
+    produced.push_back( depthPlane() );
+    (*comps)[0].push_back( ImagePlaneDesc::getRGBAComponents() );
+
+    return eComponentsNeededStatusOK;
+}
+
 void
 ScanlineRender::purgeCaches()
 {
@@ -1475,6 +1503,15 @@ ScanlineRender::render(const RenderActionArgs& args)
         const RectI& roi = args.roi;
         const int width = roi.width();
         std::vector<float> pixels( (std::size_t)width * roi.height() * 4 );
+        // The layer depth, if it is asked for: 1 / the distance of the nearest surface, 0 where there is none.
+        // With antialiasing, a surface that covers only some samples of a pixel gives the nearest of them.
+        std::vector<float> depth;
+        for (std::list<std::pair<ImagePlaneDesc, ImagePtr> >::const_iterator it = args.outputPlanes.begin(); it != args.outputPlanes.end(); ++it) {
+            if ( it->first.getPlaneID() == depthPlane().getPlaneID() ) {
+                depth.resize( (std::size_t)width * roi.height() );
+            }
+        }
+        float* const depthPixels = depth.empty() ? NULL : &depth[0];
         // Antialiasing: each pixel is the mean of the scene at several places of the pixel
         const double (*places)[2] = NULL;
         int nPlaces = 1;
@@ -1518,11 +1555,12 @@ ScanlineRender::render(const RenderActionArgs& args)
         }
         if ( (samples == 1) || (shutter == 0.) ) {
             Geo3D::PreparedSceneConstPtr scene = getPreparedScene(args.time, args.time, args.view, 1);
-            if ( !scene || aborted() || !scene->render(roi, settings, &pixels[0], NULL, abortedCallback, this) ) {
+            if ( !scene || aborted() || !scene->render(roi, settings, &pixels[0], depthPixels, abortedCallback, this) ) {
                 return eStatusFailed;
             }
         } else {
             std::vector<float> one( pixels.size() );
+            std::vector<float> oneDepth( depth.size() );
             const float weight = 1.f / samples;
             Geo3D::PreparedSceneConstPtr drawn;
             for (int i = 0; i < samples; ++i) {
@@ -1533,13 +1571,17 @@ ScanlineRender::render(const RenderActionArgs& args)
                 }
                 // where nothing moved since the last sample, its picture is this one's
                 if ( !drawn || !scene->sameFaces(*drawn) ) {
-                    if ( !scene->render(roi, settings, &one[0], NULL, abortedCallback, this) ) {
+                    if ( !scene->render(roi, settings, &one[0], depthPixels ? &oneDepth[0] : NULL, abortedCallback, this) ) {
                         return eStatusFailed;
                     }
                     drawn = scene;
                 }
                 for (std::size_t k = 0; k < pixels.size(); ++k) {
                     pixels[k] += one[k] * weight;
+                }
+                // the depth is the nearest of the samples
+                for (std::size_t k = 0; k < depth.size(); ++k) {
+                    depth[k] = std::max(depth[k], oneDepth[k]);
                 }
             }
         }
@@ -1595,7 +1637,8 @@ ScanlineRender::render(const RenderActionArgs& args)
             if (!image) {
                 continue;
             }
-            if ( !it->first.isColorPlane() ) {
+            const bool isDepth = ( it->first.getPlaneID() == depthPlane().getPlaneID() );
+            if ( !isDepth && !it->first.isColorPlane() ) {
                 image->fillZero(roi);
                 continue;
             }
@@ -1609,6 +1652,15 @@ ScanlineRender::render(const RenderActionArgs& args)
             for (int y = roi.y1; y < roi.y2; ++y) {
                 float* dst = (float*)access.pixelAt(roi.x1, y);
                 if (!dst) {
+                    continue;
+                }
+                if (isDepth) {
+                    const float* z = &depth[(std::size_t)(y - roi.y1) * width];
+                    for (int x = roi.x1; x < roi.x2; ++x, dst += nComps, ++z) {
+                        for (int c = 0; c < nComps; ++c) {
+                            dst[c] = *z;
+                        }
+                    }
                     continue;
                 }
                 const float* src = &pixels[(std::size_t)(y - roi.y1) * width * 4];

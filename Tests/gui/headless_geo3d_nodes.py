@@ -46,6 +46,7 @@ PFM file whose red, green and blue are compared at every pixel with what is expe
     look_geo      the card moved to the side and turned by a TransformGeo whose look input is the camera
     matrix        the transform of the camera given as a matrix
     black_outside the card with a transparent border around its image: the same picture where the image is
+    depth         the layer depth of the card that fills the picture: 1 / its distance to the camera everywhere
     antialiasing  the left edge of the card at 0.4 pixel: the first column has the share of the samples of a pixel
                   that are in the card (3 of 5, 6 of 9, 9 of 13), the rest is the picture (filter impulse)
     reloaded      scene again, after the project is saved, closed and loaded
@@ -298,6 +299,25 @@ def geo3d_nodes(app):
         bordered = create(app, "Card", [image], black_outside=True)
         with_border = create(app, "ScanlineRender", [None, bordered, camera])
         render_case(app, out, "black_outside", with_border, gradient)
+
+        # the layer depth: 1 / the distance
+        natronheadless.require_plugins("net.sf.openfx.ShufflePlugin")
+        from_depth = app.createNode("net.sf.openfx.ShufflePlugin")
+        alone = create(app, "ScanlineRender", [None, create(app, "Card", [image]), camera])
+        natronheadless.check(from_depth.connectInput(0, alone), "the Shuffle cannot be connected")
+        if from_depth.getParam("setGBAFromR") is not None:
+            from_depth.getParam("setGBAFromR").set(False)
+        natronheadless.set_option(from_depth, "outputR", "B.depth.Z")
+        write = make_write(app, from_depth, out + "/depth.####.pfm")
+        app.render(write, 1, 1)
+        natronheadless.check_rendered(out + "/depth.0001.pfm")
+        points = [(x, y) for y in range(HEIGHT) for x in range(WIDTH)]
+        for (x, y), pixel in zip(points, natronheadless.read_pfm_pixels(out + "/depth.0001.pfm", points)):
+            natronheadless.check(abs(pixel[0] - 1. / DISTANCE) <= TOLERANCE,
+                                 "depth: pixel (%d, %d) is %r, expected %r" % (x, y, pixel, 1. / DISTANCE))
+        write.destroy()
+        from_depth.destroy()
+        print("depth: %d pixels at 1 / the distance" % len(points))
 
         # antialiasing: the share of the samples of a pixel that are in the card. The blue of the image is 0.5
         # everywhere: red and green are not looked at, a face of the card that covers only some samples of a

@@ -563,6 +563,17 @@ private:
     std::list<PreparedEntry> _prepared; // the most recent first
 
     KnobChoiceWPtr _filter, _projection, _shutterOffset;
+    /// The layers: rgba and depth (Z, 1 / the distance of the nearest surface); the others are those of bg
+    virtual bool isMultiPlanar() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return true;
+    }
+
+    virtual ComponentsNeededStatusEnum getComponentsNeededAndProduced(double time, ViewIdx view,
+                                                                      EffectInstance::ComponentsNeededMap* comps,
+                                                                      double* passThroughTime,
+                                                                      int* passThroughView,
+                                                                      int* passThroughInput) OVERRIDE FINAL WARN_UNUSED_RETURN;
     KnobBoolWPtr _transparency, _filterAlongRows;
     KnobChoiceWPtr _antialiasing;
     KnobIntWPtr _overscan, _samples;

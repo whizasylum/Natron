@@ -1177,6 +1177,7 @@ struct Fragment
     float distance;
     int next; // the next fragment of the same pixel, -1 for none
     unsigned int samples; // the samples of the pixel that the surface covers, one bit each
+    float nearest; // the distance that the depth of the pixel takes: of the nearest sample if only some are covered
 };
 
 inline double
@@ -1417,6 +1418,7 @@ PreparedScene::render(const RectI& roi,
                 double e[3];
                 unsigned int covered = 0;
                 int first = -1;
+                double nearest = std::numeric_limits<double>::infinity();
                 for (int s = 0; s < nSamples; ++s) {
                     bool inside = true;
                     for (int k = 0; k < 3; ++k) {
@@ -1430,6 +1432,18 @@ PreparedScene::render(const RectI& roi,
                         covered |= 1u << s;
                         if (first < 0) {
                             first = s;
+                        }
+                        const double sumHere = e[0] + e[1] + e[2];
+                        if ( (nSamples > 1) && (sumHere > 0.) ) {
+                            // how far the surface is at this sample
+                            if (perspective) {
+                                const double qHere = (e[0] * a.q + e[1] * b.q + e[2] * c.q) / sumHere;
+                                if (qHere > 0.) {
+                                    nearest = std::min(nearest, 1. / qHere);
+                                }
+                            } else {
+                                nearest = std::min(nearest, (e[0] * a.distance + e[1] * b.distance + e[2] * c.distance) / sumHere);
+                            }
                         }
                     }
                 }
@@ -1479,6 +1493,7 @@ PreparedScene::render(const RectI& roi,
                 tri.material->shade(point, settings.filter, f.rgba);
                 f.distance = (float)distance;
                 f.samples = covered;
+                f.nearest = ( (covered == allSamples) || (nearest > distance) ) ? f.distance : (float)nearest;
                 if (!settings.transparency) {
                     // The surface hides what is behind it whatever its alpha
                     f.rgba[3] = 1.f;
@@ -1557,8 +1572,15 @@ PreparedScene::render(const RectI& roi,
             }
         }
         if (depth) {
-            const float d = chain[0]->distance;
-            depth[pixel] = (d > 0.f) ? 1.f / d : 0.f;
+            // the nearest surface; one whose alpha is under 0.0001 is not there for the depth (Nuke's threshold:
+            // a depth at an alpha of 0.000102, none at 0.000093)
+            float d = std::numeric_limits<float>::infinity();
+            for (std::size_t i = 0; i < chain.size(); ++i) {
+                if (chain[i]->rgba[3] >= 1e-4f) {
+                    d = std::min(d, chain[i]->nearest);
+                }
+            }
+            depth[pixel] = ( (d > 0.f) && (d < std::numeric_limits<float>::infinity()) ) ? 1.f / d : 0.f;
         }
     }
 
