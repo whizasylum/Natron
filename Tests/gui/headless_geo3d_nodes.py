@@ -46,6 +46,8 @@ PFM file whose red, green and blue are compared at every pixel with what is expe
     look_geo      the card moved to the side and turned by a TransformGeo whose look input is the camera
     matrix        the transform of the camera given as a matrix
     black_outside the card with a transparent border around its image: the same picture where the image is
+    antialiasing  the left edge of the card at 0.4 pixel: the first column has the share of the samples of a pixel
+                  that are in the card (3 of 5, 6 of 9, 9 of 13), the rest is the picture (filter impulse)
     reloaded      scene again, after the project is saved, closed and loaded
 """
 
@@ -296,6 +298,25 @@ def geo3d_nodes(app):
         bordered = create(app, "Card", [image], black_outside=True)
         with_border = create(app, "ScanlineRender", [None, bordered, camera])
         render_case(app, out, "black_outside", with_border, gradient)
+
+        # antialiasing: the share of the samples of a pixel that are in the card. The blue of the image is 0.5
+        # everywhere: red and green are not looked at, a face of the card that covers only some samples of a
+        # pixel is looked at where one of them is.
+        shifted = create(app, "Card", [image], translate=(0.4 / WIDTH, 0., 0.))
+        soft = create(app, "ScanlineRender", [None, shifted, camera])
+        for level, share in (("none", 1.), ("low", 3 / 5.), ("medium", 6 / 9.), ("high", 9 / 13.)):
+            natronheadless.set_option(soft, "antialiasing", level)
+            name = "antialiasing_" + level
+            write = make_write(app, soft, "%s/%s.####.pfm" % (out, name))
+            app.render(write, 1, 1)
+            natronheadless.check_rendered("%s/%s.0001.pfm" % (out, name))
+            points = [(x, y) for y in range(HEIGHT) for x in range(WIDTH)]
+            for (x, y), pixel in zip(points, natronheadless.read_pfm_pixels("%s/%s.0001.pfm" % (out, name), points)):
+                want = 0.5 * (share if x == 0 else 1.)
+                natronheadless.check(abs(pixel[2] - want) <= TOLERANCE,
+                                     "%s: the blue of pixel (%d, %d) is %r, expected %r" % (name, x, y, pixel[2], want))
+            write.destroy()
+            print("%s: the first column is covered by %g, the others are whole" % (name, share))
 
         # the project saved and loaded renders the same
         project = out + "/geo3d.ntp"

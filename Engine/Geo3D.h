@@ -433,9 +433,14 @@ struct RenderSettings
 {
     TextureFilter filter;
     bool transparency; // false: every surface is opaque (alpha 1), whatever the alpha of its image
+    // Antialiasing: where each pixel is sampled, nSamples (32 at most) x, y from its lower left corner; a pixel is
+    // the mean of its samples. A surface is looked at once in a pixel (its image, its distance): where the first of
+    // the samples that it covers is. NULL: the centre of the pixel.
+    const double* samples;
+    int nSamples;
 
     RenderSettings()
-        : filter(eFilterCubic), transparency(true)
+        : filter(eFilterCubic), transparency(true), samples(NULL), nSamples(1)
     {
     }
 };

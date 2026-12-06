@@ -564,6 +564,7 @@ private:
 
     KnobChoiceWPtr _filter, _projection, _shutterOffset;
     KnobBoolWPtr _transparency, _filterAlongRows;
+    KnobChoiceWPtr _antialiasing;
     KnobIntWPtr _overscan, _samples;
     KnobDoubleWPtr _shutter, _shutterCustomOffset;
 };

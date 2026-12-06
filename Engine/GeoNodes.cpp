@@ -1233,6 +1233,16 @@ ScanlineRender::initializeKnobs()
                                     "there to move a picture, not for the objects of a scene.") );
     {
         std::vector<ChoiceOption> options;
+        options.push_back( option( "none", tr("Each pixel is the scene at its centre.") ) );
+        options.push_back( option( "low", tr("The mean of 5 places of the pixel.") ) );
+        options.push_back( option( "medium", tr("The mean of 9 places of the pixel.") ) );
+        options.push_back( option( "high", tr("The mean of 13 places of the pixel.") ) );
+        _antialiasing = makeChoice( this, page, "antialiasing", tr("Antialiasing"), options, 0,
+                                    tr("Softens the edges of the objects: the scene is drawn at several places of each "
+                                       "pixel, and the pictures are averaged. The render takes that many times longer.") );
+    }
+    {
+        std::vector<ChoiceOption> options;
         options.push_back( option( "render camera", tr("As the camera says.") ) );
         options.push_back( option("perspective") );
         options.push_back( option("orthographic") );
@@ -1426,6 +1436,28 @@ ScanlineRender::getPreparedScene(double time,
     return entry.scene;
 } // ScanlineRender::getPreparedScene
 
+// Antialiasing: where a pixel is sampled, from its lower left corner (the samples have the same weight and stay in
+// their pixel). Measured on Nuke: the alpha of a pixel that an edge crosses, the edge moved by 1/256 of a pixel
+// then by bisection (repro/nuke_lab/aa_lab2.py, aa_lab5.py). The order is the one in which a surface that covers
+// only some samples of a pixel chooses where it is looked at (aa_lab3.py, aa_lab4.py: an edge at 72 angles): the
+// centre first. Medium is low and four more samples; among those four, and for some pairs of high, no edge tells
+// the order.
+static const double kAntialiasingLow[5][2] = {
+    { 0.5, 0.5 }, { 0.165177, 0.935323 }, { 0.786438, 0.106499 }, { 0.085500, 0.307167 },
+    { 0.959458, 0.641541 }
+};
+static const double kAntialiasingMedium[9][2] = {
+    { 0.5, 0.5 }, { 0.165177, 0.935323 }, { 0.786438, 0.106499 }, { 0.085500, 0.307167 },
+    { 0.959458, 0.641541 }, { 0.316205, 0.582097 }, { 0.420731, 0.182615 }, { 0.602249, 0.799134 },
+    { 0.664215, 0.445595 }
+};
+static const double kAntialiasingHigh[13][2] = {
+    { 0.5, 0.5 }, { 0.785558, 0.688436 }, { 0.388245, 0.775014 }, { 0.860173, 0.434308 },
+    { 0.444077, 0.284798 }, { 0.419767, 0.029030 }, { 0.045029, 0.634084 }, { 0.638718, 0.909165 },
+    { 0.192948, 0.135068 }, { 0.345815, 0.521790 }, { 0.605352, 0.489896 }, { 0.679265, 0.168801 },
+    { 0.884115, 0.958496 }
+};
+
 StatusEnum
 ScanlineRender::render(const RenderActionArgs& args)
 {
@@ -1443,6 +1475,29 @@ ScanlineRender::render(const RenderActionArgs& args)
         const RectI& roi = args.roi;
         const int width = roi.width();
         std::vector<float> pixels( (std::size_t)width * roi.height() * 4 );
+        // Antialiasing: each pixel is the mean of the scene at several places of the pixel
+        const double (*places)[2] = NULL;
+        int nPlaces = 1;
+        switch ( _antialiasing.lock()->getValueAtTime(args.time) ) {
+        case 1:
+            places = kAntialiasingLow;
+            nPlaces = 5;
+            break;
+        case 2:
+            places = kAntialiasingMedium;
+            nPlaces = 9;
+            break;
+        case 3:
+            places = kAntialiasingHigh;
+            nPlaces = 13;
+            break;
+        default:
+            break;
+        }
+        if (places) {
+            settings.samples = &places[0][0];
+            settings.nSamples = nPlaces;
+        }
         // Motion blur: the mean of the scene at times spread evenly while the shutter is open (the middle of each
         // of samples equal parts of that time)
         const int samples = std::max( 1, std::min(_samples.lock()->getValueAtTime(args.time), 1024) );

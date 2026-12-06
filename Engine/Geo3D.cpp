@@ -1176,6 +1176,7 @@ struct Fragment
     float rgba[4];
     float distance;
     int next; // the next fragment of the same pixel, -1 for none
+    unsigned int samples; // the samples of the pixel that the surface covers, one bit each
 };
 
 inline double
@@ -1366,14 +1367,21 @@ PreparedScene::render(const RectI& roi,
     // The distance of the nearest opaque surface found so far: what is behind it is not looked at
     std::vector<float> opaque( nPixels, std::numeric_limits<float>::infinity() );
     const bool perspective = _imp->perspective;
+    const double centre[2] = { 0.5, 0.5 };
+    const double* const samples = settings.samples ? settings.samples : centre;
+    const int nSamples = settings.samples ? std::max( 1, std::min(settings.nSamples, 32) ) : 1;
+    const unsigned int allSamples = (nSamples == 32) ? 0xffffffffu : ( (1u << nSamples) - 1u );
+    const int around = (nSamples > 1) ? 1 : 0;
+    bool partly = false; // a surface covers some samples of a pixel and not others
     SurfacePoint point;
     int sinceAbortCheck = 0;
     for (std::size_t t = 0; t < _imp->triangles.size(); ++t) {
         const Triangle& tri = _imp->triangles[t];
-        const int x1 = std::max(tri.x1, roi.x1);
-        const int x2 = std::min(tri.x2, roi.x2);
-        const int y1 = std::max(tri.y1, roi.y1);
-        const int y2 = std::min(tri.y2, roi.y2);
+        // the pixels of the triangle are those whose centre may be in it: one more around for the other samples
+        const int x1 = std::max(tri.x1 - around, roi.x1);
+        const int x2 = std::min(tri.x2 + around, roi.x2);
+        const int y1 = std::max(tri.y1 - around, roi.y1);
+        const int y2 = std::min(tri.y2 + around, roi.y2);
         if ( (x1 >= x2) || (y1 >= y2) ) {
             continue;
         }
@@ -1403,22 +1411,39 @@ PreparedScene::render(const RectI& roi,
             dP[i] = a.position * ga + b.position * gb + c.position * gc;
         }
         for (int y = y1; y < y2; ++y) {
-            const double py = y + 0.5;
             for (int x = x1; x < x2; ++x) {
-                const double px = x + 0.5;
-                // On which side of each edge the centre of the pixel is: positive inside. On an edge, the pixel
+                // On which side of each edge a sample of the pixel is: positive inside. On an edge, the sample
                 // is in the triangle that is on the positive side of the direction of the edge.
                 double e[3];
-                bool inside = true;
-                for (int k = 0; k < 3; ++k) {
-                    e[k] = tri.eside[k] * ( tri.edx[k] * (py - tri.ey[k]) - tri.edy[k] * (px - tri.ex[k]) );
-                    if ( (e[k] < 0.) || ( (e[k] == 0.) && (tri.eside[k] < 0.) ) ) {
-                        inside = false;
-                        break;
+                unsigned int covered = 0;
+                int first = -1;
+                for (int s = 0; s < nSamples; ++s) {
+                    bool inside = true;
+                    for (int k = 0; k < 3; ++k) {
+                        e[k] = tri.eside[k] * ( tri.edx[k] * (y + samples[2 * s + 1] - tri.ey[k]) - tri.edy[k] * (x + samples[2 * s] - tri.ex[k]) );
+                        if ( (e[k] < 0.) || ( (e[k] == 0.) && (tri.eside[k] < 0.) ) ) {
+                            inside = false;
+                            break;
+                        }
+                    }
+                    if (inside) {
+                        covered |= 1u << s;
+                        if (first < 0) {
+                            first = s;
+                        }
                     }
                 }
-                if (!inside) {
+                if (!covered) {
                     continue;
+                }
+                if (nSamples > 1) {
+                    // The surface is looked at once, where the first sample that it covers is
+                    const double px = x + samples[2 * first];
+                    const double py = y + samples[2 * first + 1];
+                    partly = partly || (covered != allSamples);
+                    for (int k = 0; k < 3; ++k) {
+                        e[k] = tri.eside[k] * ( tri.edx[k] * (py - tri.ey[k]) - tri.edy[k] * (px - tri.ex[k]) );
+                    }
                 }
                 const double sum = e[0] + e[1] + e[2];
                 if ( !(sum > 0.) ) {
@@ -1453,18 +1478,22 @@ PreparedScene::render(const RectI& roi,
                 Fragment f;
                 tri.material->shade(point, settings.filter, f.rgba);
                 f.distance = (float)distance;
+                f.samples = covered;
                 if (!settings.transparency) {
-                    // The surface hides what is behind it whatever its alpha: the pixel has one fragment, the nearest
+                    // The surface hides what is behind it whatever its alpha
                     f.rgba[3] = 1.f;
-                    opaque[pixel] = f.distance;
-                    if (heads[pixel] >= 0) {
-                        f.next = -1;
-                        fragments[heads[pixel]] = f;
-                        continue;
+                    if (covered == allSamples) {
+                        opaque[pixel] = f.distance;
+                        if (!partly && (heads[pixel] >= 0) ) {
+                            // the pixel has one fragment, the nearest
+                            f.next = -1;
+                            fragments[heads[pixel]] = f;
+                            continue;
+                        }
                     }
                 } else if ( (f.rgba[0] == 0.f) && (f.rgba[1] == 0.f) && (f.rgba[2] == 0.f) && (f.rgba[3] == 0.f) ) {
                     continue;
-                } else if (f.rgba[3] >= 1.f) {
+                } else if ( (f.rgba[3] >= 1.f) && (covered == allSamples) ) {
                     opaque[pixel] = f.distance;
                 }
                 f.next = heads[pixel];
@@ -1492,13 +1521,40 @@ PreparedScene::render(const RectI& roi,
                 });
         }
         float* dst = rgba + pixel * 4;
-        float left = 1.f; // what the fragments in front let through
-        for (std::size_t i = 0; i < chain.size() && left > 0.f; ++i) {
-            const Fragment& f = *chain[i];
-            for (int k = 0; k < 4; ++k) {
-                dst[k] += f.rgba[k] * left;
+        bool whole = true;
+        if (partly) {
+            for (std::size_t i = 0; i < chain.size() && whole; ++i) {
+                whole = (chain[i]->samples == allSamples);
             }
-            left *= std::max(0.f, 1.f - f.rgba[3]);
+        }
+        if (whole) {
+            float left = 1.f; // what the fragments in front let through
+            for (std::size_t i = 0; i < chain.size() && left > 0.f; ++i) {
+                const Fragment& f = *chain[i];
+                for (int k = 0; k < 4; ++k) {
+                    dst[k] += f.rgba[k] * left;
+                }
+                left *= std::max(0.f, 1.f - f.rgba[3]);
+            }
+        } else {
+            // each sample has its own pile of surfaces; the pixel is their mean
+            double sums[4] = { 0., 0., 0., 0. };
+            for (int s = 0; s < nSamples; ++s) {
+                float left = 1.f;
+                for (std::size_t i = 0; i < chain.size() && left > 0.f; ++i) {
+                    const Fragment& f = *chain[i];
+                    if ( !( f.samples & (1u << s) ) ) {
+                        continue;
+                    }
+                    for (int k = 0; k < 4; ++k) {
+                        sums[k] += f.rgba[k] * left;
+                    }
+                    left *= std::max(0.f, 1.f - f.rgba[3]);
+                }
+            }
+            for (int k = 0; k < 4; ++k) {
+                dst[k] = (float)(sums[k] / nSamples);
+            }
         }
         if (depth) {
             const float d = chain[0]->distance;
