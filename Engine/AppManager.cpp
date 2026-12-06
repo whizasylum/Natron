@@ -1763,6 +1763,7 @@ AppManager::loadBuiltinNodePlugins(IOPluginsMap* /*readersMap*/,
     registerBuiltInPlugin<Sphere>(QString::fromUtf8(""), false, false);
     registerBuiltInPlugin<Cube>(QString::fromUtf8(""), false, false);
     registerBuiltInPlugin<Cylinder>(QString::fromUtf8(""), false, false);
+    registerBuiltInPlugin<ReadGeo>(QString::fromUtf8(""), false, false);
     registerBuiltInPlugin<TransformGeo>(QString::fromUtf8(""), false, false);
     registerBuiltInPlugin<SceneNode>(QString::fromUtf8(""), false, false);
     registerBuiltInPlugin<Project3D>(QString::fromUtf8(""), false, false);

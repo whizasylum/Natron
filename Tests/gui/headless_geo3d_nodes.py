@@ -18,7 +18,7 @@
 # ***** END LICENSE BLOCK *****
 
 
-"""Headless test: the 3D nodes (Axis, Camera, Card, Sphere, TransformGeo, Scene, Project3D, ScanlineRender).
+"""Headless test: the 3D nodes (Axis, Camera, Card, Sphere, ReadGeo, TransformGeo, Scene, Project3D, ScanlineRender).
 
 Skipped without the PFM reader and writer of openfx-io (set OFX_PLUGIN_PATH), or without an OpenColorIO
 configuration for the writer (set OCIO).
@@ -46,6 +46,8 @@ PFM file whose red, green and blue are compared at every pixel with what is expe
     look_geo      the card moved to the side and turned by a TransformGeo whose look input is the camera
     matrix        the transform of the camera given as a matrix
     black_outside the card with a transparent border around its image: the same picture where the image is
+    read_geo      a Wavefront .obj file that is the card (one face of four corners, indices from the end, no
+                  normals): the gradient
     depth         the layer depth of the card that fills the picture: 1 / its distance to the camera everywhere
     antialiasing  the left edge of the card at 0.4 pixel: the first column has the share of the samples of a pixel
                   that are in the card (3 of 5, 6 of 9, 9 of 13), the rest is the picture (filter impulse)
@@ -299,6 +301,18 @@ def geo3d_nodes(app):
         bordered = create(app, "Card", [image], black_outside=True)
         with_border = create(app, "ScanlineRender", [None, bordered, camera])
         render_case(app, out, "black_outside", with_border, gradient)
+
+        # an object read from a file: the card
+        half = 0.5 * HEIGHT / WIDTH
+        with open(out + "/card.obj", "w") as f:
+            f.write("# the card\no card\nv -0.5 %r 0\nv 0.5 %r 0\nv 0.5 %r 0\nv -0.5 %r 0\n" % (-half, -half, half, half))
+            f.write("vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\ng face\nf -4/-4 -3/-3 -2/-2 -1/-1\n")
+        from_file = create(app, "ReadGeo", [image])
+        from_file.getParam("file").set(out + "/card.obj")
+        read_render = create(app, "ScanlineRender", [None, from_file, camera])
+        render_case(app, out, "read_geo", read_render, gradient)
+        read_render.destroy()
+        from_file.destroy()
 
         # the layer depth: 1 / the distance
         natronheadless.require_plugins("net.sf.openfx.ShufflePlugin")

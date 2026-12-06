@@ -29,12 +29,15 @@
 #include <cmath>
 #include <stdexcept>
 
+#include <QtCore/QDateTime>
+#include <QtCore/QFileInfo>
 #include <QtCore/QMutexLocker>
 
 #include "Engine/AppInstance.h"
 #include "Engine/AppManager.h"
 #include "Engine/Format.h"
 #include "Engine/Image.h"
+#include "Engine/KnobFile.h"
 #include "Engine/ImagePlaneDesc.h"
 #include "Engine/KnobTypes.h"
 #include "Engine/Node.h"
@@ -951,6 +954,66 @@ Cylinder::makeMesh(const GeoArgs& args,
     return Geo3D::Mesh::makeCylinder( _radius.lock()->getValueAtTime(args.time), _height.lock()->getValueAtTime(args.time),
                                       _rows.lock()->getValueAtTime(args.time), _columns.lock()->getValueAtTime(args.time),
                                       _uExtent.lock()->getValueAtTime(args.time), _closeTop.lock()->getValueAtTime(args.time), _closeBottom.lock()->getValueAtTime(args.time) );
+}
+
+std::string
+ReadGeo::getPluginDescription() const
+{
+    return tr("An object of the 3D scene read from a Wavefront .obj file, with the image of its input put on it "
+              "where the texture coordinates of the file say. The groups and the materials of the file are not "
+              "looked at: all its faces are one object.").toStdString();
+}
+
+int
+ReadGeo::getNInputs() const
+{
+    return 1;
+}
+
+std::string
+ReadGeo::getInputLabel(int /*inputNb*/) const
+{
+    return "img";
+}
+
+void
+ReadGeo::initializeKnobs()
+{
+    KnobPagePtr page = AppManager::createKnob<KnobPage>( this, tr("Controls") );
+    KnobFilePtr file = AppManager::createKnob<KnobFile>( this, tr("File") );
+
+    file->setName("file");
+    file->setHintToolTip( tr("The Wavefront .obj file of the object.") );
+    file->setAnimationEnabled(false);
+    page->addKnob(file);
+    _file = file;
+    _meshSize = _meshDate = -1;
+    _transform.create(this, page);
+}
+
+Geo3D::MeshConstPtr
+ReadGeo::makeMesh(const GeoArgs& /*args*/,
+                  Geo3D::Mat4* /*local*/)
+{
+    std::string path = _file.lock()->getValue();
+
+    if ( path.empty() ) {
+        throw std::runtime_error( tr("%1: no file").arg( QString::fromUtf8( getNode()->getLabel().c_str() ) ).toStdString() );
+    }
+    getApp()->getProject()->canonicalizePath(path);
+    const QFileInfo info( QString::fromUtf8( path.c_str() ) );
+    const qint64 size = info.exists() ? info.size() : -1;
+    const qint64 date = info.exists() ? info.lastModified().toMSecsSinceEpoch() : -1;
+    QMutexLocker locker(&_meshMutex);
+    if ( !_mesh || (path != _meshPath) || (size != _meshSize) || (date != _meshDate) ) {
+        _mesh.reset();
+        _mesh = Geo3D::Mesh::readObj(path);
+        _meshPath = path;
+        _meshSize = size;
+        _meshDate = date;
+    }
+
+    return _mesh;
 }
 
 std::string

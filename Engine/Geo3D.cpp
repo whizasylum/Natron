@@ -27,8 +27,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
+#include <map>
+#include <stdexcept>
+#include <string>
 
 NATRON_NAMESPACE_ENTER
 
@@ -1049,6 +1054,146 @@ Mesh::makeCube(const Vec3& lo,
 
     return mesh;
 }
+
+namespace {
+// The next number of an .obj line, or false at its end
+bool
+objNumber(const char*& p,
+          double* value)
+{
+    char* end = 0;
+
+    *value = std::strtod(p, &end);
+    if (end == p) {
+        return false;
+    }
+    p = end;
+
+    return true;
+}
+
+// An index of an .obj face: from 1, or from the end if negative; 0 if there is none or it is out of range
+int
+objIndex(long i,
+         std::size_t count)
+{
+    if (i < 0) {
+        i += (long)count + 1;
+    }
+
+    return ( (i >= 1) && (i <= (long)count) ) ? (int)i : 0;
+}
+} // namespace
+
+std::shared_ptr<Mesh>
+Mesh::readObj(const std::string& path)
+{
+    std::ifstream file( path.c_str() );
+
+    if (!file) {
+        throw std::runtime_error("Cannot open " + path);
+    }
+    std::vector<Vec3> points, normals;
+    std::vector<double> uvs;
+    std::shared_ptr<Mesh> mesh = std::make_shared<Mesh>();
+    // the corners already made: point, texture coordinate, normal -> vertex
+    std::map<std::pair<int, std::pair<int, int> >, unsigned int> made;
+    std::vector<int> pointOf; // the point of each vertex that has no normal of its own, 0 for the others
+    std::vector<unsigned int> corners;
+    std::string line;
+    while ( std::getline(file, line) ) {
+        const char* p = line.c_str();
+        while ( (*p == ' ') || (*p == '\t') ) {
+            ++p;
+        }
+        const bool isPoint = (p[0] == 'v') && ( (p[1] == ' ') || (p[1] == '\t') );
+        const bool isNormal = (p[0] == 'v') && (p[1] == 'n') && ( (p[2] == ' ') || (p[2] == '\t') );
+        const bool isUV = (p[0] == 'v') && (p[1] == 't') && ( (p[2] == ' ') || (p[2] == '\t') );
+        if (isPoint || isNormal || isUV) {
+            p += isPoint ? 1 : 2;
+            double v[3] = { 0., 0., 0. };
+            for (int i = 0; i < 3 && objNumber(p, &v[i]); ++i) {
+            }
+            if (isPoint) {
+                points.push_back( Vec3(v[0], v[1], v[2]) );
+            } else if (isNormal) {
+                normals.push_back( Vec3(v[0], v[1], v[2]) );
+            } else {
+                uvs.push_back(v[0]);
+                uvs.push_back(v[1]);
+            }
+        } else if ( (p[0] == 'f') && ( (p[1] == ' ') || (p[1] == '\t') ) ) {
+            ++p;
+            corners.clear();
+            for (;; ) {
+                // point[/[texture][/normal]]
+                char* end = 0;
+                long index[3] = { 0, 0, 0 };
+                index[0] = std::strtol(p, &end, 10);
+                if (end == p) {
+                    break;
+                }
+                p = end;
+                for (int i = 1; i < 3 && *p == '/'; ++i) {
+                    ++p;
+                    index[i] = std::strtol(p, &end, 10);
+                    p = end;
+                }
+                const int ip = objIndex( index[0], points.size() );
+                const int it = objIndex(index[1], uvs.size() / 2);
+                const int in = objIndex( index[2], normals.size() );
+                if (!ip) {
+                    continue;
+                }
+                const std::pair<int, std::pair<int, int> > key( ip, std::make_pair(it, in) );
+                std::map<std::pair<int, std::pair<int, int> >, unsigned int>::const_iterator found = made.find(key);
+                if ( found != made.end() ) {
+                    corners.push_back(found->second);
+                    continue;
+                }
+                const unsigned int vertex = (unsigned int)mesh->positions.size();
+                mesh->positions.push_back(points[ip - 1]);
+                mesh->normals.push_back( in ? normals[in - 1] : Vec3(0., 0., 0.) );
+                mesh->uvs.push_back(it ? uvs[2 * (it - 1)] : 0.);
+                mesh->uvs.push_back(it ? uvs[2 * (it - 1) + 1] : 0.);
+                pointOf.push_back(in ? 0 : ip);
+                made[key] = vertex;
+                corners.push_back(vertex);
+            }
+            for (std::size_t i = 2; i < corners.size(); ++i) {
+                mesh->triangles.push_back(corners[0]);
+                mesh->triangles.push_back(corners[i - 1]);
+                mesh->triangles.push_back(corners[i]);
+            }
+        }
+    }
+    if ( mesh->triangles.empty() ) {
+        throw std::runtime_error("No face in " + path + " (a Wavefront .obj file is expected)");
+    }
+    // The corners without a normal: the mean of the normals of the faces around their point, larger faces counting more
+    std::vector<Vec3> around( points.size() + 1, Vec3(0., 0., 0.) );
+    bool missing = false;
+    for (std::size_t t = 0; t + 2 < mesh->triangles.size(); t += 3) {
+        const unsigned int* v = &mesh->triangles[t];
+        if (!pointOf[v[0]] && !pointOf[v[1]] && !pointOf[v[2]]) {
+            continue;
+        }
+        missing = true;
+        const Vec3 n = cross(mesh->positions[v[1]] - mesh->positions[v[0]], mesh->positions[v[2]] - mesh->positions[v[0]]);
+        for (int i = 0; i < 3; ++i) {
+            if (pointOf[v[i]]) {
+                around[pointOf[v[i]]] = around[pointOf[v[i]]] + n;
+            }
+        }
+    }
+    for (std::size_t i = 0; i < mesh->normals.size(); ++i) {
+        Vec3 n = (missing && pointOf[i]) ? around[pointOf[i]] : mesh->normals[i];
+        const double length = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
+        mesh->normals[i] = (length > 0.) ? n * (1. / length) : Vec3(0., 0., 1.);
+    }
+
+    return mesh;
+} // Mesh::readObj
 
 std::shared_ptr<Mesh>
 Mesh::makeCylinder(double radius,

@@ -30,6 +30,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "Engine/RectI.h"
@@ -405,6 +406,12 @@ struct Mesh
 
     /// A cylinder about the Y axis, the image wrapped around it as around the sphere
     static std::shared_ptr<Mesh> makeCylinder(double radius, double height, int rows, int columns, double uExtent, bool closeTop, bool closeBottom);
+
+    /// The object of a Wavefront .obj file: its faces (v, vt, vn and f lines; a face of more than three corners
+    /// is cut in triangles from its first corner), whatever their groups and materials. A corner without a
+    /// normal takes the mean of the normals of the faces around its point, one without a texture coordinate is
+    /// at 0, 0. Throws std::runtime_error with a message for the user if the file cannot be read or has no face.
+    static std::shared_ptr<Mesh> readObj(const std::string& path);
 };
 
 typedef std::shared_ptr<const Mesh> MeshConstPtr;

@@ -46,6 +46,7 @@
 #define PLUGINID_NATRON_SPHERE GEO_PLUGINID("Sphere")
 #define PLUGINID_NATRON_CUBE GEO_PLUGINID("Cube")
 #define PLUGINID_NATRON_CYLINDER GEO_PLUGINID("Cylinder")
+#define PLUGINID_NATRON_READGEO GEO_PLUGINID("ReadGeo")
 #define PLUGINID_NATRON_TRANSFORMGEO GEO_PLUGINID("TransformGeo")
 #define PLUGINID_NATRON_SCENE GEO_PLUGINID("Scene")
 #define PLUGINID_NATRON_PROJECT3D GEO_PLUGINID("Project3D")
@@ -379,6 +380,21 @@ class Cylinder
 
     KnobDoubleWPtr _radius, _height, _uExtent;
     KnobBoolWPtr _closeTop, _closeBottom;
+};
+
+/// An object read from a file (Wavefront .obj). Input: the image put on it, where its texture coordinates say.
+class ReadGeo
+    : public PrimitiveEffect
+{
+    GEO_NODE(ReadGeo, PrimitiveEffect, PLUGINID_NATRON_READGEO, "ReadGeo")
+    virtual Geo3D::MeshConstPtr makeMesh(const GeoArgs& args, Geo3D::Mat4* local) OVERRIDE FINAL;
+
+    KnobFileWPtr _file;
+    // the file read last: read again if its name, its size or its date changes
+    QMutex _meshMutex;
+    std::string _meshPath;
+    qint64 _meshSize, _meshDate;
+    Geo3D::MeshConstPtr _mesh;
 };
 
 /// Moves the scene of its first input. Second input: an axis, the parent of the transform. Third: what it looks at.
