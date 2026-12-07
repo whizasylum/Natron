@@ -376,6 +376,44 @@ def geo3d_nodes(app):
         moving_render.destroy()
         moving_card.destroy()
 
+        # the layers written together through a node that does nothing (a Blur of size 0, which processes the
+        # colours and lets the other layers through) and through a Reformat (which processes all the layers):
+        # each layer of the file is the layer of the render
+        natronheadless.set_option(alone, "motion_vectors_type", "off")
+        for through in ("net.sf.cimg.CImgBlur", "net.sf.openfx.Reformat"):
+            if through not in natronheadless.natron.getPluginIDs():
+                print("layers through %s: skipped, no such plug-in" % through)
+                continue
+            between = app.createNode(through)
+            natronheadless.check(between.connectInput(0, alone), "%s cannot be connected" % through)
+            if through.endswith("Reformat"):
+                # the size of the input: nothing is resized
+                natronheadless.set_option(between, "reformatType", "box")
+                between.getParam("boxSize").set(WIDTH, HEIGHT)
+            name = "layers_" + through.split(".")[-1]
+            layers = create(app, "Write", [between])
+            layers.getParam("filename").set("%s/%s.####.exr" % (out, name))
+            natronheadless.set_option(layers, "formatType", "input")
+            natronheadless.set_option(layers, "partSplitting", "single")
+            natronheadless.set_option(layers, "bitDepth", "32f")
+            layers.getParam("processAllPlanes").set(True)
+            layers.getParam("ocioOutputSpace").set(layers.getParam("ocioInputSpace").get())
+            app.render(layers, 1, 1)
+            natronheadless.check_rendered("%s/%s.0001.exr" % (out, name))
+            back = app.createReader("%s/%s.0001.exr" % (out, name))
+            back.getParam("ocioOutputSpace").set(back.getParam("ocioInputSpace").get())
+            render_case(app, out, name + "_colour", back, gradient)
+            depth_back = app.createNode("net.sf.openfx.ShufflePlugin")
+            natronheadless.check(depth_back.connectInput(0, back), "the Shuffle cannot be connected")
+            if depth_back.getParam("setGBAFromR") is not None:
+                depth_back.getParam("setGBAFromR").set(False)
+            natronheadless.set_option(depth_back, "outputR", "B.depth.Z")
+            natronheadless.set_option(depth_back, "outputG", "B.depth.Z")
+            natronheadless.set_option(depth_back, "outputB", "B.depth.Z")
+            render_case(app, out, name + "_depth", depth_back, lambda x, y: (1. / DISTANCE,) * 3)
+            for node in (depth_back, back, layers, between):
+                node.destroy()
+
         # antialiasing: the share of the samples of a pixel that are in the card. The blue of the image is 0.5
         # everywhere: red and green are not looked at, a face of the card that covers only some samples of a
         # pixel is looked at where one of them is.
