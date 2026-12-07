@@ -452,6 +452,40 @@ struct RenderSettings
     }
 };
 
+class PreparedScene;
+
+/// How the move of a surface between two times is written
+enum MotionVectorEnum
+{
+    eMotionVectorDistance = 0, // the move in the picture, in pixels
+    eMotionVectorClassic       // the same, but the place at the other time is divided by the distance of the frame
+                               // (not by its own): the same vectors for what stays as far from the camera
+};
+
+/**
+ * @brief What render() gives besides the picture, each optional (NULL: not wanted), all overwritten, rows of
+ * roi.width() pixels from the bottom row up as the picture. They describe the nearest surface of each pixel (one
+ * whose alpha is under 0.0001 is not there), where it is looked at; 0 where there is none.
+ **/
+struct RenderOutputs
+{
+    float* depth;    // 1 float per pixel: 1 / the distance; with antialiasing, of the nearest sample
+    float* position; // 3 floats per pixel: the point of the surface, in the scene
+    float* normal;   // 3 floats per pixel: the normal of the surface, in the scene, of length 1
+    float* motion;   // 2 floats per pixel: where the surface goes in the picture of motionTo, from where it is
+                     // (the moves of the corners of its face, spread over the face)
+    // The same scene at another time (the same objects in the same order: an object moves with its place in the
+    // scene, a change of its shape is not followed). Without it the motion is 0.
+    const PreparedScene* motionTo;
+    MotionVectorEnum motionType;
+    double motionScale; // multiplies the motion
+
+    RenderOutputs()
+        : depth(NULL), position(NULL), normal(NULL), motion(NULL), motionTo(NULL), motionType(eMotionVectorDistance), motionScale(1.)
+    {
+    }
+};
+
 /**
  * @brief A scene seen by a camera, ready to be drawn: its triangles are in the picture, cut by the near plane. Made once for a frame, then render() can be called for any region, from several threads.
  **/
@@ -477,6 +511,9 @@ public:
      * function returns false as soon as it gives true.
      **/
     bool render(const RectI& roi, const RenderSettings& settings, float* rgba, float* depth, bool (*aborted)(void*), void* abortedData) const;
+
+    /// The same, with the other things that can be known of each pixel
+    bool render(const RectI& roi, const RenderSettings& settings, float* rgba, const RenderOutputs& outputs, bool (*aborted)(void*), void* abortedData) const;
 
 private:
 

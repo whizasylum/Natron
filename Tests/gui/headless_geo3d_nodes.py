@@ -49,6 +49,8 @@ PFM file whose red, green and blue are compared at every pixel with what is expe
     read_geo      a Wavefront .obj file that is the card (one face of four corners, indices from the end, no
                   normals): the gradient
     depth         the layer depth of the card that fills the picture: 1 / its distance to the camera everywhere
+    vectors       the positions and the normals of the card instead of the colours; the motion vectors (distance,
+                  velocity, classic) of a card that moves by 4, 2 pixels in the frame
     antialiasing  the left edge of the card at 0.4 pixel: the first column has the share of the samples of a pixel
                   that are in the card (3 of 5, 6 of 9, 9 of 13), the rest is the picture (filter impulse)
     reloaded      scene again, after the project is saved, closed and loaded
@@ -332,6 +334,47 @@ def geo3d_nodes(app):
         write.destroy()
         from_depth.destroy()
         print("depth: %d pixels at 1 / the distance" % len(points))
+
+        # the positions instead of the colours: the card is 1 wide over the WIDTH pixels, at z = 0
+        natronheadless.set_option(alone, "motion_vectors_type", "off")
+        alone.getParam("output_shader_vectors").set(True)
+        natronheadless.set_option(alone, "P_channel", "rgb")
+        render_case(app, out, "position", alone,
+                    lambda x, y: ((x + 0.5) / WIDTH - 0.5, (y + 0.5 - HEIGHT / 2.) / WIDTH, 0.))
+        natronheadless.set_option(alone, "N_channel", "rgb")
+        render_case(app, out, "normal", alone, lambda x, y: (0., 0., 1.))
+        alone.getParam("output_shader_vectors").set(False)
+        render_case(app, out, "vectors_off", alone, gradient)
+
+        # the motion vectors: a card that is 4 pixels to the right and 2 up at frame 2; with a shutter of 2 frames
+        # the vectors are measured over one frame
+        moving_card = create(app, "Card", [image])
+        translate = moving_card.getParam("translate")
+        for dimension, pixels in ((0, 4.), (1, 2.)):
+            translate.setValueAtTime(0., 1, dimension)
+            translate.setValueAtTime(pixels / WIDTH, 2, dimension)
+        moving_render = create(app, "ScanlineRender", [None, moving_card, camera], shutter=2.)
+        from_motion = app.createNode("net.sf.openfx.ShufflePlugin")
+        natronheadless.check(from_motion.connectInput(0, moving_render), "the Shuffle cannot be connected")
+        if from_motion.getParam("setGBAFromR") is not None:
+            from_motion.getParam("setGBAFromR").set(False)
+        for kind, scale in (("distance", 1.), ("velocity", 1.), ("classic", 1.)):
+            natronheadless.set_option(moving_render, "motion_vectors_type", kind)
+            natronheadless.set_option(from_motion, "outputR", "B.forward.u")
+            natronheadless.set_option(from_motion, "outputG", "B.forward.v")
+            name = "motion_" + kind
+            write = make_write(app, from_motion, "%s/%s.####.pfm" % (out, name))
+            app.render(write, 1, 1)
+            natronheadless.check_rendered("%s/%s.0001.pfm" % (out, name))
+            points = [(x, y) for y in range(HEIGHT) for x in range(WIDTH)]
+            for (x, y), pixel in zip(points, natronheadless.read_pfm_pixels("%s/%s.0001.pfm" % (out, name), points)):
+                natronheadless.check(abs(pixel[0] - 4. * scale) <= 1e-3 and abs(pixel[1] - 2. * scale) <= 1e-3,
+                                     "%s: pixel (%d, %d) is %r, expected %r" % (name, x, y, pixel[:2], (4. * scale, 2. * scale)))
+            write.destroy()
+            print("%s: %d pixels move by 4, 2" % (name, len(points)))
+        from_motion.destroy()
+        moving_render.destroy()
+        moving_card.destroy()
 
         # antialiasing: the share of the samples of a pixel that are in the card. The blue of the image is 0.5
         # everywhere: red and green are not looked at, a face of the card that covers only some samples of a

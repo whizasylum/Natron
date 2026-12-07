@@ -1340,7 +1340,49 @@ ScanlineRender::initializeKnobs()
         page->addKnob(offset);
         _shutterCustomOffset = offset;
     }
-}
+    {
+        std::vector<ChoiceOption> options;
+        options.push_back( option( "off", tr("No motion vectors.") ) );
+        options.push_back( option( "classic", tr("The move in pixels during half of the shutter time, where a change of the distance to "
+                                                 "the camera is not counted as it should (the same as distance for what stays as far); "
+                                                 "backwards with the shutter offsets centred and end.") ) );
+        options.push_back( option( "velocity", tr("The move in pixels per frame.") ) );
+        options.push_back( option( "distance", tr("The move in pixels during half of the shutter time.") ) );
+        _motionVectorsType = makeChoice( this, page, "motion_vectors_type", tr("Motion vectors"), options, 1,
+                                         tr("What the motion vector layer holds: for each pixel, how the point of the surface "
+                                            "that is seen there moves in the picture (u to the right, v up) as the objects and "
+                                            "the camera move. An object moves as a whole: a change of its shape is not followed.") );
+    }
+    {
+        std::vector<ChoiceOption> options;
+        options.push_back( option( "forward", tr("The layer forward (u, v).") ) );
+        options.push_back( option( "backward", tr("The layer backward (u, v).") ) );
+        options.push_back( option( "motion", tr("The layer forward (u, v).") ) );
+        options.push_back( option( "none", tr("The motion vectors are not written.") ) );
+        _motionChannel = makeChoice( this, page, "MB_channel", tr("Motion vector channels"), options, 0,
+                                     tr("The layer that the motion vectors are written in.") );
+    }
+    _outputShaderVectors = makeBool( this, page, "output_shader_vectors", tr("Output vectors"), false,
+                                     tr("Writes the position and the normal of the surface seen in each pixel, in the channels "
+                                        "chosen below.") );
+    {
+        std::vector<ChoiceOption> options;
+        options.push_back( option( "none", tr("Not written.") ) );
+        options.push_back( option( "rgb", tr("In the red, green and blue of the picture, instead of the colours.") ) );
+        options.push_back( option( "P", tr("The layer P (x, y, z).") ) );
+        _positionChannel = makeChoice( this, page, "P_channel", tr("Surface point"), options, 0,
+                                       tr("Where the position of the surface seen in each pixel is written, in the space of the scene.") );
+    }
+    {
+        std::vector<ChoiceOption> options;
+        options.push_back( option( "none", tr("Not written.") ) );
+        options.push_back( option( "rgb", tr("In the red, green and blue of the picture, instead of the colours.") ) );
+        options.push_back( option( "N", tr("The layer N (x, y, z).") ) );
+        _normalChannel = makeChoice( this, page, "N_channel", tr("Surface normal"), options, 0,
+                                     tr("Where the normal of the surface seen in each pixel is written, in the space of the scene, "
+                                        "of length 1.") );
+    }
+} // ScanlineRender::initializeKnobs
 
 Format
 ScanlineRender::getFormat() const
@@ -1422,6 +1464,28 @@ depthPlane()
     return plane;
 }
 
+// The motion layers, named as Nuke's: forward and backward, channels u and v
+static const ImagePlaneDesc&
+motionPlane(bool backward)
+{
+    static const char* const uv[2] = { "u", "v" };
+    static const ImagePlaneDesc forwardPlane( "forward", "forward", "", std::vector<std::string>(uv, uv + 2) );
+    static const ImagePlaneDesc backwardPlane( "backward", "backward", "", std::vector<std::string>(uv, uv + 2) );
+
+    return backward ? backwardPlane : forwardPlane;
+}
+
+// The layers of the position and of the normal: P and N, channels x, y, z
+static const ImagePlaneDesc&
+vectorPlane(bool normal)
+{
+    static const char* const xyz[3] = { "x", "y", "z" };
+    static const ImagePlaneDesc positionPlane( "P", "P", "", std::vector<std::string>(xyz, xyz + 3) );
+    static const ImagePlaneDesc normalPlane( "N", "N", "", std::vector<std::string>(xyz, xyz + 3) );
+
+    return normal ? normalPlane : positionPlane;
+}
+
 EffectInstance::ComponentsNeededStatusEnum
 ScanlineRender::getComponentsNeededAndProduced(double time,
                                                ViewIdx view,
@@ -1436,6 +1500,18 @@ ScanlineRender::getComponentsNeededAndProduced(double time,
     std::list<ImagePlaneDesc>& produced = (*comps)[-1];
     produced.push_back( ImagePlaneDesc::getRGBAComponents() );
     produced.push_back( depthPlane() );
+    const int motionChannel = _motionChannel.lock()->getValueAtTime(time);
+    if ( (_motionVectorsType.lock()->getValueAtTime(time) != 0) && (motionChannel != 3) ) {
+        produced.push_back( motionPlane(motionChannel == 1) );
+    }
+    if ( _outputShaderVectors.lock()->getValueAtTime(time) ) {
+        if (_positionChannel.lock()->getValueAtTime(time) == 2) {
+            produced.push_back( vectorPlane(false) );
+        }
+        if (_normalChannel.lock()->getValueAtTime(time) == 2) {
+            produced.push_back( vectorPlane(true) );
+        }
+    }
     (*comps)[0].push_back( ImagePlaneDesc::getRGBAComponents() );
 
     return eComponentsNeededStatusOK;
@@ -1575,6 +1651,32 @@ ScanlineRender::render(const RenderActionArgs& args)
             }
         }
         float* const depthPixels = depth.empty() ? NULL : &depth[0];
+        // The motion vectors, the position and the normal of the surface seen in each pixel, if they are asked for
+        const std::size_t nPixels = (std::size_t)width * roi.height();
+        const int motionType = _motionVectorsType.lock()->getValueAtTime(args.time);
+        const int motionChannel = _motionChannel.lock()->getValueAtTime(args.time);
+        const bool shaderVectors = _outputShaderVectors.lock()->getValueAtTime(args.time);
+        const int positionChannel = shaderVectors ? _positionChannel.lock()->getValueAtTime(args.time) : 0;
+        const int normalChannel = shaderVectors ? _normalChannel.lock()->getValueAtTime(args.time) : 0;
+        std::vector<float> motion, position, normal;
+        for (std::list<std::pair<ImagePlaneDesc, ImagePtr> >::const_iterator it = args.outputPlanes.begin(); it != args.outputPlanes.end(); ++it) {
+            const std::string plane = it->first.getPlaneID();
+            if ( (motionType != 0) && (motionChannel != 3) && ( plane == motionPlane(motionChannel == 1).getPlaneID() ) ) {
+                motion.resize(nPixels * 2);
+            }
+            if ( ( (positionChannel == 2) && ( plane == vectorPlane(false).getPlaneID() ) ) || ( (positionChannel == 1) && it->first.isColorPlane() ) ) {
+                position.resize(nPixels * 3);
+            }
+            if ( ( (normalChannel == 2) && ( plane == vectorPlane(true).getPlaneID() ) ) || ( (normalChannel == 1) && it->first.isColorPlane() ) ) {
+                normal.resize(nPixels * 3);
+            }
+        }
+        Geo3D::RenderOutputs outputs;
+        outputs.depth = depthPixels;
+        outputs.position = position.empty() ? NULL : &position[0];
+        outputs.normal = normal.empty() ? NULL : &normal[0];
+        outputs.motion = motion.empty() ? NULL : &motion[0];
+        const bool hasVectors = outputs.position || outputs.normal || outputs.motion;
         // Antialiasing: each pixel is the mean of the scene at several places of the pixel
         const double (*places)[2] = NULL;
         int nPlaces = 1;
@@ -1616,12 +1718,50 @@ ScanlineRender::render(const RenderActionArgs& args)
         default:
             break;
         }
+        // The motion vectors (measured on Nuke 15.2, repro/nuke_lab/planes_lab2.py, planes_lab3.py): from the frame
+        // to half of the shutter time later, whatever the shutter offset (a custom offset adds its half), in
+        // pixels (distance) or divided by that time (velocity). Classic goes to half of the shutter time later
+        // with the offset start, earlier with centred, the whole shutter time earlier with end.
+        Geo3D::PreparedSceneConstPtr motionScene;
+        if (outputs.motion) {
+            const double shutterTime = std::max( 0., _shutter.lock()->getValueAtTime(args.time) );
+            const int offsetType = _shutterOffset.lock()->getValueAtTime(args.time);
+            double dt = (shutterTime + ( (offsetType == 3) ? _shutterCustomOffset.lock()->getValueAtTime(args.time) : 0. ) ) / 2.;
+            if (motionType == 1) {
+                outputs.motionType = Geo3D::eMotionVectorClassic;
+                if (offsetType == 0) {
+                    dt = -shutterTime / 2.;
+                } else if (offsetType == 2) {
+                    dt = -shutterTime;
+                }
+            } else if (motionType == 2) {
+                outputs.motionScale = (dt != 0.) ? 1. / dt : 0.;
+            }
+            if (dt != 0.) {
+                // the scene at that time, with the images of the frame; kept with the scene of the frame
+                motionScene = getPreparedScene( args.time + dt, args.time, args.view, std::max( (std::size_t)2, (std::size_t)samples * 2 + 2 ) );
+                if ( !motionScene || aborted() ) {
+                    return eStatusFailed;
+                }
+                outputs.motionTo = motionScene.get();
+            }
+        }
         if ( (samples == 1) || (shutter == 0.) ) {
-            Geo3D::PreparedSceneConstPtr scene = getPreparedScene(args.time, args.time, args.view, 1);
-            if ( !scene || aborted() || !scene->render(roi, settings, &pixels[0], depthPixels, abortedCallback, this) ) {
+            Geo3D::PreparedSceneConstPtr scene = getPreparedScene(args.time, args.time, args.view, motionScene ? 2 : 1);
+            if ( !scene || aborted() || !scene->render(roi, settings, &pixels[0], outputs, abortedCallback, this) ) {
                 return eStatusFailed;
             }
         } else {
+            if (hasVectors) {
+                // the vectors are those of the scene at the frame, not blurred
+                Geo3D::RenderOutputs vectors = outputs;
+                vectors.depth = NULL;
+                std::vector<float> scratch( pixels.size() );
+                Geo3D::PreparedSceneConstPtr scene = getPreparedScene(args.time, args.time, args.view, (std::size_t)samples * 2 + 2);
+                if ( !scene || aborted() || !scene->render(roi, settings, &scratch[0], vectors, abortedCallback, this) ) {
+                    return eStatusFailed;
+                }
+            }
             std::vector<float> one( pixels.size() );
             std::vector<float> oneDepth( depth.size() );
             const float weight = 1.f / samples;
@@ -1646,6 +1786,17 @@ ScanlineRender::render(const RenderActionArgs& args)
                 for (std::size_t k = 0; k < depth.size(); ++k) {
                     depth[k] = std::max(depth[k], oneDepth[k]);
                 }
+            }
+        }
+        // The position or the normal instead of the colours of the scene (the normal if both are asked there):
+        // as they are, not multiplied by the alpha; the background still shows where the scene lets it (as Nuke)
+        if ( !normal.empty() && (normalChannel == 1) ) {
+            for (std::size_t k = 0; k < nPixels; ++k) {
+                std::copy(&normal[k * 3], &normal[k * 3] + 3, &pixels[k * 4]);
+            }
+        } else if ( !position.empty() && (positionChannel == 1) ) {
+            for (std::size_t k = 0; k < nPixels; ++k) {
+                std::copy(&position[k * 3], &position[k * 3] + 3, &pixels[k * 4]);
             }
         }
         // The background, under the scene
@@ -1700,8 +1851,22 @@ ScanlineRender::render(const RenderActionArgs& args)
             if (!image) {
                 continue;
             }
-            const bool isDepth = ( it->first.getPlaneID() == depthPlane().getPlaneID() );
-            if ( !isDepth && !it->first.isColorPlane() ) {
+            const std::string planeID = it->first.getPlaneID();
+            const bool isDepth = ( planeID == depthPlane().getPlaneID() );
+            // a layer of vectors: its pixels and how many values each has
+            const std::vector<float>* vectors = NULL;
+            int nValues = 0;
+            if ( !motion.empty() && ( planeID == motionPlane(motionChannel == 1).getPlaneID() ) ) {
+                vectors = &motion;
+                nValues = 2;
+            } else if ( (positionChannel == 2) && !position.empty() && ( planeID == vectorPlane(false).getPlaneID() ) ) {
+                vectors = &position;
+                nValues = 3;
+            } else if ( (normalChannel == 2) && !normal.empty() && ( planeID == vectorPlane(true).getPlaneID() ) ) {
+                vectors = &normal;
+                nValues = 3;
+            }
+            if ( !isDepth && !vectors && !it->first.isColorPlane() ) {
                 image->fillZero(roi);
                 continue;
             }
@@ -1722,6 +1887,15 @@ ScanlineRender::render(const RenderActionArgs& args)
                     for (int x = roi.x1; x < roi.x2; ++x, dst += nComps, ++z) {
                         for (int c = 0; c < nComps; ++c) {
                             dst[c] = *z;
+                        }
+                    }
+                    continue;
+                }
+                if (vectors) {
+                    const float* v = &(*vectors)[(std::size_t)(y - roi.y1) * width * nValues];
+                    for (int x = roi.x1; x < roi.x2; ++x, dst += nComps, v += nValues) {
+                        for (int c = 0; c < nComps; ++c) {
+                            dst[c] = (c < nValues) ? v[c] : 0.f;
                         }
                     }
                     continue;

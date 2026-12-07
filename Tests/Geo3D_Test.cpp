@@ -803,6 +803,79 @@ TEST(Geo3DRender, SameFaces)
     EXPECT_FALSE( a.sameFaces(fewer) );
 }
 
+TEST(Geo3DRender, ThePositionTheNormalAndTheMotionOfTheSurfaceInFront)
+{
+    // A card of width 1 seen from 3 units: 50 / 24.576 * 640 / 3 pixels wide. A half transparent card in front of
+    // it, turned by 30 degrees about Y: the vectors are those of the card in front.
+    const double pixelsPerUnit = 50. / 24.576 * 640. / 3.;
+    const Camera camera = cameraAt(3.);
+    const std::size_t n = 640 * 360;
+    std::vector<float> rgba(n * 4), position(n * 3), normal(n * 3), motion(n * 2);
+    RenderOutputs outputs;
+
+    outputs.position = &position[0];
+    outputs.normal = &normal[0];
+    outputs.motion = &motion[0];
+    {
+        const PreparedScene prepared(cardScene(1.f, 1.f, 1.f, 1.f), camera, kFormat);
+        // without another time, no motion
+        ASSERT_TRUE( prepared.render(kFormat, RenderSettings(), &rgba[0], outputs, NULL, NULL) );
+        const std::size_t p = 180 * 640 + 320;
+        EXPECT_NEAR(0.5 / pixelsPerUnit, position[p * 3], 1e-6);
+        EXPECT_NEAR(0.5 / pixelsPerUnit, position[p * 3 + 1], 1e-6);
+        EXPECT_NEAR(0., position[p * 3 + 2], 1e-6);
+        EXPECT_FLOAT_EQ(0.f, normal[p * 3]);
+        EXPECT_FLOAT_EQ(0.f, normal[p * 3 + 1]);
+        EXPECT_FLOAT_EQ(1.f, normal[p * 3 + 2]);
+        EXPECT_FLOAT_EQ(0.f, motion[p * 2]);
+        // nothing where the card is not
+        EXPECT_FLOAT_EQ(0.f, position[0]);
+        EXPECT_FLOAT_EQ(0.f, normal[2]);
+
+        // the card moved by 0.1 to the right and 0.05 up: the same vector everywhere on it
+        const PreparedScene moved(cardScene( 1.f, 1.f, 1.f, 1.f, Mat4::translation(0.1, 0.05, 0.) ), camera, kFormat);
+        outputs.motionTo = &moved;
+        ASSERT_TRUE( prepared.render(kFormat, RenderSettings(), &rgba[0], outputs, NULL, NULL) );
+        EXPECT_NEAR(0.1 * pixelsPerUnit, motion[p * 2], 1e-4);
+        EXPECT_NEAR(0.05 * pixelsPerUnit, motion[p * 2 + 1], 1e-4);
+        EXPECT_NEAR(0.1 * pixelsPerUnit, motion[(100 * 640 + 150) * 2], 1e-4);
+        EXPECT_FLOAT_EQ(0.f, motion[0]);
+        outputs.motionScale = 4.;
+        ASSERT_TRUE( prepared.render(kFormat, RenderSettings(), &rgba[0], outputs, NULL, NULL) );
+        EXPECT_NEAR(0.4 * pixelsPerUnit, motion[p * 2], 4e-4);
+        outputs.motionScale = 1.;
+
+        // the card one unit nearer: the pixel 400 (80.5 pixels right of the centre) goes half as far again;
+        // classic divides the new place by the old distance: the same vector for every pixel
+        const PreparedScene nearer(cardScene( 1.f, 1.f, 1.f, 1.f, Mat4::translation(0., 0., 1.) ), camera, kFormat);
+        outputs.motionTo = &nearer;
+        ASSERT_TRUE( prepared.render(kFormat, RenderSettings(), &rgba[0], outputs, NULL, NULL) );
+        const std::size_t q = 180 * 640 + 400;
+        EXPECT_NEAR(80.5 * 0.5, motion[q * 2], 1e-4);
+        EXPECT_NEAR(0.5 * 0.5, motion[q * 2 + 1], 1e-4);
+        outputs.motionType = eMotionVectorClassic;
+        ASSERT_TRUE( prepared.render(kFormat, RenderSettings(), &rgba[0], outputs, NULL, NULL) );
+        EXPECT_NEAR(-319.5 / 3., motion[q * 2], 1e-4);
+        EXPECT_NEAR(-319.5 / 3., motion[p * 2], 1e-4);
+        EXPECT_NEAR(-179.5 / 3., motion[q * 2 + 1], 1e-4);
+        outputs.motionType = eMotionVectorDistance;
+        outputs.motionTo = NULL;
+    }
+    {
+        Scene scene = cardScene(1.f, 1.f, 1.f, 1.f);
+        scene.append( cardScene( 0.5f, 0.5f, 0.5f, 0.5f, Mat4::translation(0., 0., 1.) * Mat4::rotation(1, 30.) ) );
+        const PreparedScene prepared(scene, camera, kFormat);
+        ASSERT_TRUE( prepared.render(kFormat, RenderSettings(), &rgba[0], outputs, NULL, NULL) );
+        const std::size_t p = 180 * 640 + 320;
+        EXPECT_NEAR(0.5, normal[p * 3], 1e-6);
+        EXPECT_NEAR(0., normal[p * 3 + 1], 1e-6);
+        EXPECT_NEAR(std::sqrt(3.) / 2., normal[p * 3 + 2], 1e-6);
+        EXPECT_NEAR(1., position[p * 3 + 2], 1e-2);
+        // on the plane of the card in front: x sin 30 + (z - 1) cos 30 = 0
+        EXPECT_NEAR(0., position[p * 3] * 0.5 + (position[p * 3 + 2] - 1.) * std::sqrt(3.) / 2., 1e-6);
+    }
+}
+
 TEST(Geo3DRender, AnAbortedRenderStops)
 {
     const Scene scene = cardScene(1.f, 1.f, 1.f, 1.f);

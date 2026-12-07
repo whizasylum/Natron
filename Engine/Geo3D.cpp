@@ -1247,6 +1247,7 @@ struct Corner
 {
     Vec3 camera;   // in the space of the camera
     Vec3 position; // in the scene
+    Vec3 normal;   // in the scene, not normalised
     double u, v;
     // In the picture. q is what the values of the corners are weighted by to be right in perspective: 1 / distance
     // for a perspective camera, 1 for an orthographic one.
@@ -1262,6 +1263,7 @@ mix(const Corner& a,
 
     ret.camera = a.camera + (b.camera - a.camera) * t;
     ret.position = a.position + (b.position - a.position) * t;
+    ret.normal = a.normal + (b.normal - a.normal) * t;
     ret.u = a.u + (b.u - a.u) * t;
     ret.v = a.v + (b.v - a.v) * t;
     ret.x = ret.y = ret.distance = ret.q = 0.;
@@ -1325,6 +1327,14 @@ struct Fragment
     float nearest; // the distance that the depth of the pixel takes: of the nearest sample if only some are covered
 };
 
+/// What else is kept of a fragment when the position, the normal or the motion is asked for
+struct FragmentPoint
+{
+    float position[3];
+    float normal[3];
+    float motion[2];
+};
+
 inline double
 edge(double ax,
      double ay,
@@ -1343,9 +1353,15 @@ struct PreparedScene::Implementation
     std::vector<MaterialConstPtr> materials; // keeps them alive
     RectI bounds;
     bool perspective;
+    // For the motion: where each object of the scene is (all of them, drawn or not), and the camera
+    std::vector<Mat4> objectWorld;
+    Mat4 worldToCamera;
+    Camera camera;
+    RectI format;
+    bool valid; // the camera can be looked through
 
     Implementation()
-        : triangles(), materials(), bounds(), perspective(true)
+        : triangles(), materials(), bounds(), perspective(true), objectWorld(), worldToCamera(), camera(), format(), valid(false)
     {
     }
 };
@@ -1361,6 +1377,14 @@ PreparedScene::PreparedScene(const Scene& scene,
     if ( !camera.world.inverse(&worldToCamera) || format.isNull() ) {
         return;
     }
+    _imp->valid = true;
+    _imp->worldToCamera = worldToCamera;
+    _imp->camera = camera;
+    _imp->format = format;
+    _imp->objectWorld.resize( scene.objects.size() );
+    for (std::size_t o = 0; o < scene.objects.size(); ++o) {
+        _imp->objectWorld[o] = scene.objects[o].world;
+    }
     const double nearPlane = _imp->perspective ? std::max(camera.nearPlane, 1e-9) : camera.nearPlane;
     std::vector<Corner> polygon, scratch;
     std::vector<Corner> corners;
@@ -1372,11 +1396,20 @@ PreparedScene::PreparedScene(const Scene& scene,
         }
         const Mesh& mesh = *object.mesh;
         _imp->materials.push_back(object.material);
-        // every vertex once
+        // every vertex once. A normal is turned by the transpose of the inverse of the matrix of the object, so
+        // that it stays square to the surface when the object is stretched.
+        Mat4 worldInverse;
+        const bool hasNormals = ( mesh.normals.size() == mesh.positions.size() ) && object.world.inverse(&worldInverse);
         corners.resize( mesh.positions.size() );
         for (std::size_t i = 0; i < corners.size(); ++i) {
             Corner& c = corners[i];
             c.position = object.world.transformPoint(mesh.positions[i]);
+            if (hasNormals) {
+                const Vec3& n = mesh.normals[i];
+                c.normal = Vec3(worldInverse.m[0][0] * n.x + worldInverse.m[1][0] * n.y + worldInverse.m[2][0] * n.z,
+                                worldInverse.m[0][1] * n.x + worldInverse.m[1][1] * n.y + worldInverse.m[2][1] * n.z,
+                                worldInverse.m[0][2] * n.x + worldInverse.m[1][2] * n.y + worldInverse.m[2][2] * n.z);
+            }
             c.camera = worldToCamera.transformPoint(c.position);
             c.u = mesh.uvs[2 * i];
             c.v = mesh.uvs[2 * i + 1];
@@ -1387,6 +1420,12 @@ PreparedScene::PreparedScene(const Scene& scene,
                 polygon.push_back(corners[mesh.triangles[t + k]]);
             }
             const Vec3 normal = cross(polygon[1].position - polygon[0].position, polygon[2].position - polygon[0].position);
+            if (!hasNormals) {
+                // a mesh without normals: those of its faces
+                for (int k = 0; k < 3; ++k) {
+                    polygon[k].normal = normal;
+                }
+            }
             // Only the near plane cuts the objects: what is past the far plane is drawn all the same
             clipPolygon(&polygon, nearPlane, true, &scratch);
             if (polygon.size() < 3) {
@@ -1493,19 +1532,64 @@ PreparedScene::render(const RectI& roi,
                       bool (*aborted)(void*),
                       void* abortedData) const
 {
+    RenderOutputs outputs;
+
+    outputs.depth = depth;
+
+    return render(roi, settings, rgba, outputs, aborted, abortedData);
+}
+
+bool
+PreparedScene::render(const RectI& roi,
+                      const RenderSettings& settings,
+                      float* rgba,
+                      const RenderOutputs& outputs,
+                      bool (*aborted)(void*),
+                      void* abortedData) const
+{
     const int width = roi.width();
     const int height = roi.height();
 
     if ( (width <= 0) || (height <= 0) ) {
         return true;
     }
+    float* const depth = outputs.depth;
     const std::size_t nPixels = (std::size_t)width * height;
     std::fill(rgba, rgba + nPixels * 4, 0.f);
     if (depth) {
         std::fill(depth, depth + nPixels, 0.f);
     }
+    if (outputs.position) {
+        std::fill(outputs.position, outputs.position + nPixels * 3, 0.f);
+    }
+    if (outputs.normal) {
+        std::fill(outputs.normal, outputs.normal + nPixels * 3, 0.f);
+    }
+    if (outputs.motion) {
+        std::fill(outputs.motion, outputs.motion + nPixels * 2, 0.f);
+    }
     if ( !roi.intersects(_imp->bounds) ) {
         return true;
+    }
+    // The position, the normal and the motion of each fragment are kept only if one of them is asked for
+    const bool wantPoints = outputs.position || outputs.normal || outputs.motion;
+    std::vector<FragmentPoint> points;
+    // The motion: each object goes with its place in the scene to where it is at the other time, and is seen
+    // there by the camera of that time
+    const Implementation* const other = ( outputs.motion && outputs.motionTo && outputs.motionTo->_imp->valid &&
+                                          ( outputs.motionTo->_imp->objectWorld.size() == _imp->objectWorld.size() ) ) ? outputs.motionTo->_imp.get() : NULL;
+    std::vector<Mat4> toOtherCamera;
+    std::vector<char> moves;
+    if (other) {
+        toOtherCamera.resize( _imp->objectWorld.size() );
+        moves.resize(_imp->objectWorld.size(), 0);
+        for (std::size_t o = 0; o < toOtherCamera.size(); ++o) {
+            Mat4 inverse;
+            if ( _imp->objectWorld[o].inverse(&inverse) ) {
+                toOtherCamera[o] = other->worldToCamera * other->objectWorld[o] * inverse;
+                moves[o] = 1;
+            }
+        }
     }
     // The fragments of each pixel, as a chain from the last one added
     std::vector<int> heads(nPixels, -1);
@@ -1543,6 +1627,30 @@ PreparedScene::render(const RectI& roi,
         const Corner& c = tri.c[2];
         point.normal = tri.normal;
         point.facesCamera = tri.facesCamera;
+        // The motion is that of the corners of the face (measured on Nuke: a face that turns in depth has the
+        // vectors of its corners spread over it, not the vector of each of its points)
+        double cornerMotion[3][2];
+        bool triMoves = other && moves[tri.object];
+        for (int k = 0; k < 3 && triMoves; ++k) {
+            const Corner& corner = tri.c[k];
+            double x2, y2, distance2;
+            if ( !projectPoint(other->camera, other->format, toOtherCamera[tri.object].transformPoint(corner.position), &x2, &y2, &distance2) ) {
+                triMoves = false;
+                break;
+            }
+            if (outputs.motionType == eMotionVectorClassic) {
+                // the place at the other time is not divided by its own distance but by that of the frame;
+                // the places are counted from the centre of the first pixel
+                const double w1 = perspective ? corner.distance : 1.;
+                const double w2 = other->perspective ? distance2 : 1.;
+                const double ratio = (w1 != 0.) ? w2 / w1 : 1.;
+                cornerMotion[k][0] = ( (x2 - 0.5) * ratio - (corner.x - 0.5) ) * outputs.motionScale;
+                cornerMotion[k][1] = ( (y2 - 0.5) * ratio - (corner.y - 0.5) ) * outputs.motionScale;
+            } else {
+                cornerMotion[k][0] = (x2 - corner.x) * outputs.motionScale;
+                cornerMotion[k][1] = (y2 - corner.y) * outputs.motionScale;
+            }
+        }
         // u = U / q with U and q linear in the picture: how much U, V, the position * q and q change from one
         // pixel to the next, along x then y
         double dU[2], dV[2], dQ[2];
@@ -1595,10 +1703,13 @@ PreparedScene::render(const RectI& roi,
                 if (!covered) {
                     continue;
                 }
+                // where the surface is looked at, in the picture
+                double px = x + 0.5;
+                double py = y + 0.5;
                 if (nSamples > 1) {
                     // The surface is looked at once, where the first sample that it covers is
-                    const double px = x + samples[2 * first];
-                    const double py = y + samples[2 * first + 1];
+                    px = x + samples[2 * first];
+                    py = y + samples[2 * first + 1];
                     partly = partly || (covered != allSamples);
                     for (int k = 0; k < 3; ++k) {
                         e[k] = tri.eside[k] * ( tri.edx[k] * (py - tri.ey[k]) - tri.edy[k] * (px - tri.ex[k]) );
@@ -1639,6 +1750,22 @@ PreparedScene::render(const RectI& roi,
                 f.distance = (float)distance;
                 f.samples = covered;
                 f.nearest = ( (covered == allSamples) || (nearest > distance) ) ? f.distance : (float)nearest;
+                FragmentPoint fp = FragmentPoint();
+                if (wantPoints) {
+                    fp.position[0] = (float)point.position.x;
+                    fp.position[1] = (float)point.position.y;
+                    fp.position[2] = (float)point.position.z;
+                    // the normals of the corners, right in perspective as the rest, then of length 1
+                    const Vec3 n = (a.normal * qa + b.normal * qb + c.normal * qc) * inv;
+                    const double length = std::sqrt( dot(n, n) );
+                    const double invLength = (length > 0.) ? 1. / length : 0.;
+                    fp.normal[0] = (float)(n.x * invLength);
+                    fp.normal[1] = (float)(n.y * invLength);
+                    fp.normal[2] = (float)(n.z * invLength);
+                    // the motion of the three corners, right in perspective as the rest
+                    fp.motion[0] = triMoves ? (float)( (qa * cornerMotion[0][0] + qb * cornerMotion[1][0] + qc * cornerMotion[2][0]) * inv ) : 0.f;
+                    fp.motion[1] = triMoves ? (float)( (qa * cornerMotion[0][1] + qb * cornerMotion[1][1] + qc * cornerMotion[2][1]) * inv ) : 0.f;
+                }
                 if (!settings.transparency) {
                     // The surface hides what is behind it whatever its alpha
                     f.rgba[3] = 1.f;
@@ -1648,6 +1775,9 @@ PreparedScene::render(const RectI& roi,
                             // the pixel has one fragment, the nearest
                             f.next = -1;
                             fragments[heads[pixel]] = f;
+                            if (wantPoints) {
+                                points[heads[pixel]] = fp;
+                            }
                             continue;
                         }
                     }
@@ -1659,6 +1789,9 @@ PreparedScene::render(const RectI& roi,
                 f.next = heads[pixel];
                 heads[pixel] = (int)fragments.size();
                 fragments.push_back(f);
+                if (wantPoints) {
+                    points.push_back(fp);
+                }
             }
         }
     }
@@ -1726,6 +1859,25 @@ PreparedScene::render(const RectI& roi,
                 }
             }
             depth[pixel] = ( (d > 0.f) && (d < std::numeric_limits<float>::infinity()) ) ? 1.f / d : 0.f;
+        }
+        if (wantPoints) {
+            // the surface in front (the chain is from the nearest), with the same threshold as the depth
+            for (std::size_t i = 0; i < chain.size(); ++i) {
+                if (chain[i]->rgba[3] < 1e-4f) {
+                    continue;
+                }
+                const FragmentPoint& fp = points[chain[i] - &fragments[0]];
+                if (outputs.position) {
+                    std::copy(fp.position, fp.position + 3, outputs.position + pixel * 3);
+                }
+                if (outputs.normal) {
+                    std::copy(fp.normal, fp.normal + 3, outputs.normal + pixel * 3);
+                }
+                if (outputs.motion) {
+                    std::copy(fp.motion, fp.motion + 2, outputs.motion + pixel * 2);
+                }
+                break;
+            }
         }
     }
 

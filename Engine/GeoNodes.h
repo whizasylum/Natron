@@ -579,7 +579,10 @@ private:
     std::list<PreparedEntry> _prepared; // the most recent first
 
     KnobChoiceWPtr _filter, _projection, _shutterOffset;
-    /// The layers: rgba and depth (Z, 1 / the distance of the nearest surface); the others are those of bg
+    KnobChoiceWPtr _motionVectorsType, _motionChannel, _positionChannel, _normalChannel;
+    KnobBoolWPtr _outputShaderVectors;
+    /// The layers: rgba, depth (Z, 1 / the distance of the nearest surface) and, if they are asked for, forward or
+    /// backward (u, v: the motion), P and N (x, y, z: the position and the normal); the others are those of bg
     virtual bool isMultiPlanar() const OVERRIDE FINAL WARN_UNUSED_RETURN
     {
         return true;
