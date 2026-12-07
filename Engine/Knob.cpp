@@ -31,7 +31,6 @@
 #include <cassert>
 #include <stdexcept>
 #include <sstream> // stringstream
-#include <atomic>
 #include <cctype> // isspace
 #include <set>
 #include <cstring> // memcpy
@@ -487,9 +486,10 @@ struct KnobHelperPrivate
     std::string inViewerContextLabel;
     bool inViewerContextHasShortcut;
     KnobIWPtr parentKnob;
-    mutable QMutex stateMutex; // protects IsSecret defaultIsSecret enabled
+    mutable QMutex stateMutex; // protects IsSecret defaultIsSecret enabled stateSetByPlugin
     bool IsSecret, defaultIsSecret, inViewerContextSecret;
     std::vector<bool> enabled, defaultEnabled;
+    bool stateSetByPlugin; // see setStateSetByPlugin()
     bool CanUndo;
     bool canUndoSet; // setCanUndo() was called
     QMutex evaluateOnChangeMutex;
@@ -588,6 +588,7 @@ struct KnobHelperPrivate
         , inViewerContextSecret(false)
         , enabled(dimension_)
         , defaultEnabled(dimension_)
+        , stateSetByPlugin(false)
         , CanUndo(true)
         , canUndoSet(false)
         , evaluateOnChangeMutex()
@@ -1618,6 +1619,13 @@ KnobHelper::removeAnimationWithReason(ViewSpec view,
     if (curve) {
         curve->clearKeyFrames();
     }
+    // the curve of the GUI (Curve Editor, Dope Sheet) too, as the other edits of the keyframes do
+    if (!useGuiCurve && hasGui) {
+        CurvePtr guiCurve = hasGui->getCurve(view, dimension);
+        if (guiCurve) {
+            guiCurve->clearKeyFrames();
+        }
+    }
 
     if ( _signalSlotHandler && (reason != eValueChangedReasonUserEdited) ) {
         _signalSlotHandler->s_animationRemoved(view, dimension);
@@ -2511,7 +2519,8 @@ KnobHelperPrivate::declarePythonVariables(bool addTab,
                                           int dim,
                                           const std::string& expression)
 {
-    if (!holder) {
+    // an application-global holder (the preferences, Settings) has no application instance, nor Python variable
+    if ( !holder || !holder->getApp() ) {
         throw std::runtime_error("This parameter cannot have an expression");
     }
 
@@ -2612,16 +2621,28 @@ KnobHelperPrivate::declarePythonVariables(bool addTab,
         }
     }
 
+    // the instance that evaluates the expression, which reaches any node of its project as thisApp.Group1.Blur1,
+    // whatever the name of the instance (app1, app2...)
+    ss << tabStr << "thisApp = " << appID << "\n";
     if (isParentGrp) {
         ss << tabStr << "thisGroup = " << appID << "." << collectionScriptName << "\n";
     } else {
         ss << tabStr << "thisGroup = " << appID << "\n";
     }
+    bool hasThisParam = false;
     if (effect) {
         NodePtr node = effect->getNode();
         assert(node);
         ss << tabStr << "thisNode = " << node->getScriptName_mt_safe() <<  "\n";
         ss << tabStr << "thisParam = thisNode." << name << "\n";
+        hasThisParam = true;
+    } else if ( dynamic_cast<Project*>(holder) ) {
+        // a parameter of the project settings: the same variables as the parameters of the nodes, but thisNode,
+        // e.g. for curve(frame, 0) in what Ctrl+Shift+drag writes (KnobI::getLinkExpression())
+        ss << tabStr << "thisParam = " << appID << ".getProjectParam(\"" << name << "\")\n";
+        hasThisParam = true;
+    }
+    if (hasThisParam) {
         ///Now define the variables in the scope
         ss << tabStr << "random = thisParam.random\n";
         ss << tabStr << "randomInt = thisParam.randomInt\n";
@@ -2767,11 +2788,12 @@ KnobHelper::validateExpression(const std::string& expression,
     }
 
     KnobHolder* holder = getHolder();
-    if (!holder) {
+    // an application-global holder (the preferences, Settings) has no application instance, nor Python variable
+    if ( !holder || !holder->getApp() ) {
         throw std::runtime_error("This parameter cannot have an expression");
     }
 
-    std::string appID = getHolder()->getApp()->getAppIDString();
+    std::string appID = holder->getApp()->getAppIDString();
     std::string exprFuncPrefix;
     EffectInstance* effect = dynamic_cast<EffectInstance*>(holder);
     if (effect) {
@@ -3052,16 +3074,13 @@ KnobHelper::replaceNodeNameInExpression(int dimension,
     if (!holder) {
         return;
     }
-    EffectInstance* isEffect = dynamic_cast<EffectInstance*>(holder);
-    if (!isEffect) {
-        return;
-    }
-
-    isEffect->beginChanges();
+    // any holder: also a parameter of the project settings, whose expression may name a node (thisApp.Blur1)
     std::string hasExpr = getExpression(dimension);
     if ( hasExpr.empty() ) {
         return;
     }
+
+    holder->beginChanges();
     bool hasRetVar = isExpressionUsingRetVariable(dimension);
     try {
         //Change in expressions the script-name
@@ -3072,7 +3091,7 @@ KnobHelper::replaceNodeNameInExpression(int dimension,
     } catch (...) {
     }
 
-    isEffect->endChanges(true);
+    holder->endChanges(true);
 }
 
 bool
@@ -3442,6 +3461,22 @@ KnobHelper::getDefaultIsSecret() const
     QMutexLocker k(&_imp->stateMutex);
 
     return _imp->defaultIsSecret;
+}
+
+void
+KnobHelper::setStateSetByPlugin()
+{
+    QMutexLocker k(&_imp->stateMutex);
+
+    _imp->stateSetByPlugin = true;
+}
+
+bool
+KnobHelper::isStateSetByPlugin() const
+{
+    QMutexLocker k(&_imp->stateMutex);
+
+    return _imp->stateSetByPlugin;
 }
 
 void
@@ -3832,6 +3867,10 @@ KnobHelper::slaveToInternal(int dimension,
         //avoid recursion
         return false;
     }
+    if ( areOfDifferentApps( this, other.get() ) ) {
+        // a parameter only follows parameters of its own project
+        return false;
+    }
     {
         QWriteLocker l(&_imp->mastersMutex);
         if ( _imp->masters[dimension].second.lock() ) {
@@ -3864,6 +3903,9 @@ KnobHelper::slaveToInternal(int dimension,
     }
 
     bool hasChanged = cloneAndCheckIfChanged(other.get(), dimension, otherDimension);
+    // a knob that doesn't animate keeps no copy of the master's keyframes under the link, which an Unlink without copy
+    // would give back (#2341): its own value becomes the first one's
+    dropKeyFramesIfNotAnimating();
 
     //Do not disable buttons when they are slaved
     KnobButton* isBtn = dynamic_cast<KnobButton*>(this);
@@ -4804,7 +4846,8 @@ KnobHelper::createDuplicateOnHolder(KnobHolder* otherHolder,
         newKnob->setDisplayMinimumsAndMaximums( isDbl->getDisplayMinimums(), isDbl->getDisplayMaximums() );
         output = newKnob;
     } else if (isChoice) {
-        KnobChoicePtr newKnob = otherHolder->createChoiceKnob(newScriptName, newLabel, isUserKnob);
+        // a view pair has two dimensions (the alias needs the same dimensions, setKnobAsAliasOfThis())
+        KnobChoicePtr newKnob = otherHolder->createChoiceKnob(newScriptName, newLabel, isUserKnob, getDimension());
         if (!newKnob) {
             return KnobIPtr();
         }
@@ -4936,7 +4979,10 @@ KnobHelper::createDuplicateOnHolder(KnobHolder* otherHolder,
         }
         // get(frame), not get(): get() returns the value at the current time, so a link
         // to an animated parameter would not be animated (#1336)
-        if (output->getDimension() > 1) {
+        if ( (output->getDimension() > 1) && dynamic_cast<KnobChoice*>( output.get() ) ) {
+            // ChoiceParam.get() returns the value of the first dimension only (a view pair has two)
+            ss << ".getValueAtTime(frame, dimension)";
+        } else if (output->getDimension() > 1) {
             ss << ".get(frame)[dimension]";
         } else {
             ss << ".get(frame)";
@@ -4959,6 +5005,101 @@ KnobHelper::createDuplicateOnHolder(KnobHolder* otherHolder,
 
     return output;
 } // KnobHelper::createDuplicateOnNode
+
+// How an expression of a parameter of target names the node source, with the shortest name that its scope
+// resolves (see the scope of an expression in Documentation/source/devel/paramExpressions.rst): thisNode for
+// target itself, thisGroup for the group that contains target, the path from the group of target for a node
+// in that group or in a group inside it (Blur1, Group1.Blur1), else (or without a target node) its path from
+// the project of the instance that evaluates the expression (thisApp.Group1.Blur1), the only way to reach a node
+// outside the scope of target. Not app1.Group1.Blur1, which reads app1 when the project is in another instance.
+static std::string
+expressionNodePrefix(const NodePtr& source,
+                     const NodePtr& target)
+{
+    const std::string fromProject = "thisApp." + source->getFullyQualifiedName();
+    if (!target) { // e.g. a parameter of the project settings
+        return fromProject;
+    }
+    if (source == target) {
+        return "thisNode";
+    }
+    const NodeCollectionPtr targetGroup = target->getGroup();
+    NodeGroup* isGroup = dynamic_cast<NodeGroup*>( targetGroup.get() );
+    if ( isGroup && (isGroup->getNode() == source) ) {
+        return "thisGroup";
+    }
+    // the nodes of the group of target are in its scope by their names, and a Group node has its nodes as attributes
+    std::string path = source->getScriptName_mt_safe();
+    NodeCollectionPtr group = source->getGroup();
+    while (group && group != targetGroup) {
+        NodeGroup* isParentGroup = dynamic_cast<NodeGroup*>( group.get() );
+        if (!isParentGroup) {
+            return fromProject; // the project is reached: source is not inside the group of target
+        }
+        const NodePtr groupNode = isParentGroup->getNode();
+        path = groupNode->getScriptName_mt_safe() + "." + path;
+        group = groupNode->getGroup();
+    }
+
+    return group ? path : fromProject;
+}
+
+// static
+std::string
+KnobI::getLinkExpression(const KnobIPtr& source,
+                         int sourceDimension,
+                         const KnobIPtr& target,
+                         int targetDimension)
+{
+    EffectInstance* effect = dynamic_cast<EffectInstance*>( source->getHolder() );
+    if ( !effect || areOfDifferentApps( source.get(), target.get() ) ) {
+        return std::string();
+    }
+    EffectInstance* targetEffect = dynamic_cast<EffectInstance*>( target->getHolder() );
+    if ( !targetEffect && !dynamic_cast<Project*>( target->getHolder() ) ) {
+        // e.g. a parameter of a Python panel, or a preference: its expressions have no curve() (see
+        // KnobHelperPrivate::declarePythonVariables()), or it cannot have one
+        return std::string();
+    }
+    const NodePtr targetNode = targetEffect ? targetEffect->getNode() : NodePtr();
+    std::stringstream ss;
+    ss << expressionNodePrefix(effect->getNode(), targetNode) << "." << source->getName();
+    ss << ".getValue(";
+    if (source->getDimension() > 1) {
+        if (sourceDimension == -1) {
+            ss << "dimension";
+        } else {
+            ss << sourceDimension;
+        }
+    }
+    ss << ")";
+    ss << " * curve(frame,";
+    if (targetDimension == -1) {
+        ss << "dimension";
+    } else {
+        ss << targetDimension;
+    }
+    ss << ")";
+
+    return ss.str();
+}
+
+// static
+bool
+KnobI::areOfDifferentApps(const KnobI* lhs,
+                          const KnobI* rhs)
+{
+    const KnobHolder* lhsHolder = lhs->getHolder();
+    const KnobHolder* rhsHolder = rhs->getHolder();
+
+    if (!lhsHolder || !rhsHolder) {
+        return false; // a parameter without a holder belongs to no project
+    }
+
+    // a holder without an application instance is application-global (the preferences, Settings): it only links to
+    // another application-global parameter
+    return lhsHolder->getApp() != rhsHolder->getApp();
+}
 
 bool
 KnobI::areTypesCompatibleForSlave(KnobI* lhs,
@@ -4996,7 +5137,7 @@ KnobHelper::setKnobAsAliasOfThis(const KnobIPtr& master,
 {
     //Sanity check
     if ( !master || ( master->getDimension() != getDimension() ) ||
-         ( master->typeName() != typeName() ) ) {
+         ( master->typeName() != typeName() ) || ( doAlias && areOfDifferentApps( this, master.get() ) ) ) {
         return false;
     }
 
@@ -5717,9 +5858,10 @@ KnobHolder::createBoolKnob(const std::string& name,
 KnobChoicePtr
 KnobHolder::createChoiceKnob(const std::string& name,
                              const std::string& label,
-                             bool userKnob)
+                             bool userKnob,
+                             int dimension)
 {
-    return createUserKnob<KnobChoice>(this, name, label, 1, userKnob);
+    return createUserKnob<KnobChoice>(this, name, label, dimension, userKnob);
 }
 
 KnobButtonPtr
@@ -6495,7 +6637,9 @@ KnobHolder::resetKnobsToDefaultValues(const std::list<KnobIPtr>& knobs,
 
     // Then call the knob changed handlers, in one group of value changes: an OpenFX effect gets a single
     // kOfxActionBeginInstanceChanged/kOfxActionEndInstanceChanged pair around the kOfxActionInstanceChanged actions of
-    // its parameters.
+    // its parameters. In a block, declared first and ended last: what the plug-in sets in its
+    // kOfxActionEndInstanceChanged is evaluated once the action has returned (#2102).
+    KnobChanges_RAII changes(this);
     KnobsValuesChangedGroup_RAII group(this);
     group.setReason(eValueChangedReasonRestoreDefault);
     for (std::list<KnobIPtr>::const_iterator it = knobs.begin(); it != knobs.end(); ++it) {
@@ -6800,6 +6944,17 @@ template class Knob<int>;
 template class Knob<double>;
 template class Knob<bool>;
 template class Knob<std::string>;
+
+void
+KnobI::restoreSecretAndEnabled(const KnobI& saved)
+{
+    setSecret( saved.getIsSecret() );
+    if ( getDimension() == saved.getDimension() ) {
+        for (int i = 0; i < getDimension(); ++i) {
+            setEnabled( i, saved.isEnabled(i) );
+        }
+    }
+}
 
 NATRON_NAMESPACE_EXIT
 

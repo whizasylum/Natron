@@ -20,11 +20,15 @@ Functions
 - def :meth:`beginChanges<NatronEngine.Effect.beginChanges>` ()
 - def :meth:`canConnectInput<NatronEngine.Effect.canConnectInput>` (inputNumber, node)
 - def :meth:`connectInput<NatronEngine.Effect.connectInput>` (inputNumber, input)
+- def :meth:`connectInputLater<NatronEngine.Effect.connectInputLater>` (inputNumber, input)
 - def :meth:`destroy<NatronEngine.Effect.destroy>` ([autoReconnect=true])
+- def :meth:`destroyLater<NatronEngine.Effect.destroyLater>` ([autoReconnect=true])
 - def :meth:`disconnectInput<NatronEngine.Effect.disconnectInput>` (inputNumber)
+- def :meth:`disconnectInputLater<NatronEngine.Effect.disconnectInputLater>` (inputNumber)
 - def :meth:`getAvailableLayers<NatronEngine.Effect.getAvailableLayers>` (inputNb)
 - def :meth:`getAvailableLayers<NatronEngine.Effect.getAvailableLayers>` (inputNb, time[, view=0])
 - def :meth:`getBitDepth<NatronEngine.Effect.getBitDepth>` ()
+- def :meth:`getCloneOf<NatronEngine.Effect.getCloneOf>` ()
 - def :meth:`getColor<NatronEngine.Effect.getColor>` ()
 - def :meth:`getContainerGroup<NatronEngine.Effect.getContainerGroup>` ()
 - def :meth:`getCurrentTime<NatronEngine.Effect.getCurrentTime>` ()
@@ -53,13 +57,17 @@ Functions
 - def :meth:`isReaderNode<NatronEngine.Effect.isReaderNode>` ()
 - def :meth:`isWriterNode<NatronEngine.Effect.isWriterNode>` ()
 - def :meth:`isOutputNode<NatronEngine.Effect.isOutputNode>` ()
+- def :meth:`setCloneOf<NatronEngine.Effect.setCloneOf>` (original)
 - def :meth:`setColor<NatronEngine.Effect.setColor>` (r, g, b)
 - def :meth:`setLabel<NatronEngine.Effect.setLabel>` (name)
+- def :meth:`setLabelLater<NatronEngine.Effect.setLabelLater>` (name)
 - def :meth:`setPosition<NatronEngine.Effect.setPosition>` (x, y)
 - def :meth:`setScriptName<NatronEngine.Effect.setScriptName>` (scriptName)
+- def :meth:`setScriptNameLater<NatronEngine.Effect.setScriptNameLater>` (scriptName)
 - def :meth:`setSize<NatronEngine.Effect.setSize>` (w, h)
 - def :meth:`setSubGraphEditable<NatronEngine.Effect.setSubGraphEditable>` (editable)
 - def :meth:`setPagesOrder<NatronEngine.Effect.setPagesOrder>` (pages)
+- def :meth:`setConvertedPyPlugInfo<NatronEngine.Effect.setConvertedPyPlugInfo>` (pluginID, version[, label=""[, grouping=""[, description=""[, iconFilePath=""]]]])
 
 .. _Effectdetails:
 
@@ -90,6 +98,52 @@ index with the :func:`connectInput(inputNumber,input)<NatronEngine.Effect.connec
 then :func:`disconnectInput(inputNumber)<NatronEngine.Effect.disconnectInput>` functions.
 
 If you need to destroy permanently the Effect, just call :func:`destroy() <NatronEngine.Effect.destroy()>`.
+
+.. _effectGraphEdits:
+
+The functions that edit the graph must be called from the main thread, since the renders read the graph on other
+threads: in a render callback (*beforeFrameRender*, *afterFrameRender*...) or a Python thread, they raise
+:class:`RuntimeError` ("... must be called from the main thread"). They are
+:func:`destroy()<NatronEngine.Effect.destroy>`, :func:`connectInput()<NatronEngine.Effect.connectInput>`,
+:func:`disconnectInput()<NatronEngine.Effect.disconnectInput>`,
+:func:`setScriptName()<NatronEngine.Effect.setScriptName>`, :func:`setLabel()<NatronEngine.Effect.setLabel>`,
+:func:`setCloneOf()<NatronEngine.Effect.setCloneOf>`, :func:`setPosition()<NatronEngine.Effect.setPosition>`,
+:func:`setSize()<NatronEngine.Effect.setSize>`, :func:`setColor()<NatronEngine.Effect.setColor>`,
+:func:`setPagesOrder()<NatronEngine.Effect.setPagesOrder>`,
+:func:`setSubGraphEditable()<NatronEngine.Effect.setSubGraphEditable>`,
+:func:`addUserPlane()<NatronEngine.Effect.addUserPlane>`, the functions that create or remove
+:doc:`user parameters<UserParamHolder>`, and :func:`App.createNode()<NatronEngine.App.createNode>`,
+:func:`App.createReader()<NatronEngine.App.createReader>` and
+:func:`App.createWriter()<NatronEngine.App.createWriter>`, and in the GUI
+:func:`GuiApp.pasteNodes()<NatronGui.GuiApp.pasteNodes>`,
+:func:`GuiApp.copySelectedNodes()<NatronGui.GuiApp.copySelectedNodes>` and the functions that change the selection
+(:func:`GuiApp.selectNode()<NatronGui.GuiApp.selectNode>`, :func:`GuiApp.deselectNode()<NatronGui.GuiApp.deselectNode>`,
+:func:`GuiApp.setSelection()<NatronGui.GuiApp.setSelection>`,
+:func:`GuiApp.selectAllNodes()<NatronGui.GuiApp.selectAllNodes>` and
+:func:`GuiApp.clearSelection()<NatronGui.GuiApp.clearSelection>`). Reading the graph, and setting the values of
+parameters, work on any thread. Linking parameters, setting their expressions
+(:func:`Param.slaveTo()<NatronEngine.Param.slaveTo>`, :func:`Param.setAsAlias()<NatronEngine.Param.setAsAlias>`,
+*setExpression()*...) and changing the options of a choice parameter are not refused off the main thread, but they
+change what the renders read: call them from the main thread.
+From a render callback, use the functions that queue the edit to the main thread:
+:func:`destroyLater()<NatronEngine.Effect.destroyLater>`,
+:func:`connectInputLater()<NatronEngine.Effect.connectInputLater>`,
+:func:`disconnectInputLater()<NatronEngine.Effect.disconnectInputLater>`,
+:func:`setScriptNameLater()<NatronEngine.Effect.setScriptNameLater>` and
+:func:`setLabelLater()<NatronEngine.Effect.setLabelLater>`. The main thread makes the queued edits in the order of
+the calls, once it runs its events (see :func:`destroyLater()<NatronEngine.Effect.destroyLater>` for when) and the
+callback that called them has returned. They raise :class:`RuntimeError` at once if the node, or the input of
+*connectInputLater()*, was destroyed; otherwise they return nothing. A queued edit that fails, e.g. on a node that was
+deleted meanwhile, prints its error (in the Script Editor in the GUI), and the next ones are still made; the edit of
+a node that was freed meanwhile, e.g. with its Group, or of a project that closes, is dropped. On the main thread
+outside a render callback, when no queued edit waits, each one is the function it queues: it makes the edit at once
+and raises its errors; otherwise it is queued after the others. If the main thread has an undo group open when it
+makes a queued edit (:func:`App.beginUndoGroup()<NatronEngine.App.beginUndoGroup>`), the edit is part of it, as with
+the function it queues.
+
+.. versionchanged:: 2.6
+   These functions raise :class:`RuntimeError` off the main thread. Before, they edited the graph on the calling
+   thread, under the renders.
 
 A node deleted in the node graph, or destroyed in an undo group (:func:`App.beginUndoGroup()<NatronEngine.App.beginUndoGroup>`),
 is kept so that undo can restore it. Until then, it refuses every change: each function of its Effect, of its
@@ -228,6 +282,18 @@ to determine if a connection is possible.
 
 
 
+
+.. method:: Effect.connectInputLater(inputNumber, input)
+
+    :param inputNumber: :class:`int`
+    :param input: :class:`Effect<NatronEngine.Effect>`
+
+As :func:`connectInput()<NatronEngine.Effect.connectInput>`, from any thread, also in a render callback: the main
+thread connects the input later (see :ref:`the functions that edit the graph<effectGraphEdits>`). It returns nothing;
+if the edit fails then, its error is printed.
+
+.. versionadded:: 2.6
+
 .. method:: Effect.destroy([autoReconnect=true])
 
 
@@ -239,11 +305,61 @@ their input to the input of this node instead.
 
 The node is removed before this function returns: :func:`getNode()<NatronEngine.Group.getNode>`
 no longer finds it, and its script name is free for a new node. The memory of the node may be
-freed later, e.g. when it is destroyed from a node callback or while it is rendering. Its
-:doc:`parameters<Param>` raise :class:`RuntimeError` once it is freed.
+freed later, e.g. when it is destroyed from a node callback or while it is rendering. Once it
+is freed (usually when *destroy()* returns, outside an undo group), every function of the
+Effect raises :class:`RuntimeError` ("The node was destroyed"), *getScriptName()* included, and so do its
+:doc:`parameters<Param>`; *destroy()* does nothing, and ``==`` and the hash still work.
 
 In an undo group, the node is deleted but kept for undo: see above for what its functions do until then. Calling
 *destroy()* on a deleted node does nothing.
+
+Only the main thread can delete a node, since other threads may be rendering it: on another thread, such as in a
+render callback (*beforeFrameRender*, *afterFrameRender*...) or in a Python thread, *destroy()* raises
+:class:`RuntimeError`. Use :func:`destroyLater()<NatronEngine.Effect.destroyLater>` there.
+
+.. versionchanged:: 2.6
+   *destroy()* raises :class:`RuntimeError` off the main thread. Before, it deleted the node there, which could crash.
+
+
+
+.. method:: Effect.destroyLater([autoReconnect=true])
+
+
+    :param autoReconnect: :class:`bool`
+
+Removes this Effect from the current project definitively, as :func:`destroy()<NatronEngine.Effect.destroy>`
+does, from any thread. On the main thread, outside a render callback, it is *destroy()*, unless edits queued by
+the functions that edit the graph later still wait (see :ref:`the functions that edit the graph<effectGraphEdits>`):
+the deletion is then queued after them.
+
+On another thread, such as in a render callback, in a render callback that runs on the main thread, or on the main
+thread while a render callback of the node runs on another thread, it only schedules the deletion and returns at
+once. From then on, no render of the node itself starts: for a Write node,
+:func:`App.render()<NatronEngine.App.render>` raises :class:`RuntimeError`, and the render button and the render
+queue don't start it; no preview of the node is made. Other renders, such as a Viewer or a Write node downstream,
+still render through the node until it is deleted, and a render that is already running keeps the node until it
+ends: in a script, the frames left in the :func:`App.render()<NatronEngine.App.render>` whose callback scheduled
+the deletion still go through the node.
+
+The main thread deletes the node, as *destroy()* does, once it runs its events and both the callback that called
+*destroyLater()* and the render callbacks of the node have returned: the node is never deleted under them. In the GUI,
+that is almost at once. In NatronRenderer, the main thread runs its events only while a script waits in
+:func:`App.waitForRenders()<NatronEngine.App.waitForRenders>` (:func:`App.render()<NatronEngine.App.render>` blocks
+it): a deletion still pending when the script ends is not done, and the node is freed with the project when Natron
+quits, so a project saved before that still has the node. As with *destroy()*, the node is freed once its own renders
+have stopped (in the GUI, a Write node that is still rendering stops), and if the main thread has an undo group open
+when it deletes the node (:func:`App.beginUndoGroup()<NatronEngine.App.beginUndoGroup>`), the deletion is part of it.
+
+Until the node is deleted, it is still in the project and its functions work. Calling *destroyLater()* again, or
+*destroy()*, does nothing then. A node that was freed meanwhile, e.g. with its project, is not deleted again.
+
+For example, a Write node that deletes itself after its last frame::
+
+    def afterFrameRender(frame, thisNode, app):
+        if frame == 100:
+            thisNode.destroyLater()
+
+.. versionadded:: 2.6
 
 
 
@@ -254,6 +370,17 @@ In an undo group, the node is deleted but kept for undo: see above for what its 
 
 Removes any input Effect connected to the given *inputNumber* of this node.
 
+
+
+.. method:: Effect.disconnectInputLater(inputNumber)
+
+    :param inputNumber: :class:`int`
+
+As :func:`disconnectInput()<NatronEngine.Effect.disconnectInput>`, from any thread, also in a render callback: the main
+thread disconnects the input later (see :ref:`the functions that edit the graph<effectGraphEdits>`). It returns nothing;
+if the edit fails then, its error is printed.
+
+.. versionadded:: 2.6
 
 .. method:: Effect.getAvailableLayers(inputNb)
 
@@ -287,6 +414,13 @@ Removes any input Effect connected to the given *inputNumber* of this node.
     :rtype: :class:`ImageBitDepthEnum<NatronEngine.Natron.ImageBitDepthEnum>`
 
     Returns the bit-depth of the image in output of this node.
+
+.. method:: Effect.getCloneOf()
+
+    :rtype: :class:`Effect<NatronEngine.Effect>`
+
+    Returns the node of which this node is a clone (see :func:`setCloneOf()<NatronEngine.Effect.setCloneOf>`),
+    or None if it is not a clone.
 
 .. method:: Effect.getColor()
 
@@ -559,6 +693,26 @@ Convenience function to return the user page parameter if this Effect has one.
 
     Returns True if this node is an output node (which also means that it has no output)
 
+.. method:: Effect.setCloneOf(original)
+
+    :param original: :class:`Effect<NatronEngine.Effect>`
+    :rtype: :class:`bool`
+
+    Makes this node a clone of *original*, as *Clone Nodes* in the Node Graph: each parameter of
+    this node is linked to the parameter of *original* with the same name, and follows it. A node
+    that is already a clone is decloned first, which also removes the links of its parameters to
+    other nodes, as *Declone* does.
+
+    *original* must be a node of the same plug-in, which is not a clone, nor a Viewer, and whose
+    user parameters this node has too, with the same types and dimensions; this node must have no
+    clones of its own. With None, this node is no longer a clone (as *Declone*), and its parameters
+    keep their values. Returns False, and changes nothing, if this node can't be a clone of
+    *original*. An undo group (:func:`App.beginUndoGroup()<NatronEngine.App.beginUndoGroup>`) does
+    not undo it.
+
+    A project saved as Python keeps the clones of the nodes of the same group; a clone of a node in
+    another group is saved with the links of its parameters only.
+
 .. method:: Effect.setColor(r, g, b)
 
 
@@ -581,6 +735,17 @@ See :ref:`this<autoVar>` section for an explanation of the difference between th
 *script-name*.
 
 
+
+
+.. method:: Effect.setLabelLater(name)
+
+    :param name: :class:`str`
+
+As :func:`setLabel()<NatronEngine.Effect.setLabel>`, from any thread, also in a render callback: the main
+thread sets the label later (see :ref:`the functions that edit the graph<effectGraphEdits>`). It returns nothing;
+if the edit fails then, its error is printed.
+
+.. versionadded:: 2.6
 
 .. method:: Effect.setPosition(x, y)
 
@@ -626,6 +791,17 @@ but using app1.Blur1 would report the following error::
 
 
 
+
+.. method:: Effect.setScriptNameLater(scriptName)
+
+    :param scriptName: :class:`str`
+
+As :func:`setScriptName()<NatronEngine.Effect.setScriptName>`, from any thread, also in a render callback: the main
+thread renames the node later (see :ref:`the functions that edit the graph<effectGraphEdits>`). It returns nothing;
+if the edit fails then, its error is printed.
+
+.. versionadded:: 2.6
+
 .. method:: Effect.setSize(w, h)
 
 
@@ -652,5 +828,22 @@ unlock it.
 
 Given the string list *pages* try to find the corresponding pages by their-script name
 and order them in the given order.
+
+
+.. method:: Effect.setConvertedPyPlugInfo(pluginID, version[, label=""[, grouping=""[, description=""[, iconFilePath=""]]]])
+
+    :param pluginID: :class:`str`
+    :param version: :class:`int`
+    :param label: :class:`str`
+    :param grouping: :class:`str`
+    :param description: :class:`str`
+    :param iconFilePath: :class:`str`
+
+For a Group that was converted from a PyPlug (its *Convert to Group* button): the ID, version, label,
+grouping (e.g. "Other/My Tools"), description and icon of that PyPlug, which *Export as PyPlug*
+proposes. A project saved as a Python script calls it for such a Group, as a ``.ntp`` project
+keeps them, and so does a PyPlug written by *Export as PyPlug* for such a Group inside it. The Group
+stays a Group. Raises a ValueError if this node is not a Group, or is a PyPlug that was not
+converted to a Group.
 
 

@@ -99,6 +99,8 @@ public:
     bool fileHasGuiData = false; //< see Project::fileHasGuiData(), protected by projectLock
     // While a Python project runs (see Project::onGuiDataSet()). Atomic: nodes set them without the projectLock
     std::atomic<bool> runningPythonProjectScript{false};
+    // > 0 while a script replays the keyframes of a project or a PyPlug (Project::keepsKeysOfNonAnimatingKnobs())
+    std::atomic<int> keepingKeysOfNonAnimatingKnobs{0};
     std::atomic<bool> pythonProjectSetGuiData{false};
     // In background mode, the ProjectGui part of the loaded file (window layout, viewer settings...) without the
     // GUI data of the nodes, which they keep (Node::getGuiDataWithoutGui()) or, for the Viewers, their group
@@ -181,7 +183,7 @@ public:
 
     ProjectPrivate(Project* project);
 
-    NodesRestoreStatus restoreFromSerialization(const ProjectSerialization & obj, const QString& name, const QString& path, bool* mustSave) WARN_UNUSED_RETURN;
+    NodesRestoreStatus restoreFromSerialization(const ProjectSerialization & obj, const QString& name, const QString& path) WARN_UNUSED_RETURN;
 
     bool findFormat(int index, Format* format) const;
     bool findFormat(const std::string& formatSpec, Format* format) const;

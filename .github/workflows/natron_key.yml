@@ -59,11 +59,12 @@ jobs:
       natron_tests: ${{ steps.key.outputs.natron_tests }}
       date: ${{ steps.key.outputs.date }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           sparse-checkout: |
             .github/workflows/natron_key_inputs.sh
+            Global/Macros.h
             Global/plugin-branches.sh
             tools/jenkins/release-ref.sh
           sparse-checkout-cone-mode: false

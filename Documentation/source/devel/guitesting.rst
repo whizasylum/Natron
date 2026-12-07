@@ -331,7 +331,9 @@ invalidate the wrappers of its children, which then raise "Internal C++ object a
 ``param_widgets()`` the fields of a parameter in the open settings panels, ``set_field()`` types in a field
 and presses *Return*, ``context_menu()`` chooses an item of the right-click menu of a widget,
 ``click_page()`` shows a page of a settings panel, and ``undo()`` and ``redo()`` press the shortcuts of
-*Edit > Undo* and *Edit > Redo* in a panel or in the node graph.
+*Edit > Undo* and *Edit > Redo* in a panel or in the node graph. ``dot()`` creates a named Dot,
+``input_name()`` gives the node connected to an input, ``roto_items()`` the items of a Roto context, and
+``displayed_red()`` the red value that a viewer displays at a point.
 
 The functional tests of the main panels:
 
@@ -345,7 +347,10 @@ The functional tests of the main panels:
   ``test_param_drag_link.py`` (*Ctrl+drag* and *Ctrl+Shift+drag* links), ``test_properties_bin.py``
   (several panels and the buttons of their header);
 - Script Editor: ``test_script_editor.py``;
-- Project: ``test_project_file.py`` (new, open, save, save as, recent files), ``test_preferences_dialog.py``.
+- Project: ``test_project_file.py`` (new, open, save, save as, recent files), ``test_preferences_dialog.py``;
+- Viewer, Roto/RotoPaint and Tracker: the tests listed in `Coverage: Viewer, Roto/RotoPaint and Tracker`_ below.
+  They use the helpers of ``natrontest.py`` for the named controls of the viewer: ``find_widget()``,
+  ``click_widget()``, ``choose()`` (an item of a menu button), ``menu_items()`` and ``type_in_field()``.
 
 The NatronGuiTest module
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -378,9 +383,17 @@ synthetic Qt events to the widgets; the real mouse cursor and the keyboard are n
    canvas coordinates (*x*, *y*) (the coordinates of the image and of the overlays); the node graph
    of the project (``"nodeGraph"``, its object name, or ``"NodeGraph"``), or another node graph by its
    object name, at the node graph coordinates (*x*, *y*) (as returned by
-   :func:`Effect.getPosition()<NatronEngine.Effect.getPosition>`); or any other widget by its object
-   name, at its widget coordinates. *type* is
-   ``"press"``, ``"move"`` or ``"release"``; *button* is ``"left"``, ``"middle"``, ``"right"`` or
+   :func:`Effect.getPosition()<NatronEngine.Effect.getPosition>`); the curves of the Curve Editor
+   (``"curveEditor"``, its tab script name, or ``"CurveEditorCurves"``), at the curve coordinates (*x* a
+   time, *y* a value); the keyframes of the Dope Sheet (``"dopeSheetEditor"`` or ``"DopeSheetView"``) and a
+   timeline of the first viewer (``"TimeLine"``, the first widget of that name; with several viewers, find the
+   others' with PySide), at the time *x* and the widget *y* (for the Dope Sheet, the *y* of a
+   row is given by :func:`getTreeItemPosition`); a tree (e.g. ``"CurveEditorTree"``,
+   ``"DopeSheetHierarchy"``), at the coordinates of its items (see :func:`getTreeItemPosition`); or any
+   other widget by its object name, at its widget coordinates (also a widget of the Curve Editor, the Dope Sheet
+   or a timeline that has another object name). *type* is
+   ``"press"``, ``"doubleclick"`` (the second press of a double click: Qt sends a press, a release, a
+   double click and a release), ``"move"`` or ``"release"``; *button* is ``"left"``, ``"middle"``, ``"right"`` or
    ``"none"``; *modifiers* is a ``+``-separated list of ``Shift``, ``Ctrl``, ``Alt`` and ``Meta``
    (``Ctrl`` is the Command key on macOS, as in Natron's shortcuts). A move has the buttons pressed by
    the previous press events. The widget gets *Enter* and *Leave* events as the pointer moves from a
@@ -429,10 +442,30 @@ synthetic Qt events to the widgets; the real mouse cursor and the keyboard are n
    Return the part of a node graph (as for :func:`penEvent`) shown in its view, as ``(x, y, width, height)``
    in the node graph coordinates of :func:`penEvent`.
 
+.. function:: wheelEvent(target, x, y, delta, modifiers='')
+
+   Turn the mouse wheel by *delta* at (*x*, *y*) in *target* (see :func:`penEvent`): 120 is one notch, positive
+   away from the user (in a viewer: zoom in around that point).
+
 .. function:: getDisplayedPixel(viewer, x, y)
 
    Return the 8-bit ``(r, g, b, a)`` colour that the viewer displays at the canvas coordinates
    (*x*, *y*), after the display LUT.
+
+.. function:: getOverlayInfo(viewer)
+
+   Return the overlays that the viewer (its node script name) drew at its last redraw, in drawing order (the last
+   one is on top), as a list of dictionaries with the keys ``node`` (the fully qualified name of the node),
+   ``kind``, ``param`` and ``time``. ``kind`` is ``"ofx"`` for the overlay interact of a node that is an OpenFX
+   effect, ``"node"`` for the overlay of a built-in node (Roto, RotoPaint, Tracker, or the OpenFX reader or writer
+   inside a Read or Write node), and ``"host"`` for a handle that Natron draws for a parameter (for
+   ``kOfxParamPropUseHostOverlayHandle``, a PyPlug point interact, or the Tracker's transform and corner-pin
+   handles); ``param`` is the script name of the parameter of a ``"host"`` handle (the position, ``translate`` or
+   ``from1`` parameter), and ``None`` for the others; ``time`` is the time at which it was drawn: the viewer's time,
+   with the time changes of the nodes between the node and the viewer applied. A node draws its overlays while its
+   settings panel is open, and a ``"host"`` handle only while the page of its parameter is the current page of that
+   panel; the list is empty while the overlays are hidden (the *O* key). Redraw the viewer and wait first
+   (``PyViewer.redraw()``, :func:`waitIdle`).
 
 .. function:: setDialogAnswers(answers)
 
@@ -474,6 +507,49 @@ synthetic Qt events to the widgets; the real mouse cursor and the keyboard are n
 
    Clear the list returned by :func:`getMessageLog`.
 
+.. function:: getWidgetPosition(target, x, y)
+
+   Return ``(wx, wy, width, height)``: the position in the *target* widget of the target coordinates
+   (*x*, *y*) (see :func:`penEvent`), e.g. a keyframe of the Curve Editor, and the size of the widget, so
+   that a test can check that something is shown: it is in the widget if ``0 <= wx < width`` and
+   ``0 <= wy < height``.
+
+.. function:: getTreeItemPosition(tree, path)
+
+   Return the centre ``(x, y)`` of the visible item at *path* (the item texts separated by ``/``, e.g.
+   ``"Transform1/Translate/x"``) of the tree with that object name, in the coordinates that
+   :func:`penEvent` takes for the tree. Its parents are expanded and it is scrolled into view, as the user
+   does before clicking it. Raise ``ValueError`` if there is no such visible item. The rows of the Dope
+   Sheet are the items of ``"DopeSheetHierarchy"``: the *y* of an item is also the *y* of its row of
+   keyframes.
+
+.. function:: getCurveEditorSelection()
+
+   Return the selected keyframes of the Curve Editor, as a list of dictionaries with the keys ``curve``
+   (the name of the curve, e.g. ``"Translate.x"``), ``time``, ``value``, ``leftTangent`` and
+   ``rightTangent`` (the curve coordinates of the handles of its derivatives, which a test can drag).
+
+.. function:: getTimelineCachedFrames(viewer='Viewer1')
+
+   Return the frames drawn as cached (in RAM or on disk) on the timeline of the viewer, in increasing
+   order.
+
+.. function:: getDopeSheetClip(node)
+
+   Return ``(start, end)``, the times of the left and right edges of the clip that the Dope Sheet draws for the
+   node (a Read node, a time node such as TimeOffset, FrameRange or Retime, or a group; *node*: its fully
+   qualified name), or ``None`` if it draws none. *end* is one frame after the last frame shown: the clip of a
+   Read node of frames 1 to 10 is ``(1, 11)``.
+
+.. function:: getUndoStack(target)
+
+   Return the undo stack of a node's settings panel (*target*: the :class:`Effect<NatronEngine.Effect>`
+   or its fully qualified name), which holds its parameter and overlay edits, or of a panel (*target*:
+   ``"nodeGraph"`` (or ``"NodeGraph"``), ``"curveEditor"`` or ``"dopeSheetEditor"``), as a dictionary:
+   ``{"index": 2, "commands": ["Drag point", "Set p1"]}``, the texts of its commands, oldest first, and the
+   number of them that can be undone. :meth:`App.undo()<NatronEngine.App.undo>` and the undo groups use
+   the stack of the node graph.
+
 .. function:: requireInteractive(reason='needs the real focus or mouse')
 
    Skip the test (exit status 77) unless the environment variable ``NATRON_TEST_INTERACTIVE`` is ``1``.
@@ -484,7 +560,70 @@ synthetic Qt events to the widgets; the real mouse cursor and the keyboard are n
    user opts in, because they take the keyboard and mouse. The Linux job of ``.github/workflows/ci.yml``
    sets ``NATRON_TEST_INTERACTIVE=1``.
 
+.. function:: holdQuitAfterGuiClosing(seconds, afterProjectReset=False)
+
+   When Natron quits at the end of the test, process the events for *seconds* (at most 60) once the main window
+   is closing: before the project is closed, or, if *afterProjectReset* is ``True``, after it, once its nodes are
+   destroyed and right before Natron processes the remaining events. The quit itself takes a few milliseconds, and
+   a timer of a panel that was armed just before it (e.g. the one that a stop of the playback arms in the viewer)
+   can fire in it; the hold makes the timers fire there. ``test_exit_after_playback_stop`` and
+   ``test_exit_after_playback_stop_reset`` use it to check that Natron still exits cleanly. Outside a test, or with
+   0 (the default), the quit does not wait.
+
 .. function:: skip(reason)
 
    Stop the test and report it as skipped (exit status 77), e.g. when a plug-in it needs is missing.
    It raises the ``NatronGuiTest.Skip`` exception.
+
+Coverage: Viewer, Roto/RotoPaint and Tracker
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+These tests drive the viewer with its keys, toolbar buttons, menus and fields, and the mouse, and check the viewer
+state, the project and the displayed pixels (``Tests/gui``):
+
+- ``test_viewer_channels``: R, G, B, A, Y, M, Shift+R/G/B/A, the channels menu and the alpha channel menu.
+- ``test_viewer_zoom_pan``: + and -, Ctrl+1, the zoom menu, the wheel zoom around the pointer, the middle-button
+  pan, F and Fit.
+- ``test_viewer_gain_gamma``: the gain and gamma fields and toggle buttons, Up in a field, the display curve menu.
+- ``test_viewer_wipe``: the A and B menus, the number keys and Shift+number, W, the compositing menu, the wipe
+  centre drag, Shift+F, Switch Input A and B (the right-click menu).
+- ``test_viewer_proxy_roi_pause``: the proxy mode (Ctrl+P, its button, Alt+1 to Alt+5, its menu), the region of
+  interest (Alt+W and a drag from each corner, an edge drag past the opposite edge, Shift+W), the pause (P and its button).
+- ``test_viewer_color_picker``: the info bar (bounding box, pointer position and colour), Ctrl+click and
+  Ctrl+Shift+drag colour picking.
+- ``test_viewer_frame_stepping``: the frame, increment and keyframe keys and buttons, the current frame field, the
+  playback in and out points, playback forward and backward (L, J) and stop (K), the frames it shows, its loop at
+  the in and out points and the Bounce mode, a keyframe seek and parameter changes during a playback.
+- ``test_viewer_display_options``: the checkerboard, clip to format (its button and Shift+C).
+- ``test_viewer_overlay_info``: the overlays of the nodes whose settings panel is open, hidden parameters, O.
+- ``test_roto_shapes``: a Bezier drawn point by point and closed, a point drag, select all and delete, the ellipse
+  and the rectangle, each with undo and redo, and the rendered shapes.
+- ``test_roto_points``: the tangents of a point made by a drag, the Add, Remove, Cusp and Smooth Points tools, with
+  undo and redo.
+- ``test_rotopaint_strokes``: a brush stroke (its points and paint), Pencil points and the eraser, with undo and
+  redo.
+- ``test_rotopaint_smear``: a Smear stroke across an edge, which drags the dark side into the bright one.
+- ``test_tracker_track_point``: a track added with Add Track (undo and redo) and tracked to the next frame (C).
+- ``test_tracker_transform_handles``: the Tracker's transform and corner-pin handles, each drag one undo step and a
+  user edit for ``onParamChanged``.
+
+Not covered yet: the Return key (it swaps A and B only while the viewer has the keyboard focus, which synthetic
+events don't give), the layer menu, Full frame; the Roto feather, the Ctrl and Shift modifiers of the ellipse and
+rectangle tools, shape keyframes; the RotoPaint clone brush.
+
+Coverage: Curve Editor, Dope Sheet, timeline and undo stacks
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The functional tests of the animation panels, in ``Tests/gui/``, and what they drive (the suite grows panel by
+panel; the ``*_regressions.py`` files hold the regression tests of fixed bugs, one check per bug):
+
+- Curve Editor: ``test_curve_editor_keys.py`` (rows, Frame All, selecting, moving, scaling, deleting and adding
+  keyframes), ``test_curve_editor_interpolation.py`` (the interpolation keys and menu, the derivatives),
+  ``test_curve_editor_curves.py`` (the shown curves, copy and paste, expressions as curves and the expression
+  field), ``test_curve_editor_predefined.py`` (Negate, Reverse, Loop); ``test_curve_editor_regressions.py``.
+- Dope Sheet: ``test_dope_sheet_keys.py`` (rows, moving, scaling, deleting, copying and adding keyframes, the
+  interpolation keys), ``test_dope_sheet_clips.py`` (the clips of Read, TimeOffset, FrameRange and Retime nodes),
+  ``test_dope_sheet_sync.py`` (with the Curve Editor and the timeline); ``test_dope_sheet_regressions.py``.
+- Timeline: ``test_timeline.py`` (the current frame, the playback range and its in and out points, the
+  cached-frames line).
+- The undo stacks of the panels: ``test_undo_stack.py``.

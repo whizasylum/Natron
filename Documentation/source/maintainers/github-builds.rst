@@ -85,7 +85,7 @@ runs ``ctest`` (the ``Tests`` google-test binary, the Python-driven
   Before building, it runs the unit tests of the Python tools (``python3 -m unittest discover -s
   tools/utils -p 'test_*.py'``). The tests use the ``natron_testing``
   builds of openfx-io and openfx-misc (Ubuntu 24.04 zips) and
-  OpenColorIO-Configs 2.5.
+  OpenColorIO-Configs 2.6.
 - **Windows** (``win-test``): ``windows-latest`` with MSYS2 UCRT64 and the stock
   MSYS2 packages (Qt 5, PySide2, MSYS2's Python), gcc and Ninja. It doesn't
   need Natron's package repository, which only the plug-ins and the Windows
@@ -133,6 +133,14 @@ Build configurations
 - **Debug** (``-O0 -g``) and **Release** (``-O3 -DNDEBUG``), both, for the
   weekly run, tags and manual runs (unless ``build=fast`` is chosen), without
   a compiler cache.
+
+The weekly and manual runs also run the gtest ``ProjectFileFormat.LargeProject``
+on Linux and Windows: they download the Spaceship project from Natron-Tests
+(pinned commit, SHA-256 checked) and set ``NATRON_TEST_LARGE_PROJECT`` to it.
+It takes a few seconds. Pull requests, pushes to ``master`` and ``RB-*``, and
+tags don't run it (an opt-in test that needs a download runs in the weekly and
+manual runs only). The macOS job doesn't either: it has no OFX plug-ins, which
+the project needs.
 
 GUI tests
 ~~~~~~~~~
@@ -205,7 +213,9 @@ is how Natron's workflows apply them:
   checkout; ``workflow``; ``plugin.openfx-io`` and the other plug-in branches'
   commits, or on a release tag those of their ``Natron-<version>`` tags;
   ``natron_tests``; ``ocio_configs``, the OpenColorIO-Configs tag of
-  the branch or tag; plus ``sdk.linux`` and ``osmesa``) and the key
+  the tag or release branch, or, for any other branch, of the version in its
+  ``Global/Macros.h`` (that of the branch it was made from); plus
+  ``sdk.linux`` and ``osmesa``) and the key
   (``sdk_release.sh key``). The package and the tests build and test exactly
   those commits (``IO_COMMIT``, ``MISC_COMMIT``, ``ARENA_COMMIT`` and
   ``GMIC_COMMIT`` of ``launchBuildMain.sh``). A scheduled run whose key is the
@@ -238,8 +248,9 @@ release can hold stable names too (``natron_testing``).
 ``.github/workflows/sdk_release.sh`` does it for every release below
 (``upload``, which splits an archive above GitHub's 2 GiB asset limit into
 ``.partaa``, ``.partab``, …; ``prune``; ``find``; ``download``, which joins
-the parts and checks the ``.sha256``); ``sdk_release_test.sh`` tests the
-retention rule and the build keys without GitHub. A full SDK is two
+the parts and checks the ``.sha256``); ``sdk_release_test.sh`` (run by
+``ci.yml``) tests the retention rule and the build keys without GitHub. A
+full SDK is two
 downloads: the osmesa-install OSMesa/LLVM archive of the platform and
 architecture (release ``osmesa-mesa-<Mesa>-llvm-<LLVM>`` of
 `osmesa-install <https://github.com/devernay/osmesa-install/releases>`_,
@@ -441,9 +452,9 @@ are the same in every workflow:
   (``workflow_dispatch``), never pull requests, tags or other branches;
 - only with Natron-Tests ``master`` (not a ``natron_tests_ref`` under test);
 - a package is published only if it was built and its Natron-Tests job
-  passed (Linux: on Rocky Linux 9 and on the latest Ubuntu; Windows: failures
-  that aren't known failures are only warnings, listed in ``-tests.txt``),
-  and always with its test results, so the results on the release are always
+  passed (Linux: on Rocky Linux 9 and on the latest Ubuntu; Windows: x86_64
+  and arm64): every test passed or is a known failure. A package is always
+  published with its test results, so the results on the release are always
   those of the package there. A run that fails leaves the previous assets;
 - all or nothing per workflow: a matrix job passes only if every
   architecture passed, so both Linux archives always match
@@ -480,7 +491,11 @@ and ``-build-key.txt`` and ``-build-inputs.txt`` last. ``sdk_release.sh prune``
 then deletes the builds of that platform and architecture uploaded more than
 30 days ago, but always keeps the two newest (a build is all the assets of
 one ``<date>-<commit>``). natron_testing keeps only the latest, under its
-stable names.
+stable names. Each package job publishes to both releases through
+``.github/workflows/publish_weekly.sh``, which uploads the build key last on
+natron-weekly, where it marks the build as complete (on natron_testing it goes
+up with the package). ``publish_weekly_test.sh`` tests it with a fake ``gh``,
+in ``ci.yml``.
 
 Windows
 -------
@@ -559,9 +574,10 @@ on a fresh runner that never had MSYS2 (``windows-latest``, or
 the portable zip with Windows' own ``tar`` into a new folder
 (``C:\nt\<name>``) and
 runs ``runTests.sh`` with the runner's Git Bash against the unzipped
-``NatronRenderer.exe``. A known failure that passes (``UNEXPECTED PASS``) fails the
-job; other failures are only warnings, because the Windows known-failure
-list has not been validated on 2.6.
+``NatronRenderer.exe``. As on Linux, the job fails, and nothing is published,
+if a test fails that isn't a known failure, or if a known failure passes
+(``UNEXPECTED PASS``): ``.github/workflows/check_natron_tests.sh`` judges
+the results.
 
 macOS
 -----

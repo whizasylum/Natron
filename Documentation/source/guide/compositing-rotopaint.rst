@@ -217,6 +217,15 @@ which you can change later in the **Stroke** tab of the Properties panel.
 - **Auto-connect Viewer**: connect the Viewer directly to the RotoPaint node
   when a paint tool is used.
 
+Paint strokes of projects made with Natron 2.5 and earlier keep the brush they
+were painted with. A few of them render differently:
+
+- Smear strokes now smear (in Natron 2.5 they had no visible effect).
+- A solid stroke with a blending mode such as *multiply* now changes the image
+  only inside the stroke.
+- A Clone or Reveal stroke that scales its source down gets the *Exact*
+  **Downscale Filtering**.
+
 In the Viewer, the brush is drawn as a circle around the cursor. Hold
 :kbd:`Shift` and drag to change the brush size, and :kbd:`Ctrl+Shift`
 (:kbd:`Cmd+Shift` on macOS) and drag to change the opacity.
@@ -270,7 +279,11 @@ tabs) apply to the selected items.
   visibility toggle, a lock (a locked item cannot be edited in the Viewer), the
   compositing **Operator** (how the item is merged with the items below it,
   e.g. *over*), the overlay color (the color of the curve in the Viewer, which
-  does not change the output) and the shape **Color**.
+  does not change the output) and the shape **Color**. A blending mode
+  (*multiply*, *plus*, *min*, *overlay*...) changes the image inside the item
+  only: it blends the image below with the item's color (*minus* subtracts the
+  color from the image), mixed by the item's alpha (with its opacity and
+  feather), and leaves the image unchanged outside it.
 - The **+** and **-** buttons under the list add a layer and remove the
   selected items. Right-click an item to add a layer, delete, cut, copy, paste
   or duplicate items.
@@ -290,16 +303,23 @@ The **feather** of a shape is a soft edge, which fades from the shape color
 to transparent. It can be set in two ways:
 
 - The **Feather** parameter adds the same distance (in pixels, 1.5 by
-  default) all around the selected shapes. **Feather fall-off** controls how
-  fast the edge fades.
+  default) all around the selected shapes. **Fall-off curve** sets the profile
+  of the edge, from its outer edge to the shape: **Linear** (the default),
+  **Ease in**, **Ease out** or **Smooth**; the corners of the feather are
+  bevelled. **Feather fall-off** is the exponent of that curve: above 1, the
+  edge fades out faster from the shape. Projects saved by Natron 2.5 and
+  earlier open with the **Natron 2.5** curve, the feather they were made with
+  (about the square of Linear, with rounded corners); it can also be chosen in
+  the menu, to give a shape that look.
 - Each point of a Bezier also has a feather point. With **Display Feather**
   on, drag the feather points, or the feather bars that connect them to the
   shape, to make the feather wider in some places. **Remove Feather** (in the
   points edition tools, or :kbd:`Shift+E`) puts the feather points back on the
   shape.
 
-A feather point can also be pulled **inside** the shape: the shape then fades
-out from the feather to its edge, instead of staying opaque up to the edge.
+A feather point can also be pulled **inside** the shape, or the **Feather**
+parameter set to a negative distance: the shape then fades out from the
+feather to its edge, instead of staying opaque up to the edge.
 Where the feathers of two parts of a shape overlap (a narrow gap, a concave
 corner, crossing feather points), they blend smoothly, without a hard edge.
 
@@ -332,13 +352,20 @@ operator. The result is then merged over the **Bg** input, if it is connected.
   tab choose the channels the node draws into. Roto only draws into alpha by
   default, so its shapes do not change the colors of the image; RotoPaint
   draws into all four channels.
-- **Premultiply** multiplies the red, green and blue output by the alpha, so
-  that the image is black and transparent outside the shapes and strokes. Use
-  it only if **Bg** is opaque or unpremultiplied, and only alpha is drawn.
+- **Premultiply** multiplies the red, green and blue output by the alpha that
+  the shapes and strokes draw over a transparent image (**Premultiply by**:
+  *Shapes*), so that the colour is black outside them; the alpha of the output
+  is unchanged (outside the shapes, that of **Bg**). Use it only if **Bg** is
+  opaque or unpremultiplied, and only alpha is drawn. Projects saved by Natron
+  2.5 and earlier open with *Output alpha*, the alpha of the output (the
+  background's included), which they were made with; a PyPlug made with Natron
+  2.5 gets *Shapes* when it is added to a project.
   For example, to cut a person out of a plate: connect the plate to **Bg** of
   a Roto node, draw the person's outline (Roto only draws alpha), and check
-  **Premultiply**. The output is the person over black and transparent, ready
-  to be merged *over* a new background.
+  **Premultiply**. The output is the person over black. Its alpha is the
+  plate's outside the person: with the plate's alpha set to 0 (with a
+  Shuffle, for example), it is the person's alpha, and the output is ready to
+  be merged *over* a new background; with an opaque plate, it stays 1.
 
 The Mask input
 --------------

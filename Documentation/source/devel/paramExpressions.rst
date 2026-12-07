@@ -84,13 +84,18 @@ The *scope* was introduced to deal with problems where the user would write expr
 referencing parameters that would probably no longer be referable when loading the script
 again in another project.
 
+Outside the scope, an expression reaches any node of its project through ``thisApp``, the
+application instance that evaluates the expression, and the path of the node from the project, as in
+``thisApp.Blur1.size`` or ``thisApp.Group1.Blur1.size``.
+
 .. warning::
 
-    You can reach any node or parameter in the project with the *app1* prefix (or *app*
+    You can also reach any node or parameter in the project with the *app1* prefix (or *app*
     in command-line mode), as in ``app1.Blur1.size``, but avoid it: such expressions
-    are not portable, because they break when the project is opened as another instance
-    (``app2``...) or when the nodes are copied into a group. Use plain node names (``Blur1.size``)
-    or the ``thisGroup.`` prefix (``thisGroup.Blur1.size``) instead.
+    are not portable, because they read the project of *app1* when the project is opened as another
+    instance (``app2``...), and they break when the nodes are copied into a group. Use plain node names
+    (``Blur1.size``) or the ``thisGroup.`` prefix (``thisGroup.Blur1.size``) inside the scope, and
+    ``thisApp.`` (``thisApp.Blur1.size``) outside it.
 
 
 The Python API is available to expressions through the ``NatronEngine`` module, e.g.
@@ -169,6 +174,9 @@ For convenience the following variables have been declared to Python when execut
 
     * **thisParam**: It references the param being edited
 
+    * **thisApp**: It references the :ref:`application instance<App>` that evaluates the expression,
+      which reaches any node of its project by its path, e.g. ``thisApp.Group1.Blur1``
+
     * **dimension**: The dimension (0-based index) of the parameter on which the expression has effect.
       It is defined in all expressions, and it is 0 for 1-dimensional parameters.
 
@@ -177,6 +185,9 @@ For convenience the following variables have been declared to Python when execut
       a FrameHold, a Retime or motion blur), otherwise the current frame of the timeline
 
     * The **app** variable will be set so it points to the correct :ref:`application instance<App>`.
+
+The expressions of the parameters of the project settings have the same variables, except **thisNode**:
+**thisParam** is the project parameter, and **thisGroup** and **thisApp** are the application instance.
 
 To reference the value of another parameter use the :func:`get()<>` function which retrieves the value
 of the parameter at the frame of the render during a render, and at the current frame of the timeline
@@ -237,13 +248,19 @@ Natron can also link parameters without an expression:
   name that the scope of the target resolves: ``thisNode`` when both parameters are of the same node,
   ``thisGroup`` when the source is the group that contains the target (``thisGroup.param``), its path
   from the group of the target when the source is in that group or in a group inside it
-  (``Node1.param``, ``Group1.Node1.param``), and its path with the *app1* prefix only for a node outside
-  the scope, e.g. a top-level node from a parameter inside a group (``app1.Node1.param``), which breaks
-  when the project is opened as another instance (see the warning above).
+  (``Node1.param``, ``Group1.Node1.param``), and its path with the ``thisApp.`` prefix only for a node
+  outside the scope, e.g. a top-level node from a parameter inside a group (``thisApp.Node1.param``).
 - Right-click a parameter, choose :menuselection:`Copy --> Copy Link`, then right-click the target and choose
   :guilabel:`Paste Link`.
 - From Python, use :func:`slaveTo(otherParam,thisDimension,otherDimension)<NatronEngine.Param.slaveTo>`
   and :func:`unslave(dimension)<NatronEngine.Param.unslave>`.
+
+A link (Ctrl+drag, Paste Link, :func:`slaveTo()<NatronEngine.Param.slaveTo>` or
+:func:`setAsAlias()<NatronEngine.Param.setAsAlias>`) only joins parameters of the same project: Natron
+refuses to link a parameter to one of a project opened in another instance (another window, or the
+project of a Precomp node), or to a preference, and ``slaveTo()`` and ``setAsAlias()`` then raise
+``ValueError``. An expression can still name another instance (``app2.Blur1.size``), but ``thisApp.``
+is the portable form.
 
 
 Using random in expressions:

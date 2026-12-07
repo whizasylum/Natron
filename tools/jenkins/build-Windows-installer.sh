@@ -53,10 +53,6 @@ if [ -z "${NATRON_BUILD_CONFIG:-}" ]; then
     exit 1
 fi
 
-# Qt modules that are GPL-3 only (no LGPL), left out of COMMERCIAL builds with their PySide modules
-# (QtCharts.pyd, ...) and the Qt plug-ins that link them; genDllVersions.sh doesn't bundle their
-# DLLs. check-commercial-bundle.sh (is_gpl_lib) rejects the same modules. GPL builds keep them.
-QT_GPL_LIBS=( Charts DataVisualization NetworkAuth Designer VirtualKeyboard Quick3D Bodymovin )
 
 
 
@@ -224,16 +220,21 @@ if [ "$NATRON_LICENSE" = "GPL" ]; then
     cp -a "$SDK_HOME/share/poppler" "$location/Resources/"
 fi
 
-# Qt plug-ins, and the DLLs of genDllVersions.sh (all the Qt DLLs among them, for PySide)
+# Qt plug-ins, and the DLLs of genDllVersions.sh (the Qt DLLs of qt-modules.sh among them, for
+# PySide). Only the plug-ins that link no other Qt module (genDllVersions.sh lists the others in
+# QT_LEFT_OUT, e.g. the SQL drivers, #2228, and the plug-ins of the GPL-3.0-only Qt modules).
 cp -a "$SDK_HOME/share/qt${QT_VERSION_MAJOR}/plugins"/* "$location/bin/"
-# Natron uses none of these SQL drivers: no MySQL, PostgreSQL or Firebird client libraries (and
-# licences) in the package (#2228)
-rm "$location/bin/sqldrivers"/{*mysql*,*psql*,*ibase*} || true
-if [ "$NATRON_LICENSE" = "COMMERCIAL" ]; then
-    # the Qt plug-ins that link the GPL-3-only Qt modules
-    rm -rf "$location/bin/designer" "$location/bin/virtualkeyboard" "$location/bin/assetimporters"
-    rm -f "$location/bin/platforminputcontexts"/*virtualkeyboard*.dll
-fi
+for p in "${QT_LEFT_OUT[@]}"; do
+    case "$p" in
+        PySide*/*) ;; # (removed below)
+        *) rm -f "$location/bin/$p" ;;
+    esac
+done
+# the plug-in directories that are now empty (e.g. sqldrivers, qmltooling)
+for d in "$SDK_HOME/share/qt${QT_VERSION_MAJOR}/plugins"/*/; do
+    rmdir "$location/bin/$(basename "$d")" 2> /dev/null || true
+done
+unset p d
 cp "${NATRON_DLL[@]}" "$location/bin/"
 
 strip_binaries "$location/bin"
@@ -251,12 +252,14 @@ else
 fi
 PYSIDE_PLUGIN_PATH="${TMP_PORTABLE_DIR}/Plugins/PySide${PYSIDE_MAJOR}"
 mv "${TMP_PORTABLE_DIR}/lib/python${PYVER}/site-packages/PySide${PYSIDE_MAJOR}" "${TMP_PORTABLE_DIR}/lib/python${PYVER}/site-packages/shiboken${PYSIDE_MAJOR}" "${TMP_PORTABLE_DIR}/Plugins"
-if [ "$NATRON_LICENSE" = "COMMERCIAL" ]; then
-    # the PySide modules of the GPL-3 Qt modules (QtCharts.pyd, QtCharts.pyi, ...)
-    for qtlib in "${QT_GPL_LIBS[@]}"; do
-        rm -f "${PYSIDE_PLUGIN_PATH}/Qt${qtlib}".*
-    done
-fi
+# Only the PySide modules that link no other Qt module than those of qt-modules.sh: not, e.g., the
+# GPL-3.0-only QtCharts (QT_LEFT_OUT of genDllVersions.sh, with their .pyi)
+for p in "${QT_LEFT_OUT[@]}"; do
+    case "$p" in
+        PySide"${PYSIDE_MAJOR}"/*) rm -f "${PYSIDE_PLUGIN_PATH}/${p#*/}".* ;;
+    esac
+done
+unset p
 
 rm -rf "${TMP_PORTABLE_DIR}/lib/python${PYVER}"/{test,config,config-"${PYVER}"m}
 
@@ -344,18 +347,23 @@ bash "$CWD"/gen-natron-doc.sh
 # At this point we can run Natron unit tests to check that the deployment is ok.
 echo "Running Tests program..."
 # With only the bundle's bin/ and the Windows directories on PATH (not $SDK_HOME/bin), so that a
-# DLL missing from bin/ makes it fail to start. Starting must succeed; the test results do not
-# fail the build yet. No Python caches (PYTHONDONTWRITEBYTECODE): Tests.exe loads the PyPlugs, and
-# their __pycache__ would be zipped with the tree (#1923).
+# DLL missing from bin/ makes it fail to start. A failed test fails the build, as on Linux (#2431).
+# No Python caches (PYTHONDONTWRITEBYTECODE): Tests.exe loads the PyPlugs, and their __pycache__
+# would be zipped with the tree (#1923).
 BUNDLE_PATH="${TMP_PORTABLE_DIR}/bin:$(cygpath -u -S):$(cygpath -u -W)"
 if ! $TIMEOUT -s KILL 300 env PYTHONDONTWRITEBYTECODE=1 PATH="$BUNDLE_PATH" "${TMP_PORTABLE_DIR}/bin/Tests.exe" --gtest_list_tests > /dev/null; then
     echo "Error: Tests.exe does not start with PATH=$BUNDLE_PATH: a DLL is probably missing from bin/ (genDllVersions.sh)"
     exit 1
 fi
-$TIMEOUT -s KILL 1800 env PYTHONDONTWRITEBYTECODE=1 PATH="$BUNDLE_PATH" "${TMP_PORTABLE_DIR}/bin/Tests.exe" || true
+testfail=0
+$TIMEOUT -s KILL 1800 env PYTHONDONTWRITEBYTECODE=1 PATH="$BUNDLE_PATH" "${TMP_PORTABLE_DIR}/bin/Tests.exe" || testfail=1
 # MSYS2's Google Test is a DLL, which genDllVersions.sh bundled for Tests.exe only: remove it too (it
 # stays listed in the <installer>-dlls.txt report, copied above)
 rm -f "${TMP_PORTABLE_DIR}/bin/Tests.exe" "${TMP_PORTABLE_DIR}"/bin/libgtest*.dll
+if [ $testfail != 0 ]; then
+    echo "Error: the bundled Natron tests FAILED"
+    exit 1
+fi
 echo "Done"
 
 # Clean and perms

@@ -39,7 +39,6 @@
 #include <new> // std::bad_alloc
 #include <stdexcept>
 #include <tuple> // tie
-#include <sstream> // stringstream
 
 #include <QReadWriteLock>
 #include <QCoreApplication>
@@ -452,10 +451,14 @@ EffectInstance::Implementation::aborted(bool isRenderResponseToUserInteraction,
         }
 
         // If this node can start sequential renders (e.g: start playback like on the viewer or render on disk) and it is already doing a sequential render, abort
-        // this render
+        // this render, unless that sequential render is being aborted: it shows nothing more, and this render may be the
+        // one that shows the current frame when it stops (ViewerTab::onEngineStopped(), which its renderFinished calls
+        // while the scheduler thread is still ending it, #2435). The abort is read first: the scheduler thread clears its
+        // active state before its abort (GenericSchedulerThread::run()), so the other order could see it active, then
+        // not aborted, at the end of an aborted render.
         OutputEffectInstance* isRenderEffect = dynamic_cast<OutputEffectInstance*>( treeRoot.get() );
         if (isRenderEffect) {
-            if ( isRenderEffect->isDoingSequentialRender() ) {
+            if ( !isRenderEffect->isSequentialRenderBeingAborted() && isRenderEffect->isDoingSequentialRender() ) {
                 return true;
             }
         }
@@ -4084,6 +4087,12 @@ EffectInstance::clearRenderInstances(bool deferOpenGLDetach)
     // the clones are destroyed here, outside the lock: their destructor calls the plug-in
 }
 
+const EffectInstance*
+EffectInstance::getMainInstance() const
+{
+    return _imp->mainInstance;
+}
+
 void
 EffectInstance::releaseRenderInstance(const EffectInstancePtr& instance)
 {
@@ -4843,6 +4852,15 @@ EffectInstance::onKnobValueChanged_public(KnobI* k,
 
     bool ret = false;
 
+    // The values that the handlers set (the plug-in's kOfxActionInstanceChanged and kOfxActionEndInstanceChanged, the
+    // Python callback) are evaluated once they have returned, whoever calls this: in a block of the holder of the
+    // knob (the Read or Write node of a decoder or encoder, see OfxParamToKnob::getKnobHolder()), as for the changes
+    // that KnobHolder::endChanges() handles. Evaluated at once, inside the action, they refresh the clip preferences,
+    // which may lock what the action holds: ReadOIIO sets its layer under the lock that its getClipComponents takes
+    // (#2099, #2102). (Main thread only: the instance-changed actions are main-thread actions, ofxThreadSafety.rst.)
+    const bool onMainThread = QThread::currentThread() == qApp->thread();
+    KnobChanges_RAII changes( onMainThread ? ( (k && k->getHolder()) ? k->getHolder() : this ) : nullptr );
+
     // assert(!(view.isAll() || view.isCurrent())); // not yet implemented
     const ViewIdx viewIdx( ( view.isAll() || view.isCurrent() ) ? 0 : view );
     bool wasFormatKnobCaught = node->handleFormatKnob(k);
@@ -5125,12 +5143,9 @@ EffectInstance::abortAnyEvaluation(bool keepOldestRender)
     }
     for (std::list<OutputEffectInstance*>::const_iterator it = outputNodes.begin(); it != outputNodes.end(); ++it) {
         //Abort and allow playback to restart but do not block, when this function returns any ongoing render may very
-        //well not be finished
-        if (keepOldestRender) {
-            (*it)->getRenderEngine()->abortRenderingAutoRestart();
-        } else {
-            (*it)->getRenderEngine()->abortRenderingNoRestart(keepOldestRender);
-        }
+        //well not be finished. Also for a node deactivated (deleted, cut) during a playback: the playback goes on
+        //without it.
+        (*it)->getRenderEngine()->abortRenderingAutoRestart(keepOldestRender);
     }
 }
 
@@ -5361,15 +5376,25 @@ EffectInstance::getDefaultMetadata(NodeMetadata &metadata)
         return eStatusFailed;
     }
 
-    const bool multiBitDepth = supportsMultipleClipDepths();
+    // with multiple clip depths, each non-optional input keeps its own depth, unless the node ties them
+    const bool multiBitDepth = supportsMultipleClipDepths() && !mandatedClipsHaveTheSameDepth();
     int nInputs = getNInputs();
     metadata.clearAndResize(nInputs);
+
+    // The union of two numbers of components (0: none yet): the most components, except that Alpha and colour make
+    // RGBA (Alpha into RGB would lose the alpha), as in HostSupport's default clip preferences and the Support
+    // library's getDefaultOutputClipComponents().
+    auto joinComponents = [](int a,
+                             int b) {
+        return ( a && b && ( (a == 1) != (b == 1) ) ) ? 4 : std::max(a, b);
+    };
 
     // OK find the deepest chromatic component on our input clips and the one with the
     // most components
     bool hasSetCompsAndDepth = false;
     ImageBitDepthEnum deepestBitDepth = eImageBitDepthNone;
     int mostComponents = 0;
+    int maskComponents = 0; // the most components of the masks, which stay out of the union (see below)
 
     //Default to the project frame rate
     double frameRate = getApp()->getProjectFrameRate();
@@ -5426,17 +5451,40 @@ EffectInstance::getDefaultMetadata(NodeMetadata &metadata)
                 deepestBitDepth = rawDepth;
             }
 
-            if ( rawComp > mostComponents ) {
-                mostComponents = rawComp;
+            // A mask doesn't bring its channels into the output: it only counts as before (the most components), after
+            // the union of the other inputs whatever the input order, so that an RGB Source with a mask keeps an RGB
+            // output (the masked filters that leave the output components to the host require the Source's)
+            if ( isInputMask(i) ) {
+                maskComponents = std::max(maskComponents, rawComp);
+            } else {
+                mostComponents = joinComponents(mostComponents, rawComp);
             }
         }
 
     } // for each input
 
 
+    mostComponents = std::max(mostComponents, maskComponents);
+
     if (!hasSetCompsAndDepth) {
         mostComponents = 4;
         deepestBitDepth = eImageBitDepthFloat;
+    }
+
+    // The output of a node that ties it to some of its inputs (getInputsWithOutputComponents(), e.g. the Source of an
+    // OpenFX filter) gets the union of the components of those that are connected, whatever its other inputs, and so
+    // do these inputs. Else, or if none of them is connected, it gets the union of the components of all the inputs
+    // but the masks (the General context, #2471). The spec's General default covers RGBA and Alpha only ("RGBA if any
+    // of the inputs is RGBA", "otherwise A if the effect has any inputs", ofxClipPreferences.rst); Alpha and colour
+    // make RGBA as in HostSupport's default clip preferences and the Support library's
+    // getDefaultOutputClipComponents(), which count the masks too. Natron doesn't use HostSupport's
+    // setDefaultClipPreferences().
+    const std::vector<int> tiedInputs = getInputsWithOutputComponents();
+    int tiedComponents = 0;
+    for (int i : tiedInputs) {
+        if ( (i >= 0) && (i < nInputs) && inputs[i] ) {
+            tiedComponents = joinComponents( tiedComponents, getUnmappedComponentsForInput(this, i, inputs, firstNonOptionalConnectedInputComps) );
+        }
     }
 
     // set some stuff up
@@ -5505,7 +5553,7 @@ EffectInstance::getDefaultMetadata(NodeMetadata &metadata)
             // "Optional input clips can always have their component types remapped"
             // http://openfx.sourceforge.net/Documentation/1.3/ofxProgrammingReference.html#id482755
             ImageBitDepthEnum depth = deepestBitDepth;
-            int remappedComps = mostComponents;
+            int remappedComps = ( (i == -1) && tiedComponents ) ? tiedComponents : mostComponents;
             remappedComps = findClosestSupportedComponents(i, ImagePlaneDesc::mapNCompsToColorPlane(remappedComps)).getNumComponents();
             metadata.setNComps(i, remappedComps);
             metadata.setComponentsType(i, kNatronColorPlaneID);
@@ -5520,6 +5568,9 @@ EffectInstance::getDefaultMetadata(NodeMetadata &metadata)
         } else {
 
             int rawComps = getUnmappedComponentsForInput(this, i, inputs, firstNonOptionalConnectedInputComps);
+            if ( tiedComponents && ( std::find(tiedInputs.begin(), tiedInputs.end(), i) != tiedInputs.end() ) ) {
+                rawComps = findClosestSupportedComponents(i, ImagePlaneDesc::mapNCompsToColorPlane(tiedComponents)).getNumComponents();
+            }
             ImageBitDepthEnum rawDepth = effect ? effect->getBitDepth(-1) : eImageBitDepthFloat;
 
             ImageBitDepthEnum depth = multiBitDepth ? node->getClosestSupportedBitDepth(rawDepth) : deepestBitDepth;

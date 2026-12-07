@@ -89,7 +89,6 @@ NATRON_NAMESPACE_ENTER
 #define kNatronOfxParamProcessB      "NatronOfxParamProcessB"
 #define kNatronOfxParamProcessA      "NatronOfxParamProcessA"
 #define kParamOutputSpaceSet "ocioOutputSpaceSet"
-#define kParamExistingInstance "ParamExistingInstance"
 
 //Generic OCIO
 #define kOCIOParamConfigFile "ocioConfigFile"
@@ -131,7 +130,7 @@ static GenericKnob genericWriterKnobNames[] =
     {kNatronOfxParamProcessB, true},
     {kNatronOfxParamProcessA, true},
     {kParamOutputSpaceSet, true}, // keep: don't change useful params behind the user's back
-    {kParamExistingInstance, true}, // don't automatically set parameters when changing the filename, see GenericWriterPlugin::outputFileChanged()
+    {kOfxIOParamExistingInstance, true}, // don't automatically set parameters when changing the filename, see GenericWriterPlugin::outputFileChanged()
 
 
     {kOCIOParamConfigFile, true},
@@ -425,7 +424,7 @@ WriteNodePrivate::cloneGenericKnobs()
                         //    filterKnobChoiceOptionCompat(getPluginID(), serialization.getPluginMajorVersion(), serialization.getPluginMinorVersion(), projectInfos.vMajor, projectInfos.vMinor, projectInfos.vRev, serializedName, &optionID);
                         //    id = isChoice->choiceRestorationId(choiceSerialized, optionID);
                         //}
-                        isChoice->choiceRestoration(choiceSerialized, optionID, id);
+                        isChoice->choiceRestoration(choiceSerialized, optionID, id, choiceData->_dimensionChoiceStrings);
                     }
                 } else {
                     (*it2)->clone( serializedKnob.get() );

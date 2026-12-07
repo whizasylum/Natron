@@ -96,7 +96,7 @@ jobs:
 
     steps:
       - name: Checkout branch
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7
         with:
           submodules: recursive
 
@@ -115,7 +115,7 @@ jobs:
 
       - name: Download the package repository of a "Build pacman repo" run
         if: inputs.pacman_repo_run_id != ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: natron_package_repo${{ matrix.repo_suffix }}-${{ steps.repo.outputs.version }}
           run-id: ${{ inputs.pacman_repo_run_id }}
@@ -160,7 +160,9 @@ jobs:
           # CMake build, no crash reporter until #1183. GPL
           # only: there are no COMMERCIAL builds in CI, weekly builds or releases. No Natron-Tests
           # here (UNIT_TESTS=false): the natron-tests job runs them on a fresh runner (#1959).
-          WORKSPACE=${NATRON_BUILD_WORKSPACE_UNIX} BUILD_NAME=natron BUILD_NUMBER=1 BITS=64 NATRON_LICENSE=GPL GIT_URL=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git GIT_URL_IS_NATRON=1 SNAPSHOT_BRANCH=${GITHUB_REF_NAME} QT_VERSION_MAJOR=5 NOUPDATE=1 MKJOBS=$(nproc) MINIMIZE_DISK_USAGE=1 UNIT_TESTS=false ./launchBuildMain.sh
+          # SNAPSHOT_COMMIT: the commit of the run (that of the build key, as on Linux and macOS),
+          # not the branch head when the build starts; a release tag build ignores it.
+          WORKSPACE=${NATRON_BUILD_WORKSPACE_UNIX} BUILD_NAME=natron BUILD_NUMBER=1 BITS=64 NATRON_LICENSE=GPL GIT_URL=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git GIT_URL_IS_NATRON=1 SNAPSHOT_BRANCH=${GITHUB_REF_NAME} SNAPSHOT_COMMIT=${GITHUB_SHA} QT_VERSION_MAJOR=5 NOUPDATE=1 MKJOBS=$(nproc) MINIMIZE_DISK_USAGE=1 UNIT_TESTS=false ./launchBuildMain.sh
 
           # the architecture in the zip name, as common.sh sets WIN_ARCH
           case "${MSYSTEM_CARCH}" in
@@ -252,7 +254,7 @@ jobs:
 
       - name: Upload the comparison
         if: always()
-        uses: actions/upload-artifact@v4.3.1
+        uses: actions/upload-artifact@v7
         with:
           name:  compare-${{ steps.build.outputs.INSTALLER_NAME }}
           path:  ${{ github.workspace }}/compare
@@ -266,7 +268,7 @@ jobs:
       - name: Upload the portable zip
         # the zip itself (stored, not compressed again), which natron-tests unzips and tests: the
         # artifact is a zip that holds the portable zip
-        uses: actions/upload-artifact@v4.3.1
+        uses: actions/upload-artifact@v7
         with:
           name:  ${{ steps.build.outputs.INSTALLER_NAME }}
           path:  ${{ steps.build.outputs.INSTALLER_ZIP }}
@@ -275,7 +277,7 @@ jobs:
 
       - name: Upload the installer
         # <name>-Setup.exe, a download of its own (already compressed)
-        uses: actions/upload-artifact@v4.3.1
+        uses: actions/upload-artifact@v7
         with:
           name:  ${{ steps.build.outputs.INSTALLER_NAME }}-Setup
           path:  ${{ steps.build.outputs.SETUP_EXE }}
@@ -486,7 +488,7 @@ jobs:
 
     steps:
       - name: Download the portable zip
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           # the portable zip (not the -Setup, -tests or -unit_tests_failures artifacts)
           pattern: Natron-*-Windows-${{ matrix.arch }}
@@ -498,7 +500,7 @@ jobs:
         run: git config --global core.autocrlf false
 
       - name: Check out Natron-Tests
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: NatronGitHub/Natron-Tests
           # the commit of the build key
@@ -555,7 +557,7 @@ jobs:
             echo "::error::Natron-Tests was checked out with CRLF line endings"; exit 1
           fi
           # the unzipped Natron must start, with nothing but Windows on PATH (otherwise every test
-          # would fail, which is only a warning)
+          # would fail, and the reason would be hidden in the counts)
           timeout -k 10 600 env PATH="$(cygpath -u -S):$(cygpath -u -W)" "${APP}/bin/NatronRenderer.exe" -v < /dev/null || { echo "::error::the unzipped NatronRenderer -v failed"; exit 1; }
           # (OCIO: a Windows path, as Natron reads it; KNOWN_FAILURES_ARCH: Git Bash sets no
           # MSYSTEM_CARCH, and may run emulated on ARM64)
@@ -576,11 +578,15 @@ jobs:
           if [ ! -f "${OUT}/${NAME}-tests.txt" ]; then tail -n 50 "${OUT}/${NAME}-tests.log"; fi
 
       - name: Check out Natron's headless tests
+        # and check_natron_tests.sh, for "Check the Natron-Tests results"
         if: ${{ !cancelled() && steps.natron_tests.outcome == 'success' }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: natron-src
-          sparse-checkout: Tests/gui
+          sparse-checkout: |
+            Tests/gui
+            .github/workflows/check_natron_tests.sh
+          sparse-checkout-cone-mode: false
           persist-credentials: false
 
       - name: JPEG XL round trip with the unzipped NatronRenderer (#980)
@@ -596,7 +602,7 @@ jobs:
 
       - name: Upload test results
         if: ${{ !cancelled() && steps.natron_tests.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v4.3.1
+        uses: actions/upload-artifact@v7
         with:
           name:  ${{ env.NAME }}-tests
           path: |
@@ -607,7 +613,7 @@ jobs:
 
       - name: Upload test failures
         if: ${{ !cancelled() && steps.natron_tests.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v4.3.1
+        uses: actions/upload-artifact@v7
         with:
           name:  ${{ env.NAME }}-unit_tests_failures
           path:  results/${{ env.NAME }}-unit_tests_failures.zip
@@ -628,30 +634,25 @@ jobs:
 
       - name: Check the Natron-Tests results
         # Last, so that every other check and upload runs first; not if Natron-Tests could not
-        # start (that step failed already). runTests.sh doesn't fail the step when a test fails. A
-        # known failure that passed (UNEXPECTED PASS) fails the job: Natron-Tests' known_failures/
-        # lists must be updated. Other failures are only warnings, as long as the Windows known
-        # failures aren't checked against a 2.6 run (#1629).
+        # start (that step failed already). runTests.sh doesn't fail the step when a test fails:
+        # check_natron_tests.sh fails the job, as tools/docker/natron-test.sh does on Linux, if a
+        # test failed that isn't a known failure, or if a known failure passed (UNEXPECTED PASS:
+        # Natron-Tests' known_failures/ lists must be updated). Then nothing is published.
         if: ${{ !cancelled() && steps.natron_tests.outcome == 'success' }}
         run: |
           RESULTS="results/${NAME}-tests.txt"
           SUMMARY="results/${NAME}-tests-summary.txt"
           # summary.txt is written last: without it, runTests.sh did not finish (killed by its
           # timeout, for example) and result.txt has the raw PASS/FAIL lines, known failures included
-          if [ ! -f "${SUMMARY}" ]; then echo "::error::no Natron-Tests summary (${SUMMARY}): Natron-Tests did not finish"; exit 1; fi
-          {
-            echo "## Natron-Tests (${{ matrix.msystem }}, portable zip)"
-            echo '```'
-            cat "${SUMMARY}"
-            echo '```'
-          } >> $GITHUB_STEP_SUMMARY
-          sed -n -e 's/ : FAIL$//p' "${RESULTS}" | while IFS= read -r t; do
-            echo "::warning::Natron-Tests: $t failed and isn't a known failure"
-          done
-          sed -n -e 's/ : UNEXPECTED PASS$//p' "${RESULTS}" | while IFS= read -r t; do
-            echo "::error::Natron-Tests: $t is a known failure that passed (UNEXPECTED PASS): remove it from Natron-Tests' known_failures/"
-          done
-          if grep -q '^UNEXPECTED PASS: [1-9]' "${SUMMARY}"; then exit 1; fi
+          if [ -f "${SUMMARY}" ]; then
+            {
+              echo "## Natron-Tests (${{ matrix.msystem }}, portable zip)"
+              echo '```'
+              cat "${SUMMARY}"
+              echo '```'
+            } >> $GITHUB_STEP_SUMMARY
+          fi
+          bash natron-src/.github/workflows/check_natron_tests.sh "${RESULTS}" "${SUMMARY}"
 
   # pre-release tags only (v*-alpha*, -beta*, -rc*, -RC*, as linux_packages.yml and macos_x86_64.yml):
   # attach the installer, the portable zip and the test results to the GitHub pre-release
@@ -666,12 +667,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           sparse-checkout: .github/workflows/attach_to_prerelease.sh
           sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           # the portable zips and the installers (win-installer's Natron-<version>-Windows-<arch> and
           # -Setup artifacts) and the test results (natron-tests' -tests and -unit_tests_failures
@@ -697,10 +698,9 @@ jobs:
   # .sha256). A package is published only if its tests passed, and always with its test results,
   # so that the results on the release are those of the package there. As in linux_packages.yml,
   # all or nothing: the result of a matrix job is success only if every architecture succeeded
-  # (built, installed with Setup.exe, Natron-Tests finished with no unexpected pass; other
-  # failures are only warnings, see "Check the Natron-Tests results", and are listed in
-  # -tests.txt), with Natron-Tests master (not a natron_tests_ref under test). The release notes
-  # are never changed.
+  # (built, installed with Setup.exe, and every Natron-Tests test passed or is a known failure,
+  # see "Check the Natron-Tests results"), with Natron-Tests master (not a natron_tests_ref under
+  # test). The release notes are never changed.
   natron_testing:
     name: Publish to natron_testing
     needs: [key, win-installer, natron-tests]
@@ -714,15 +714,16 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           sparse-checkout: |
             .github/workflows/attach_to_prerelease.sh
             .github/workflows/sdk_release.sh
+            .github/workflows/publish_weekly.sh
             tools/MINGW-packages/windows_pacman_repo_version.txt
           sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           # as the release job: the zips, the installers and the test results, not compare-*
           pattern: Natron-*-Windows-*
@@ -738,7 +739,6 @@ jobs:
           ls -l assets
           shopt -s nullglob
           n=0
-          weekly_id=${BUILD_DATE:?}-${GITHUB_SHA:0:7}
           for arch in x86_64 arm64; do
             zips=(assets/Natron-*-Windows-"$arch".zip)
             [ ${#zips[@]} != 0 ] || continue
@@ -756,13 +756,9 @@ jobs:
               "osmesa=$(git rev-parse HEAD:tools/MINGW-packages/mingw-w64-osmesa/PKGBUILD)" |
               .github/workflows/sdk_release.sh key -i "assets/$build-build-inputs.txt" > "assets/$build-build-key.txt"
             key=("assets/$build-build-inputs.txt" "assets/$build-build-key.txt")
-            .github/workflows/attach_to_prerelease.sh -r "$build" "Natron-$GITHUB_REF_NAME-Windows-$arch" natron_testing \
+            # natron_testing and natron-weekly (Natron-<branch>-Windows-<arch>-<date>-<commit><suffix>)
+            .github/workflows/publish_weekly.sh "$build" "Windows-$arch" \
               "assets/$build-Setup.exe" "${zips[0]}" "assets/$build-tests-summary.txt" "assets/$build-tests.txt" "${failures[@]}" "${key[@]}"
-            # natron-weekly: Natron-<branch>-Windows-<arch>-<date>-<commit><suffix> (#2156)
-            .github/workflows/sdk_release.sh upload -t "Natron weekly builds" -N "Dated weekly packages of Natron RB-2.6 with their Natron-Tests results, kept 30 days (the two newest of each platform and architecture are always kept). The latest ones are also on natron_testing, under stable names. Not releases. See \"The natron-weekly pre-release\" in Documentation/source/maintainers/github-builds.rst." \
-              -s -unit_tests_failures.zip=-tests-failures.zip -b "$build" -a "Natron-$GITHUB_REF_NAME-Windows-$arch-$weekly_id" natron-weekly \
-              "assets/$build-Setup.exe" "${zips[0]}" "assets/$build-tests-summary.txt" "assets/$build-tests.txt" "${failures[@]}" "${key[@]}"
-            .github/workflows/sdk_release.sh prune -u '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]+' natron-weekly "Natron-$GITHUB_REF_NAME-Windows-$arch-"
             n=$((n + 1))
           done
           [ $n != 0 ] || { echo "Error: no portable zip"; exit 1; }

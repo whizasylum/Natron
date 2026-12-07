@@ -513,11 +513,11 @@ TEST(OfxProjectLoad, AnimatedValueChangedAfterLoadIsLogged)
     project->resetProject();
 }
 
-// A project whose PyPlug was updated at load is saved right after the load (Project::loadProject()), but not if the
-// plug-ins changed saved values in the actions after the load: the project stays modified, and the user decides.
+// A project whose PyPlug was updated at load is not saved by the load, which never writes the file (#2424): it is
+// modified, and the user decides, also when the plug-ins changed saved values in the actions after the load.
 // The PyPlug makes a node that derives "derived" from its Source, through the GroupInput: the action changes it only
 // when the PyPlug is connected.
-TEST(OfxProjectLoad, PyPlugUpdateIsNotSavedWhenValuesChanged)
+TEST(OfxProjectLoad, PyPlugUpdateIsNotSaved)
 {
     if ( !pluginsAvailable() ) {
         return;
@@ -596,20 +596,15 @@ TEST(OfxProjectLoad, PyPlugUpdateIsNotSavedWhenValuesChanged)
         const bool loaded = project->loadProject(dir, name);
         output = testing::internal::GetCapturedStdout();
         ASSERT_TRUE(loaded) << output;
-        // the update was offered and accepted (the background app answers yes): see the unconnected case
-        const QByteArray contents = readFile(dir + name);
-        const std::string line = loggedLine(output, kChangedLog);
-        if (connected) {
-            // not saved: the file still has version 1, and the project is modified
-            EXPECT_EQ( 1, contents.count("<PythonModuleVersion>1</PythonModuleVersion>") ) << "connected " << connected;
-            EXPECT_FALSE( project->isSaveUpToDate() );
-            EXPECT_NE( std::string::npos, line.find("The updated PyPlugs were not saved") ) << output;
-        } else {
-            // saved right after the load, with version 2
-            EXPECT_EQ( 1, contents.count("<PythonModuleVersion>2</PythonModuleVersion>") ) << "connected " << connected;
-            EXPECT_TRUE( project->isSaveUpToDate() );
-            EXPECT_EQ( std::string(), line ) << output;
-        }
+        // the update was offered and accepted (the background app answers yes), and not saved: the file is
+        // unchanged (no backup either), and the project is modified
+        EXPECT_NE( std::string::npos, output.find("QUESTION ASKED: New PyPlug version") ) << output;
+        EXPECT_EQ( 1, readFile(dir + name).count("<PythonModuleVersion>1</PythonModuleVersion>") ) << "connected " << connected;
+        EXPECT_FALSE( QFile::exists( dir + name + QString::fromUtf8(".~1~") ) ) << "connected " << connected;
+        EXPECT_FALSE( project->isSaveUpToDate() ) << "connected " << connected;
+        EXPECT_NE( std::string::npos, output.find("the project uses the updated PyPlugs") ) << output;
+        // the plug-in changed "derived" only when connected
+        EXPECT_EQ( connected != 0, !loggedLine(output, kChangedLog).empty() ) << output;
     }
 
     project->resetProject();
@@ -719,12 +714,25 @@ TEST(OfxProjectLoad, InstanceChangedAfterPyPlugToolsetAndPythonProject)
                                    "    return 'Other/Test'\n"
                                    "def createInstance(app, group):\n" + createInstance;
         if ( !writeFile( dir + moduleName + QString::fromUtf8(".py"), QByteArray( script.c_str() ) ) ) {
+            ADD_FAILURE() << "could not write " << moduleName.toStdString() << ".py";
+
+            return std::string();
+        }
+        // The import system caches the directory listing, which a file written in the same clock tick as the previous
+        // import from this directory may not be in: the toolset import below, or the PyPlug import at node creation,
+        // then fails. It failed in the Windows packages (#2431).
+        std::string error;
+        if ( !NATRON_NAMESPACE::NATRON_PYTHON_NAMESPACE::interpretPythonScript("import importlib\nimportlib.invalidate_caches()\n", &error, 0) ) {
+            ADD_FAILURE() << "importlib.invalidate_caches(): " << error;
+
             return std::string();
         }
         Plugin* plugin = appPTR->registerPlugin( dir, QStringList() << QString::fromUtf8("Other") << QString::fromUtf8("Test"),
                                                  QString::fromUtf8( pluginID.c_str() ), QString::fromUtf8( ("InstanceChanged" + name).c_str() ),
                                                  QString(), QStringList(), false, false, 0, false, 1, 0, false );
         if (!plugin) {
+            ADD_FAILURE() << "could not register " << pluginID;
+
             return std::string();
         }
         plugin->setPythonModule(dir + moduleName);
@@ -732,8 +740,9 @@ TEST(OfxProjectLoad, InstanceChangedAfterPyPlugToolsetAndPythonProject)
         registered.push_back(plugin);
         modules.push_back( moduleName.toStdString() );
         // the PyPlug scan imports the toolsets at startup (a PyPlug is imported when its node is created)
-        std::string importError;
-        if ( toolset && !NATRON_NAMESPACE::NATRON_PYTHON_NAMESPACE::interpretPythonScript("import " + moduleName.toStdString() + "\n", &importError, 0) ) {
+        if ( toolset && !NATRON_NAMESPACE::NATRON_PYTHON_NAMESPACE::interpretPythonScript("import " + moduleName.toStdString() + "\n", &error, 0) ) {
+            ADD_FAILURE() << "import " << moduleName.toStdString() << ": " << error;
+
             return std::string();
         }
 
@@ -894,8 +903,10 @@ TEST(OfxProjectLoad, MovedPyPlugIsFoundInSearchPaths)
     const bool loaded = project->loadProject(dir, name);
     output = testing::internal::GetCapturedStdout();
     EXPECT_TRUE(loaded) << output;
-    // the update was offered and accepted (the background app answers yes), and saved right after the load
-    EXPECT_EQ( 1, readFile(dir + name).count(version2) ) << output;
+    // the update was offered and accepted (the background app answers yes); the load doesn't write the file (#2424)
+    EXPECT_NE( std::string::npos, output.find("QUESTION ASKED: New PyPlug version") ) << output;
+    EXPECT_EQ( contents, readFile(dir + name) ) << output;
+    EXPECT_FALSE( project->isSaveUpToDate() );
 
     project->resetProject();
     if (hadPluginPath) {

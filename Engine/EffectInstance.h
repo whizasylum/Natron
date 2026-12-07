@@ -31,6 +31,7 @@
 #include <list>
 #include <bitset>
 #include <new> // std::bad_alloc
+#include <vector>
 
 #include "Global/GlobalDefines.h"
 #include "Global/KeySymbols.h"
@@ -70,6 +71,11 @@
 #define PLUGINID_OFX_FRAMERANGE   "net.sf.openfx.FrameRange"
 #define PLUGINID_OFX_RUNSCRIPT    "fr.inria.openfx.RunScript"
 #define PLUGINID_OFX_READFFMPEG   "fr.inria.openfx.ReadFFmpeg"
+
+// The persistent parameter of openfx-io's GenericReader and GenericWriter that says whether the plug-in already set its
+// parameters from its file: a Python project uses it to tell a saved Read from one written by hand
+// (AppInstance::runPythonProjectScript(), exportKnobValues())
+#define kOfxIOParamExistingInstance "ParamExistingInstance"
 #define PLUGINID_OFX_SHUFFLE      "net.sf.openfx.ShufflePlugin"
 #define PLUGINID_OFX_TIMEDISSOLVE "net.sf.openfx.TimeDissolvePlugin"
 #define PLUGINID_OFX_WRITEFFMPEG  "fr.inria.openfx.WriteFFmpeg"
@@ -475,6 +481,27 @@ public:
     virtual int getRotoBrushInputIndex() const WARN_UNUSED_RETURN
     {
         return -1;
+    }
+
+    /**
+     * @brief The inputs whose components the output has, if the node mandates it (getDefaultMetadata()): by default
+     * the output and these inputs get the union of their components (the most components, except that Alpha and
+     * colour make RGBA), whatever the other inputs. Empty (the default): the output gets the union of the
+     * components of all the inputs.
+     **/
+    virtual std::vector<int> getInputsWithOutputComponents() const WARN_UNUSED_RETURN
+    {
+        return std::vector<int>();
+    }
+
+    /**
+     * @brief True if the output and the non-optional inputs always have the same pixel depth, even if the node
+     * supports multiple clip depths (getDefaultMetadata()): the deepest of the inputs, as the node supports it.
+     * False (the default): with multiple clip depths, each input keeps its own depth.
+     **/
+    virtual bool mandatedClipsHaveTheSameDepth() const WARN_UNUSED_RETURN
+    {
+        return false;
     }
 
     virtual bool getMakeSettingsPanel() const { return true; }
@@ -1837,6 +1864,13 @@ public:
     /// destroys the render clones; with deferOpenGLDetach, those attached to an OpenGL context are detached later, by
     /// a render thread (GPUContextPool::deferDetach()), else now (before the effect is destroyed)
     void clearRenderInstances(bool deferOpenGLDetach = true);
+
+    /// the main instance of a render clone (createRenderClone()), nullptr for a main instance
+    const EffectInstance* getMainInstance() const;
+
+    /// For the tests only (Tests/RenderTLSLifetime_Test.cpp): hook is called once, on this thread, when the next tile
+    /// that this thread renders ends, after its render action, before its render args are cleared (nullptr: none).
+    static void setTileEndHookOfThisThreadForTesting( void (*hook)() );
 
 protected:
 

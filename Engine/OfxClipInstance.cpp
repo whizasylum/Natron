@@ -32,6 +32,7 @@
 #include <new> // std::bad_alloc
 #include <stdexcept>
 #include <sstream> // stringstream
+#include <iostream>
 
 #include <QTextStream>
 #include <QDebug>
@@ -62,6 +63,15 @@
 #include <ofxNatron.h>
 
 NATRON_NAMESPACE_ENTER
+
+// setClipTLS() calls on this thread that invalidateClipTLS() has not undone yet (all the clips)
+static thread_local int clipTLSDepth = 0;
+
+int
+OfxClipInstance::clipTLSDepthOnThisThread()
+{
+    return clipTLSDepth;
+}
 
 struct OfxClipInstancePrivate
 {
@@ -208,51 +218,30 @@ OfxClipInstance::getUnmappedBitDepth() const
     return noneStr;
 } // OfxClipInstance::getUnmappedBitDepth
 
+// "kOfxImageComponentNone (implying a clip is unconnected)" (kOfxImageClipPropUnmappedComponents, ofxImageEffect.h)
+// for an input clip, also an optional one (#2302); it was given the components of another input
 const std::string &
 OfxClipInstance::getUnmappedComponents() const
 {
+    static const std::string none(kOfxImageComponentNone);
 
+    if ( !_isOutput && !getConnected() ) {
+        return none;
+    }
     EffectInstancePtr effect = getAssociatedNode();
-
     std::string ret;
     if (effect) {
-
-        ///Get the input node's output preferred bit depth and componentns
-        ClipDataTLSPtr tls = _imp->tlsData->getOrCreateTLSData();
-
         ImagePlaneDesc metadataPlane, metadataPairedPlane;
         effect->getMetadataComponents( -1, &metadataPlane, &metadataPairedPlane);
-
 
         // Default to RGBA
         if (metadataPlane.getNumComponents() == 0) {
             metadataPlane = ImagePlaneDesc::getRGBAComponents();
         }
         ret = ImagePlaneDesc::mapPlaneToOFXComponentsTypeString(metadataPlane);
-
     } else {
-        // The node is not connected but optional, return the closest supported components
-        // of the first connected non optional input.
-        if (_imp->optional) {
-            effect = getEffectHolder();
-            int nInputs = effect->getNInputs();
-            for (int i = 0; i < nInputs; ++i) {
-
-                ImagePlaneDesc metadataPlane, metadataPairedPlane;
-                effect->getMetadataComponents(i, &metadataPlane, &metadataPairedPlane);
-
-                if (metadataPlane.getNumComponents() > 0) {
-                    ret = ImagePlaneDesc::mapPlaneToOFXComponentsTypeString(metadataPlane);
-                }
-            }
-        }
-
-
-        // last-resort: black and transparent image means RGBA.
-        if (ret.empty()) {
-            ret = ImagePlaneDesc::mapPlaneToOFXComponentsTypeString(ImagePlaneDesc::getRGBAComponents());
-        }
-
+        // the output of a node that has no effect any more (it is being destroyed)
+        ret = ImagePlaneDesc::mapPlaneToOFXComponentsTypeString( ImagePlaneDesc::getRGBAComponents() );
     }
     ClipDataTLSPtr tls = _imp->tlsData->getOrCreateTLSData();
     tls->unmappedComponents = ret;
@@ -348,6 +337,14 @@ OfxClipInstance::getDimension(const std::string &name) const OFX_EXCEPTION_SPEC
 const std::string &
 OfxClipInstance::getComponents() const
 {
+    // "kOfxImageComponentNone (implying a clip is unconnected, not valid for an image)" (kOfxImageEffectPropComponents,
+    // ofxImageEffect.h), whatever the clip preferences gave the input (#2302)
+    if ( !_isOutput && !getConnected() ) {
+        static const std::string none(kOfxImageComponentNone);
+
+        return none;
+    }
+
     /*
        The property returned by the clip might differ from the one held on the image if the associated effect
        is identity or if the effect is multi-planar
@@ -1559,7 +1556,7 @@ OfxClipInstance::getAssociatedNode() const
     }
 }
 
-void
+OfxClipInstance::ClipDataTLSPtr
 OfxClipInstance::setClipTLS(ViewIdx view,
                             unsigned int mipmapLevel,
                             const ImagePlaneDesc& components)
@@ -1567,22 +1564,51 @@ OfxClipInstance::setClipTLS(ViewIdx view,
     ClipDataTLSPtr tls = _imp->tlsData->getOrCreateTLSData();
 
     assert(tls);
-    tls->view.push_back(view);
-    tls->mipmapLevel.push_back(mipmapLevel);
     RenderActionDataPtr d( new RenderActionData() );
     d->clipComponents = components;
-    tls->renderData.push_back(d);
+    // all three or none: invalidateClipTLS() pops the three
+    tls->view.push_back(view);
+    try {
+        tls->mipmapLevel.push_back(mipmapLevel);
+    } catch (...) {
+        tls->view.pop_back();
+        throw;
+    }
+    try {
+        tls->renderData.push_back(d);
+    } catch (...) {
+        tls->mipmapLevel.pop_back();
+        tls->view.pop_back();
+        throw;
+    }
+    ++clipTLSDepth;
+
+    return tls;
 }
 
 void
-OfxClipInstance::invalidateClipTLS()
+OfxClipInstance::invalidateClipTLS(const ClipDataTLSPtr& tls)
 {
-    ClipDataTLSPtr tls = _imp->tlsData->getTLSData();
-
     assert(tls);
     if (!tls) {
         return;
     }
+    --clipTLSDepth;
+    // The storage that setClipTLS() pushed on must still be the storage of this clip on this thread: if it was
+    // removed meanwhile (#2124), the action read none after that. Say which thread and effect (the render soak test
+    // fails on this line).
+    const ClipDataTLSPtr current = _imp->tlsData->getTLSData();
+    if (current != tls) {
+        QThread* curThread = QThread::currentThread();
+        OfxEffectInstancePtr effect = _imp->nodeInstance.lock();
+        NodePtr node = effect ? effect->getNode() : NodePtr();
+        std::cerr << "OfxClipInstance::invalidateClipTLS(): the clip thread storage of " << getName() << " of "
+                  << ( node ? node->getScriptName_mt_safe() : std::string("?") ) << " on thread " << (const void*)curThread
+                  << " \"" << ( curThread ? curThread->objectName().toStdString() : std::string() )
+                  << "\" was removed during the action: the thread now has "
+                  << ( current ? "another one" : "none" ) << " (" << clipTLSDepth << " others still set on this thread)" << std::endl;
+    }
+    // pop what setClipTLS() pushed, from the storage it pushed it on
     assert( !tls->view.empty() );
     if ( !tls->view.empty() ) {
         tls->view.pop_back();

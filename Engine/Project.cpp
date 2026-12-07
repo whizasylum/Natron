@@ -94,6 +94,10 @@
 #include "Engine/ProjectGuiSerialization.h"
 #include "Engine/ProjectPrivate.h"
 #include "Engine/ProjectSerialization.h"
+#include "Engine/ReadNode.h"
+#include "Engine/RotoContext.h"
+#include "Engine/RotoDrawableItem.h"
+#include "Engine/WriteNode.h"
 #include "Engine/RectDSerialization.h"
 #include "Engine/RectISerialization.h"
 #include "Engine/RotoLayer.h"
@@ -616,7 +620,6 @@ Project::loadProjectImpl(const QString & path,
             }
         }
 
-        bool mustSave = false;
         NodesRestoreStatus status;
         // the messages of the load, also those that don't set showErrorLog, e.g. a menu option that a plug-in no
         // longer has (#2072): with a GUI, the log is shown when the load wrote one (#2210). Not in background mode,
@@ -633,16 +636,12 @@ Project::loadProjectImpl(const QString & path,
             throw std::invalid_argument( tr("%1 is not a %2 project file: it doesn't start with the \"%3\" header.")
                                          .arg( realPath + realName, QString::fromUtf8(NATRON_APPLICATION_NAME), QString::fromUtf8(NATRON_PROJECT_PYTHON_MAGIC) ).toStdString() );
         } else {
-            status = loadProjectInternal(realPath, realName, isAutoSave, isUntitledAutosave, &mustSave);
+            status = loadProjectInternal(realPath, realName, isAutoSave, isUntitledAutosave);
         }
         log.clear();
         appPTR->getErrorLog_mt_safe(&log);
         if ( status.showErrorLog || ( !getApp()->isBackground() && (log.size() > logSize) ) ) {
             appPTR->showErrorLog();
-        }
-        if (!status.showErrorLog && mustSave && !status.dataLost) {
-            // the PyPlugs were updated: save them, unless that would also drop what could not be loaded
-            saveProject(realPath, realName, 0);
         }
     } catch (const MissingPluginsError & e) {
         // the project does not load: nothing of it is kept
@@ -666,6 +665,9 @@ Project::loadProjectImpl(const QString & path,
     } catch (const std::exception & e) {
         forgetLoadedAutoSave();
         setFileLoadedWithErrors();
+        // the nodes loaded so far stay: without the keyframes that the PyPlugs of the load set on other nodes, as
+        // after a load that succeeds (loadProjectInternal())
+        dropKeyFramesOfNonAnimatingKnobs();
         Dialogs::errorDialog( tr("Project loader").toStdString(), tr("Error while loading project: %1").arg( QString::fromUtf8( e.what() ) ).toStdString() );
         if ( !getApp()->isBackground() ) {
             CreateNodeArgs args(PLUGINID_NATRON_VIEWER, shared_from_this() );
@@ -678,6 +680,7 @@ Project::loadProjectImpl(const QString & path,
     } catch (...) {
         forgetLoadedAutoSave();
         setFileLoadedWithErrors();
+        dropKeyFramesOfNonAnimatingKnobs(); // as above
         Dialogs::errorDialog( tr("Project loader").toStdString(), tr("Unknown error while loading project.").toStdString() );
         if ( !getApp()->isBackground() ) {
             CreateNodeArgs args(PLUGINID_NATRON_VIEWER, shared_from_this() );
@@ -698,8 +701,7 @@ NodesRestoreStatus
 Project::loadProjectInternal(const QString & path,
                              const QString & name,
                              bool isAutoSave,
-                             bool isUntitledAutosave,
-                             bool* mustSave)
+                             bool isUntitledAutosave)
 {
     FlagSetter loadingProjectRAII(true, &_imp->isLoadingProject, &_imp->isLoadingProjectMutex);
     QString filePath = path + name;
@@ -745,7 +747,9 @@ Project::loadProjectInternal(const QString & path,
             iArchive >> boost::serialization::make_nvp("Project", projectSerializationObj);
             // an untitled project has no folder yet: [Project] keeps its saved value instead of becoming the
             // auto-saves folder (#1900)
-            ret = load(projectSerializationObj, name, isUntitledAutosave ? QString() : path, mustSave);
+            ret = load(projectSerializationObj, name, isUntitledAutosave ? QString() : path);
+            // the keyframes that the PyPlugs created by the load set on other nodes (AppInstance::createNodeFromPythonModule())
+            dropKeyFramesOfNonAnimatingKnobs();
         } // __raii_loadingProjectInternal__
 
         hasGuiData = !bgProject;
@@ -2730,10 +2734,9 @@ Project::save(ProjectSerialization* serializationObject) const
 NodesRestoreStatus
 Project::load(const ProjectSerialization & obj,
               const QString& name,
-              const QString& path,
-              bool* mustSave)
+              const QString& path)
 {
-    const NodesRestoreStatus status = _imp->restoreFromSerialization(obj, name, path, mustSave);
+    const NodesRestoreStatus status = _imp->restoreFromSerialization(obj, name, path);
 
     // the state that the file has, which an older Natron saved, came from the preferences of the computer that saved
     // it (#2005)
@@ -2902,6 +2905,133 @@ Project::isLoadingProject() const
     QMutexLocker l(&_imp->isLoadingProjectMutex);
 
     return _imp->isLoadingProject;
+}
+
+bool
+Project::isLoadingProjectOlderThan26() const
+{
+    const AppInstancePtr app = getApp();
+
+    if ( !app || !isLoadingProject() ) {
+        return false;
+    }
+    const ProjectBeingLoadedInfo& project = app->getProjectBeingLoadedInfo();
+
+    return NATRON_VERSION_ENCODE(project.vMajor, project.vMinor, 0) < NATRON_VERSION_ENCODE(2, 6, 0);
+}
+
+// The knobs of the Roto items of a node, which have no holder: they are not the node's. RotoContext::getLayers() lists
+// every layer, sub-layers included, whatever its activation (getCurvesByRenderOrder() skips the deactivated layers):
+// the drawable items of each layer are its direct children.
+static void
+dropKeyFramesOfNonAnimatingRotoItemKnobs(const NodePtr& node)
+{
+    const RotoContextPtr roto = node->getRotoContext();
+    if (!roto) {
+        return;
+    }
+    const std::list<RotoLayerPtr> layers = roto->getLayers();
+    for (std::list<RotoLayerPtr>::const_iterator layer = layers.begin(); layer != layers.end(); ++layer) {
+        const std::list<RotoItemPtr> items = (*layer)->getItems_mt_safe();
+        for (std::list<RotoItemPtr>::const_iterator it = items.begin(); it != items.end(); ++it) {
+            const RotoDrawableItemPtr isDrawable = std::dynamic_pointer_cast<RotoDrawableItem>(*it);
+            if (isDrawable) {
+                const std::list<KnobIPtr>& knobs = isDrawable->getKnobs();
+                for (std::list<KnobIPtr>::const_iterator k = knobs.begin(); k != knobs.end(); ++k) {
+                    (*k)->dropKeyFramesIfNotAnimating();
+                }
+            }
+        }
+    }
+}
+
+// the windows of all the projects (Project::anyProjectKeepsKeysOfNonAnimatingKnobs())
+static std::atomic<int> gKeepingKeysOfNonAnimatingKnobs{0};
+
+bool
+Project::keepsKeysOfNonAnimatingKnobs() const
+{
+    return _imp->keepingKeysOfNonAnimatingKnobs > 0;
+}
+
+bool
+Project::anyProjectKeepsKeysOfNonAnimatingKnobs()
+{
+    return gKeepingKeysOfNonAnimatingKnobs > 0;
+}
+
+Project::KeepKeysOfNonAnimatingKnobs_RAII::KeepKeysOfNonAnimatingKnobs_RAII(const ProjectPtr& project)
+    : _project(project)
+{
+    if (_project) {
+        ++_project->_imp->keepingKeysOfNonAnimatingKnobs;
+        ++gKeepingKeysOfNonAnimatingKnobs;
+    }
+}
+
+Project::KeepKeysOfNonAnimatingKnobs_RAII::~KeepKeysOfNonAnimatingKnobs_RAII()
+{
+    if (!_project) {
+        return;
+    }
+    --_project->_imp->keepingKeysOfNonAnimatingKnobs;
+    if (--gKeepingKeysOfNonAnimatingKnobs > 0) {
+        return;
+    }
+    // The last window closed. The knobs without a holder (the Roto items') used any project's window: a script that
+    // set those of another app's project kept their keyframes, which that project's loader doesn't drop, also on the
+    // Roto node's knobs to which a selected item's knobs are linked: drop every project, except one whose .ntp nodes
+    // are being restored (isLoadingProjectInternal()), which loadProjectInternal() drops right after load() returns (a
+    // PyPlug created by that restoration drops only its own nodes, see AppInstance::createNodeFromPythonModule()). The
+    // rest of an .ntp load, e.g. its afterProjectLoad callback, is not covered by that drop. A copy of the list of
+    // apps, which keeps them alive and stays valid if one is created or removed meanwhile. A destructor must not throw
+    // (C.36, C.37).
+    try {
+        const AppInstanceVec apps = appPTR->getAppInstances();
+        for (AppInstanceVec::const_iterator app = apps.begin(); app != apps.end(); ++app) {
+            const ProjectPtr project = (*app)->getProject();
+            if ( !project->isLoadingProjectInternal() ) {
+                project->dropKeyFramesOfNonAnimatingKnobs();
+            }
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "Dropping the keyframes of the Roto items that don't animate: " << e.what() << std::endl;
+    } catch (...) {
+        std::cerr << "Dropping the keyframes of the Roto items that don't animate: unknown error" << std::endl;
+    }
+}
+
+static void
+dropKeyFramesOfNonAnimatingKnobs(const KnobsVec& knobs)
+{
+    for (KnobsVec::const_iterator it = knobs.begin(); it != knobs.end(); ++it) {
+        (*it)->dropKeyFramesIfNotAnimating();
+    }
+}
+
+void
+Project::dropKeyFramesOfNonAnimatingKnobs(const NodesList& nodes)
+{
+    for (NodesList::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
+        NATRON_NAMESPACE::dropKeyFramesOfNonAnimatingKnobs( (*it)->getKnobs() );
+        const EffectInstancePtr effect = (*it)->getEffectInstance();
+        ReadNode* isRead = dynamic_cast<ReadNode*>( effect.get() );
+        WriteNode* isWrite = dynamic_cast<WriteNode*>( effect.get() );
+        const NodePtr embedded = isRead ? isRead->getEmbeddedReader() : ( isWrite ? isWrite->getEmbeddedWriter() : NodePtr() );
+        if (embedded) {
+            NATRON_NAMESPACE::dropKeyFramesOfNonAnimatingKnobs( embedded->getKnobs() );
+        }
+        dropKeyFramesOfNonAnimatingRotoItemKnobs(*it);
+    }
+}
+
+void
+Project::dropKeyFramesOfNonAnimatingKnobs()
+{
+    NodesList nodes;
+    getNodes_recursive(nodes, false);
+    dropKeyFramesOfNonAnimatingKnobs(nodes);
+    NATRON_NAMESPACE::dropKeyFramesOfNonAnimatingKnobs( getKnobs() );
 }
 
 bool
@@ -3381,6 +3511,11 @@ Project::doResetEnd(bool aboutToQuit)
         onOCIOConfigPathChanged(appPTR->getOCIOConfigPath(), true);
 
         endChanges(true);
+
+        // A new project starts at its first frame, not at the frame where the closed project left the timeline
+        // (#2355). A project being loaded then goes to the frame saved with it (restoreFromSerialization(), the
+        // app.timelineSetTime() line of a Python project).
+        _imp->timeline->seekFrame(_imp->frameRange->getValue(0), false, nullptr, eTimelineChangeReasonOtherSeek);
     }
 
     {

@@ -499,6 +499,8 @@ KnobChoice::KnobChoice(KnobHolder* holder,
     , _currentEntry()
     , _addNewChoice(false)
     , _isCascading(false)
+    , _fixedOptions(false)
+    , _restoringValue(false)
     , _optionRestoration(eOptionRestorationMatch)
 {
 }
@@ -512,6 +514,8 @@ KnobChoice::KnobChoice(KnobHolder* holder,
     , _currentEntry()
     , _addNewChoice(false)
     , _isCascading(false)
+    , _fixedOptions(false)
+    , _restoringValue(false)
     , _optionRestoration(eOptionRestorationMatch)
 {
 }
@@ -562,8 +566,10 @@ KnobChoice::cloneExtraData(KnobI* other,
         return;
     }
 
+    // other may be slaved to this knob: its active entry is then this one's, so it is read before the lock
+    ChoiceOption otherEntry = isChoice->getActiveEntry();
     QMutexLocker k(&_entriesMutex);
-    _currentEntry = isChoice->getActiveEntry();
+    _currentEntry = otherEntry;
 }
 
 bool
@@ -602,8 +608,10 @@ KnobChoice::cloneExtraData(KnobI* other,
         return;
     }
 
+    // other may be slaved to this knob: its active entry is then this one's, so it is read before the lock
+    ChoiceOption otherEntry = isChoice->getActiveEntry();
     QMutexLocker k(&_entriesMutex);
-    _currentEntry = isChoice->getActiveEntry();
+    _currentEntry = otherEntry;
 }
 
 
@@ -612,18 +620,54 @@ KnobChoice::onInternalValueChanged(int dimension,
                                    double time,
                                    ViewSpec /*view*/)
 {
+    // the active entry is the one of the first dimension (a view pair has two, OfxViewPairInstance)
+    if (dimension > 0) {
+        return;
+    }
     // by-pass any master/slave link here
     int index = getValueAtTime(time, dimension, ViewSpec::current(), true, true);
     QMutexLocker k(&_entriesMutex);
 
+    if (!_restoringValue) {
+        // a value that the load didn't set (the user, Python, the plug-in): the saved option of
+        // eOptionRestorationSavedIndex must not replace it when the plug-in sets other options
+        _savedOptionID.clear();
+    }
+
+    if ( (_optionRestoration == eOptionRestorationIndex) && !_entries.empty() &&
+         ( (index < 0) || ( index >= (int)_entries.size() ) ) ) {
+        // an index that is not an option is shown as the first option, as it is read
+        index = 0;
+    }
     if ( (index >= 0) && ( index < (int)_entries.size() ) ) {
         _currentEntry = _entries[index];
     }
 }
 
+int
+KnobChoice::optionIndexOrFirst(int index) const
+{
+    QMutexLocker k(&_entriesMutex);
+
+    return ( (index >= 0) && ( index < (int)_entries.size() ) ) ? index : 0;
+}
+
 void
 KnobChoice::findAndSetOldChoice()
 {
+    if (_optionRestoration == eOptionRestorationIndex) {
+        // the value is an index, which the owner remaps (OfxParamToKnob::onProjectViewsChanged()): only the
+        // active entry follows the new options
+        const int index = getValue();
+        QMutexLocker k(&_entriesMutex);
+        if ( _entries.empty() ) {
+            _currentEntry = ChoiceOption();
+        } else {
+            _currentEntry = _entries[( (index >= 0) && ( index < (int)_entries.size() ) ) ? index : 0];
+        }
+
+        return;
+    }
 
     int found = -1;
     // read the default before locking _entriesMutex (it locks the values)
@@ -651,6 +695,7 @@ KnobChoice::findAndSetOldChoice()
     }
     if (found != -1) {
         // Make sure we don't call knobChanged if we found the value
+        RestoringValueScope restoring(this);
         blockValueChanges();
         beginChanges();
         setValue(found);
@@ -960,7 +1005,8 @@ KnobChoice::setValueFromID(const std::string & value,
     int i;
     {
         QMutexLocker k(&_entriesMutex);
-        i = matchOption_locked(value, &_currentEntry);
+        // the active entry is the one of the first dimension
+        i = matchOption_locked(value, (dimension == 0) ? &_currentEntry : NULL);
     }
     if (i >= 0) {
         return setValue(i, ViewIdx(0), dimension, turnOffAutoKeying);
@@ -1007,7 +1053,8 @@ int
 KnobChoice::matchOption_locked(const std::string& optionID,
                                ChoiceOption* matchedEntry) const
 {
-    if (_optionRestoration == eOptionRestorationMatch) {
+    if (_optionRestoration != eOptionRestorationExactIDOrDefault) {
+        // a view param (eOptionRestorationIndex) finds a view as a choice finds an option
         return choiceMatch(optionID, _entries, matchedEntry);
     }
     for (std::size_t i = 0; i < _entries.size(); ++i) {
@@ -1175,29 +1222,67 @@ KnobChoice::choiceMatch(const std::string& choice,
 }
 
 int
+KnobChoice::restorationIndex_locked(int savedIndex,
+                                    const std::string& optionID,
+                                    ChoiceOption* matchedEntry) const
+{
+    if ( (savedIndex >= 0) && ( savedIndex < (int)_entries.size() ) && (_entries[savedIndex].id == optionID) ) {
+        // we're lucky, entry hasn't changed
+        if (matchedEntry) {
+            *matchedEntry = _entries[savedIndex];
+        }
+
+        return savedIndex;
+    }
+
+    // try to find the same label at some other index
+    return matchOption_locked(optionID, matchedEntry);
+}
+
+int
 KnobChoice::choiceRestorationId(KnobChoice* knob,
                                 const std::string &optionID)
 {
     assert(knob);
 
     int serializedIndex = knob->getValue();
-    if ( (serializedIndex >= 0) && ( serializedIndex < (int)_entries.size() ) && (_entries[serializedIndex].id == optionID) ) {
-        // we're lucky, entry hasn't changed
+    if (_optionRestoration == eOptionRestorationIndex) {
+        // the saved index (choiceRestoration() restores every dimension, restoreIndices())
         return serializedIndex;
-
     }
 
-    // try to find the same label at some other index
-    int i;
-    {
-        QMutexLocker k(&_entriesMutex);
-        i = matchOption_locked(optionID, &_currentEntry);
+    QMutexLocker k(&_entriesMutex);
+    if (_optionRestoration == eOptionRestorationSavedIndex) {
+        // the saved index if it is an option, whatever its text now; else the match of the saved option. The plug-in
+        // may set other options when it creates its instance: the saved option is kept until then
+        // (restoreSavedOption()).
+        _savedOptionID = optionID;
+        if ( ( serializedIndex >= 0) && ( serializedIndex < (int)_entries.size() ) ) {
+            _currentEntry = _entries[serializedIndex];
+
+            return serializedIndex;
+        }
     }
 
-    if (i >= 0) {
-        return i;
+    return restorationIndex_locked(serializedIndex, optionID, &_currentEntry);
+}
+
+void
+KnobChoice::restoreSavedOption()
+{
+    QMutexLocker k(&_entriesMutex);
+
+    if ( !_savedOptionID.empty() ) {
+        _currentEntry = ChoiceOption(_savedOptionID);
     }
-    return -1;
+}
+
+void
+KnobChoice::forgetSavedOption()
+{
+    QMutexLocker k(&_entriesMutex);
+
+    _savedOptionID.clear();
 }
 
 bool
@@ -1233,6 +1318,9 @@ KnobChoice::warnMissingOption(const std::string& optionID,
     case eMissingOptionUnchanged:
         format = tr("Warning: parameter \"%1\" (%2): the option \"%3\" does not exist, the value stays \"%4\".");
         break;
+    case eMissingOptionUsingMainView:
+        format = tr("Warning: parameter \"%1\" (%2): the view \"%3\" does not exist, using the main view \"%4\".");
+        break;
     }
     // one pass: a label or an option that contains "%3" is not substituted again
     const QString message = format.arg( QString::fromUtf8( getLabel().c_str() ),
@@ -1246,22 +1334,64 @@ KnobChoice::warnMissingOption(const std::string& optionID,
 }
 
 void
-KnobChoice::choiceRestoration(KnobChoice* knob,
-                              const std::string &optionID,
-                              int id)
+KnobChoice::restoreIndices(KnobI* knob,
+                           const std::vector<std::string>& optionIDs)
 {
     assert(knob);
+    clone(knob);
+    restoreSecretAndEnabled(*knob);
+    restoreOptions(optionIDs);
+    // the active entry follows the value
+    findAndSetOldChoice();
+}
 
+void
+KnobChoice::restoreOptions(const std::vector<std::string>& optionIDs)
+{
+    // Each dimension as a choice menu (choiceRestorationId(), choiceRestoration()): the saved index if its option
+    // is the saved option ID, else the option that matches the ID, else the saved index (an index that is not an
+    // option is read as the main view). A dimension driven by keyframes keeps its indices, as when the views of
+    // the project change (OfxParamToKnob::onProjectViewsChanged()).
+    const int nDims = std::min( getDimension(), (int)optionIDs.size() );
+    for (int i = 0; i < nDims; ++i) {
+        // (an empty ID: the saved index was not an option; choiceMatch() would match it with an option that has no
+        // label, as the views have)
+        if ( isAnimated(i) || optionIDs[i].empty() ) {
+            continue;
+        }
+        const int saved = getValue(i);
+        int index;
+        {
+            QMutexLocker k(&_entriesMutex);
+            index = restorationIndex_locked(saved, optionIDs[i], NULL);
+        }
+        if ( (index >= 0) && (index != saved) ) {
+            setValue(index, ViewSpec::all(), i, eValueChangedReasonNatronInternalEdited, NULL);
+        }
+    }
+}
+
+void
+KnobChoice::choiceRestoration(KnobChoice* knob,
+                              const std::string &optionID,
+                              int id,
+                              const std::vector<std::string>& dimensionOptionIDs)
+{
+    assert(knob);
+    // the values that the load sets keep the saved option of eOptionRestorationSavedIndex (onInternalValueChanged())
+    RestoringValueScope restoring(this);
+
+    if (_optionRestoration == eOptionRestorationIndex) {
+        // every dimension, by its saved option ID and its saved index
+        restoreIndices(knob, dimensionOptionIDs);
+
+        return;
+    }
 
     ///Clone first and then handle restoration of the static value
     clone(knob);
-    setSecret( knob->getIsSecret() );
-    if ( getDimension() == knob->getDimension() ) {
-        for (int i = 0; i < knob->getDimension(); ++i) {
-            setEnabled( i, knob->isEnabled(i) );
-        }
-    }
-    
+    restoreSecretAndEnabled(*knob);
+
 
     // read the default before locking _entriesMutex (it locks the values)
     const int defaultIndex = getDefaultValue(0);
@@ -1304,7 +1434,25 @@ KnobChoice::onKnobAboutToAlias(const KnobIPtr &slave)
     KnobChoice* isChoice = dynamic_cast<KnobChoice*>( slave.get() );
 
     if (isChoice) {
+        // the param of a group that an OpenFX view param is an alias of holds view indices too: its menus follow the
+        // views of the project as the view param's do (its mode is not saved with the group's user knobs, so a
+        // loaded project gets it here, when the alias is made again)
+        std::vector<std::string> optionIDs;
+        if (isChoice->getOptionRestoration() == eOptionRestorationIndex) {
+            // A loaded group param (.ntp, .py, a PyPlug, a paste) has the options that were saved with it, the views
+            // of the file: each dimension gets the view of the same name among the project's views, as the view
+            // param itself does (restoreIndices()). A param that already has the project's views keeps its values.
+            const int nDims = getDimension();
+            optionIDs.resize(nDims);
+            for (int i = 0; i < nDims; ++i) {
+                if ( !isAnimated(i) ) {
+                    optionIDs[i] = getEntryID_mt_safe( getValue(i) );
+                }
+            }
+            setOptionRestoration(eOptionRestorationIndex);
+        }
         populateChoices( isChoice->getEntries_mt_safe(), isChoice->getExplicitDisplayOrder_mt_safe() );
+        restoreOptions(optionIDs);
     }
 }
 
@@ -2351,6 +2499,13 @@ KnobParametric::setNthControlPoint(ValueChangedReasonEnum reason,
         return eStatusFailed;
     }
 
+    // The control point keeps the derivatives: it becomes free, unless it is broken. A control point with automatic
+    // derivatives (smooth...) gets the ones computed from the control points (#2009).
+    KeyFrame k;
+    if ( _curves[dimension]->getKeyFrameWithIndex(newIdx, &k) && (k.getInterpolation() != eKeyframeTypeFree) &&
+         ( k.getInterpolation() != eKeyframeTypeBroken) ) {
+        _curves[dimension]->setKeyFrameInterpolation(eKeyframeTypeFree, newIdx);
+    }
     _curves[dimension]->setKeyFrameDerivatives(leftDerivative, rightDerivative, newIdx);
     Q_EMIT curveChanged(dimension);
     evaluateValueChange(0, getCurrentTime(), ViewSpec::all(), reason);
@@ -2493,6 +2648,9 @@ KnobParametric::setDefaultCurvesFromCurves()
     for (std::size_t i = 0; i < _curves.size(); ++i) {
         _defaultCurves[i]->clone(*_curves[i]);
     }
+    // the curves were counted as changes from the (empty) defaults when they were added: a new node saved its
+    // default curves, which a Python project, which sets them again, didn't (#2017)
+    computeHasModifications();
 }
 
 bool

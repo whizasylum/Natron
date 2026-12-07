@@ -381,9 +381,13 @@ public:
     /// The record is kept until the process exits. May be called from any thread.
     void setBackgroundRenderFailed();
 
+    /// Records that the script of the -t option (or its --onload script) is missing or raised an exception: see
+    /// exitStatus(). The interpreter still starts, so that the error can be inspected.
+    void setInterpreterScriptFailed();
+
     /// The exit status of a background process whose load() succeeded: getRequestedExitCode() if
-    /// requestQuit() was called or if it is not 0, else 1 if setBackgroundRenderFailed() was called,
-    /// else 0.
+    /// requestQuit() was called or if it is not 0, else 1 if setBackgroundRenderFailed() or
+    /// setInterpreterScriptFailed() was called, else 0.
     int exitStatus() const;
 
     /// True while the interactive Python interpreter of the -t option is running
@@ -590,7 +594,9 @@ public:
 
     PyObject* getMainModule();
 
-    QStringList getAllNonOFXPluginsPaths() const;
+    // The PyPlugs search path; without withPathsAddedAfterStartup, that of the next start: without the directories
+    // that natron.appendToNatronPath() added after startup (see appendToNatronPath())
+    QStringList getAllNonOFXPluginsPaths(bool withPathsAddedAfterStartup = true) const;
 
     QString getPyPlugsGlobalPath() const;
 
@@ -981,6 +987,15 @@ bool isKeyword(const std::string& str);
  **/
 bool raiseIfNodeDeleted(const Node* node, bool nullIsDestroyed = false);
 
+/**
+ * @brief The functions of the Python API that edit the graph (create, delete, connect or rename nodes, edit their user
+ * parameters...) or the project run on the main thread only, since other threads (the renders) use the graph: this
+ * sets RuntimeError("<function> must be called from the main thread") and returns true on another thread (e.g. in a
+ * render callback). later: the function that queues the edit to the main thread instead (e.g. "Effect.destroyLater()"),
+ * named in the message, or null. The GIL must be held.
+ **/
+bool raiseIfNotMainThread(const char* function, const char* later = nullptr);
+
 bool getGroupInfos(const std::string& modulePath,
                    const std::string& pythonModule,
                    std::string* pluginID,
@@ -993,6 +1008,10 @@ bool getGroupInfos(const std::string& modulePath,
 
 // Does not work for functions with var args
 void getFunctionArguments(const std::string& pyFunc, std::string* error, std::vector<std::string>* args);
+
+// The text of a Python script file: UTF-8, whatever the locale, without the byte order mark that some editors
+// (Windows Notepad) write, which Python would refuse in the middle of a script
+QString decodeScriptFile(const QByteArray& contents);
 
 /**
  * @brief Given a fullyQualifiedName, e.g: app1.Group1.Blur1

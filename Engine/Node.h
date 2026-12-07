@@ -131,12 +131,24 @@ public:
 
 
     ///called by load() and OfxEffectInstance, do not call this!
-    void loadKnobs(const NodeSerialization & serialization, bool updateKnobGui = false);
+    // The knobs of loadedEmbeddedNode, if any, are not loaded: it is the decoder (encoder) that a Read (Write) node
+    // created from the same serialization, which loaded them before its create instance action (#2407, #2408).
+    // With overScriptValues, the node was made by the script of a PyPlug, and the serialization is the whole state that
+    // the node had when it was saved: a knob that the serialization doesn't have gets its default value, and the
+    // expressions and links that it doesn't have are removed (the alias links made by the script are kept).
+    void loadKnobs(const NodeSerialization & serialization, bool updateKnobGui = false,
+                   const NodePtr& loadedEmbeddedNode = NodePtr(), bool overScriptValues = false);
 
 
-    void loadKnob(const KnobIPtr & knob,
+    // returns whether the serialization has a value for the knob
+    bool loadKnob(const KnobIPtr & knob,
                   const NodeSerialization & serialization,
                   bool updateKnobGui = false);
+    // the same, from the knobs of a serialization of a node of the given plug-in version
+    bool loadKnob(const KnobIPtr & knob,
+                  const std::list<KnobSerializationPtr>& knobsValues,
+                  int pluginMajorVersion,
+                  int pluginMinorVersion);
 
     ///Set values for Knobs given their serialization
     void setValuesFromSerialization(const CreateNodeArgs& args);
@@ -772,6 +784,8 @@ public:
     std::string getPyPlugLabel() const;
     std::string getPyPlugDescription() const;
     void getPyPlugGrouping(std::list<std::string>* grouping) const;
+    // the grouping as the PyPlug scripts and the project files write it: "Other/My Tools"
+    std::string getPyPlugGroupingString() const;
     std::string getPyPlugIconFilePath() const;
     int getPyPlugMajorVersion() const;
 
@@ -828,6 +842,49 @@ public:
 
         static bool isRunning();
     };
+
+    /**
+     * @brief Marks the node for a deletion that the main thread does later (Effect.destroyLater(), called from a
+     * render callback or another thread): from now on, no render of the node starts (a Write node's render, a
+     * preview), until unmarkDestroyPending(). Any thread.
+     * @returns False if the node was marked already: the deletion is pending.
+     **/
+    bool markDestroyPending();
+
+    /**
+     * @brief Called on the main thread once the deletion that markDestroyPending() announced was done (or is not
+     * needed any more): the node is then deleted (destroyed, or deactivated in an undo group, which undo may revert).
+     **/
+    void unmarkDestroyPending();
+
+    /// Whether markDestroyPending() was called and the main thread has not done the deletion yet. Any thread.
+    bool isDestroyPending() const;
+
+    /**
+     * @brief While an object of this class exists, a render callback of the node (beforeRender, beforeFrameRender,
+     * afterFrameRender, afterRender) runs, on any thread: the deletion that Effect.destroyLater() queued waits until
+     * the callbacks of the node it deletes, and the callback that called it, have returned.
+     **/
+    class RenderCallbackScope
+    {
+        const NodePtr _node;
+        // Alive while the callback runs (see runningCallbackOfThread())
+        const std::shared_ptr<int> _running;
+        const RenderCallbackScope* const _previous;
+
+    public:
+        explicit RenderCallbackScope(const NodePtr& node);
+        ~RenderCallbackScope();
+        RenderCallbackScope(const RenderCallbackScope&) = delete;
+        RenderCallbackScope& operator=(const RenderCallbackScope&) = delete;
+
+        /// The innermost render callback that runs on this thread: the pointer expires when it returns (it is
+        /// expired at once if no render callback runs on this thread).
+        static std::weak_ptr<int> runningCallbackOfThread();
+    };
+
+    /// Whether a render callback of the node runs (see RenderCallbackScope). Any thread.
+    bool isRenderCallbackRunning() const;
 
 private:
 
@@ -1066,6 +1123,12 @@ public:
     void onInputsRestoredAfterProjectLoad();
 
     /**
+     * @brief The load that restored the knobs (a project, a node tree created from a serialization) has finished:
+     * the menus restored by their saved index forget their saved option (KnobChoice::forgetSavedOption()).
+     **/
+    void forgetSavedChoiceOptions();
+
+    /**
      * @brief A render thread storage on the tree of this node, at the current frame, as for an instance changed action
      * (see onInputChanged()): set while the returned object exists.
      **/
@@ -1106,11 +1169,9 @@ public:
      **/
     void replaceCustomDataInlabel(const QString & data);
 
-private:
-
+    // Writes the text of the node (its sublabel, e.g. the file of a Read) in a label that doesn't have it, as when
+    // the node is loaded
     void restoreSublabel();
-
-public:
 
     /**
      * @brief The nodes on the paths from this node up to target through the inputs (getInput(), with the group

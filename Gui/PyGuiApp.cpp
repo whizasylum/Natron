@@ -66,11 +66,12 @@ CLANG_DIAG_ON(uninitialized)
 NATRON_NAMESPACE_ENTER
 NATRON_PYTHON_NAMESPACE_ENTER
 
-// A deleted node (kept for undo) can't be selected or rendered, nor a deleted Group used (see raiseIfNodeDeleted())
+// A destroyed or deleted (kept for undo) node can't be selected or rendered, nor such a Group used (see
+// raiseIfNodeDeleted())
 static bool
 raiseIfEffectDeleted(const Effect* effect)
 {
-    return effect && raiseIfNodeDeleted( effect->getInternalNode().get() );
+    return effect && raiseIfNodeDeleted(effect->getInternalNode().get(), true);
 }
 
 static bool
@@ -400,7 +401,8 @@ void
 GuiApp::selectNode(Effect* effect,
                    bool clearPreviousSelection)
 {
-    if ( !effect || raiseIfEffectDeleted(effect) || appPTR->isBackground() ) {
+    if ( raiseIfNotMainThread("GuiApp.selectNode()") || !effect || raiseIfEffectDeleted(effect) ||
+         appPTR->isBackground() ) {
         return;
     }
     NodeCollectionPtr collection = effect->getInternalNode()->getGroup();
@@ -429,6 +431,9 @@ GuiApp::selectNode(Effect* effect,
 void
 GuiApp::setSelection(const std::list<Effect*>& nodes)
 {
+    if ( raiseIfNotMainThread("GuiApp.setSelection()") ) {
+        return;
+    }
     for (std::list<Effect*>::const_iterator it = nodes.begin(); it != nodes.end(); ++it) {
         if ( raiseIfEffectDeleted(*it) ) {
             return;
@@ -477,7 +482,7 @@ GuiApp::setSelection(const std::list<Effect*>& nodes)
 void
 GuiApp::selectAllNodes(Group* group)
 {
-    if ( raiseIfGroupDeleted(group) || appPTR->isBackground() ) {
+    if ( raiseIfNotMainThread("GuiApp.selectAllNodes()") || raiseIfGroupDeleted(group) || appPTR->isBackground() ) {
         return;
     }
     NodeGraph* graph = 0;
@@ -508,7 +513,7 @@ GuiApp::selectAllNodes(Group* group)
 void
 GuiApp::copySelectedNodes(Group* group)
 {
-    if ( raiseIfGroupDeleted(group) || appPTR->isBackground() ) {
+    if ( raiseIfNotMainThread("GuiApp.copySelectedNodes()") || raiseIfGroupDeleted(group) || appPTR->isBackground() ) {
         return;
     }
     NodeGraph* graph = 0;
@@ -538,7 +543,7 @@ GuiApp::copySelectedNodes(Group* group)
 void
 GuiApp::pasteNodes(Group* group)
 {
-    if ( raiseIfGroupDeleted(group) || appPTR->isBackground() ) {
+    if ( raiseIfNotMainThread("GuiApp.pasteNodes()") || raiseIfGroupDeleted(group) || appPTR->isBackground() ) {
         return;
     }
     NodeGraph* graph = 0;
@@ -568,7 +573,8 @@ GuiApp::pasteNodes(Group* group)
 void
 GuiApp::deselectNode(Effect* effect)
 {
-    if ( !effect || raiseIfEffectDeleted(effect) || appPTR->isBackground() ) {
+    if ( raiseIfNotMainThread("GuiApp.deselectNode()") || !effect || raiseIfEffectDeleted(effect) ||
+         appPTR->isBackground() ) {
         return;
     }
 
@@ -598,7 +604,7 @@ GuiApp::deselectNode(Effect* effect)
 void
 GuiApp::clearSelection(Group* group)
 {
-    if ( raiseIfGroupDeleted(group) || appPTR->isBackground() ) {
+    if ( raiseIfNotMainThread("GuiApp.clearSelection()") || raiseIfGroupDeleted(group) || appPTR->isBackground() ) {
         return;
     }
 
@@ -693,6 +699,21 @@ GuiApp::renderBlocking(const std::list<Effect*>& effects,
     renderInternal(true, effects, firstFrames, lastFrames, frameSteps);
 }
 
+// Whether the Viewer node of a PyViewer is active: its functions do nothing while it is deactivated (e.g. deleted and
+// kept for undo), and raise RuntimeError("The node was destroyed"), as the Effect's do, once it is freed (Effect.destroy()
+// outside an undo group).
+static bool
+isViewerActive(const NodePtr& node)
+{
+    if (!node) {
+        raiseIfNodeDeleted(nullptr, true);
+
+        return false;
+    }
+
+    return node->isActivated();
+}
+
 PyViewer::PyViewer(const NodePtr& node)
     : _node(node)
 {
@@ -711,7 +732,7 @@ PyViewer::~PyViewer()
 void
 PyViewer::seek(int frame)
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return;
     }
     _viewer->seek(frame);
@@ -720,7 +741,7 @@ PyViewer::seek(int frame)
 int
 PyViewer::getCurrentFrame()
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return 0;
     }
 
@@ -730,7 +751,7 @@ PyViewer::getCurrentFrame()
 void
 PyViewer::startForward()
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return;
     }
     _viewer->startPause(true);
@@ -739,7 +760,7 @@ PyViewer::startForward()
 void
 PyViewer::startBackward()
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return;
     }
     _viewer->startBackward(true);
@@ -748,7 +769,7 @@ PyViewer::startBackward()
 void
 PyViewer::pause()
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return;
     }
     _viewer->abortRendering();
@@ -757,7 +778,7 @@ PyViewer::pause()
 void
 PyViewer::redraw()
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return;
     }
     _viewer->redrawGLWidgets();
@@ -786,9 +807,7 @@ checkMainThread(const char* function)
 ViewerGL*
 PyViewer::getViewerGL() const
 {
-    NodePtr node = getInternalNode();
-
-    if ( !node || !node->isActivated() || !_viewer ) {
+    if ( !isViewerActive( getInternalNode() ) || !_viewer ) {
         return 0;
     }
 
@@ -899,6 +918,9 @@ PyViewer::getPixel(double x,
     ColorTuple ret = {0., 0., 0., 0.};
     ViewerGL* gl = getViewerGL();
 
+    if ( PyErr_Occurred() ) { // RuntimeError: the node was destroyed
+        return ret;
+    }
     if ( (input != 0) && (input != 1) ) {
         PyErr_SetString(PyExc_ValueError, "input must be 0 (A) or 1 (B)");
 
@@ -936,6 +958,9 @@ PyViewer::getImage(RectD* bounds,
 
     bounds->clear();
     pixels->clear();
+    if ( PyErr_Occurred() ) { // RuntimeError: the node was destroyed
+        return false;
+    }
     if ( (input != 0) && (input != 1) ) {
         PyErr_SetString(PyExc_ValueError, "input must be 0 (A) or 1 (B)");
 
@@ -956,7 +981,7 @@ PyViewer::getImage(RectD* bounds,
 void
 PyViewer::renderCurrentFrame(bool useCache)
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return;
     }
     if (useCache) {
@@ -970,7 +995,7 @@ void
 PyViewer::setFrameRange(int firstFrame,
                         int lastFrame)
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return;
     }
     _viewer->setFrameRange(firstFrame, lastFrame);
@@ -980,7 +1005,7 @@ void
 PyViewer::getFrameRange(int* firstFrame,
                         int* lastFrame) const
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return;
     }
     _viewer->getTimelineBounds(firstFrame, lastFrame);
@@ -989,7 +1014,7 @@ PyViewer::getFrameRange(int* firstFrame,
 void
 PyViewer::setPlaybackMode(PlaybackModeEnum mode)
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return;
     }
     _viewer->setPlaybackMode(mode);
@@ -998,7 +1023,7 @@ PyViewer::setPlaybackMode(PlaybackModeEnum mode)
 PlaybackModeEnum
 PyViewer::getPlaybackMode() const
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return ePlaybackModeLoop;
     }
 
@@ -1008,7 +1033,7 @@ PyViewer::getPlaybackMode() const
 ViewerCompositingOperatorEnum
 PyViewer::getCompositingOperator() const
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return eViewerCompositingOperatorNone;
     }
 
@@ -1018,7 +1043,7 @@ PyViewer::getCompositingOperator() const
 void
 PyViewer::setCompositingOperator(ViewerCompositingOperatorEnum op)
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return;
     }
     _viewer->setCompositingOperator(op);
@@ -1027,7 +1052,7 @@ PyViewer::setCompositingOperator(ViewerCompositingOperatorEnum op)
 int
 PyViewer::getAInput() const
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return -1;
     }
     int a, b;
@@ -1039,7 +1064,7 @@ PyViewer::getAInput() const
 void
 PyViewer::setAInput(int index)
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return;
     }
     EffectInstancePtr input = _viewer->getInternalNode()->getInput(index);
@@ -1052,7 +1077,7 @@ PyViewer::setAInput(int index)
 int
 PyViewer::getBInput() const
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return -1;
     }
     int a, b;
@@ -1064,7 +1089,7 @@ PyViewer::getBInput() const
 void
 PyViewer::setBInput(int index)
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return;
     }
     EffectInstancePtr input = _viewer->getInternalNode()->getInput(index);
@@ -1077,7 +1102,7 @@ PyViewer::setBInput(int index)
 void
 PyViewer::setChannels(DisplayChannelsEnum channels)
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return;
     }
     std::string c = ViewerTab::getChannelsString(channels);
@@ -1087,7 +1112,7 @@ PyViewer::setChannels(DisplayChannelsEnum channels)
 DisplayChannelsEnum
 PyViewer::getChannels() const
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return eDisplayChannelsRGB;
     }
 
@@ -1097,7 +1122,7 @@ PyViewer::getChannels() const
 void
 PyViewer::setProxyModeEnabled(bool enabled)
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return;
     }
     _viewer->setRenderScaleActivated(enabled);
@@ -1106,7 +1131,7 @@ PyViewer::setProxyModeEnabled(bool enabled)
 bool
 PyViewer::isProxyModeEnabled() const
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return false;
     }
 
@@ -1116,7 +1141,7 @@ PyViewer::isProxyModeEnabled() const
 void
 PyViewer::setProxyIndex(int index)
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return;
     }
     _viewer->setMipmapLevel(index + 1);
@@ -1125,7 +1150,7 @@ PyViewer::setProxyIndex(int index)
 int
 PyViewer::getProxyIndex() const
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return 0;
     }
 
@@ -1138,7 +1163,7 @@ PyViewer::setCurrentView(int index)
     if (index < 0) {
         return;
     }
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return;
     }
     _viewer->setCurrentView( ViewIdx(index) );
@@ -1147,7 +1172,7 @@ PyViewer::setCurrentView(int index)
 int
 PyViewer::getCurrentView() const
 {
-    if ( !getInternalNode()->isActivated() ) {
+    if ( !isViewerActive( getInternalNode() ) ) {
         return 0;
     }
 

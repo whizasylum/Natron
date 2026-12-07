@@ -42,6 +42,7 @@
 #include "Engine/KnobTypes.h"
 #include "Engine/NodeSerialization.h"
 #include "Engine/GenericSchedulerThreadWatcher.h"
+#include "Engine/GPUContextPool.h"
 
 
 NATRON_NAMESPACE_ENTER
@@ -106,7 +107,8 @@ Node::load(const CreateNodeArgs& args)
         /*
            We are creating a built-in plug-in
          */
-        _imp->effect.reset( func.second(thisShared) );
+        // destroyed on the main thread, also if its last reference drops on a render thread (#2240)
+        _imp->effect.reset( func.second(thisShared), GPUContextPool::EffectDeleter() );
         assert(_imp->effect);
         if ( PlaceholderNode* placeholder = dynamic_cast<PlaceholderNode*>( _imp->effect.get() ) ) {
             // its inputs and its knobs follow the node it stands for
@@ -145,7 +147,15 @@ Node::load(const CreateNodeArgs& args)
         if (serialization) {
 
             _imp->effect->onKnobsAboutToBeLoaded(serialization);
-            loadKnobs(*serialization);
+            // A Read (Write) node has just created its decoder (encoder) from the serialization there, if it could:
+            // the decoder loaded its knobs, and its create instance action may have changed them (#2407)
+            NodePtr loadedEmbeddedNode;
+            if ( ReadNode* isReader = dynamic_cast<ReadNode*>( _imp->effect.get() ) ) {
+                loadedEmbeddedNode = isReader->getEmbeddedReader();
+            } else if ( WriteNode* isWriter = dynamic_cast<WriteNode*>( _imp->effect.get() ) ) {
+                loadedEmbeddedNode = isWriter->getEmbeddedWriter();
+            }
+            loadKnobs(*serialization, false, loadedEmbeddedNode);
             // a PyPlug converted to a Group: Export as PyPlug proposes the ID, version, label... of the PyPlug (#1754)
             if ( !serialization->getConvertedPyPlugID().empty() ) {
                 QMutexLocker k(&_imp->pyPluginInfoMutex);
@@ -674,6 +684,7 @@ Node::Implementation::restoreUserKnobsRecursive(const std::list<KnobSerializatio
 
             knob->setIsPersistent( isRegular->isPersistent() );
             knob->setAnimationEnabled( isRegular->isAnimationEnabled() );
+            knob->dropKeyFramesIfNotAnimating();
             knob->setEvaluateOnChange( isRegular->getEvaluatesOnChange() );
             knob->setName( isRegular->getName() );
             knob->setHintToolTip( isRegular->getHintToolTip() );
@@ -947,6 +958,61 @@ Node::PythonCallbackScope::isRunning()
     return pythonCallbacksRunning > 0;
 }
 
+bool
+Node::markDestroyPending()
+{
+    return !_imp->destroyPending.exchange(true);
+}
+
+void
+Node::unmarkDestroyPending()
+{
+    assert( QThread::currentThread() == qApp->thread() );
+    _imp->destroyPending = false;
+}
+
+bool
+Node::isDestroyPending() const
+{
+    return _imp->destroyPending;
+}
+
+NATRON_NAMESPACE_ANONYMOUS_ENTER
+// The innermost RenderCallbackScope of this thread
+thread_local const Node::RenderCallbackScope* renderCallbackOfThread = nullptr;
+NATRON_NAMESPACE_ANONYMOUS_EXIT
+
+Node::RenderCallbackScope::RenderCallbackScope(const NodePtr& node)
+    : _node(node)
+    , _running( std::make_shared<int>(0) )
+    , _previous(renderCallbackOfThread)
+{
+    if (_node) {
+        ++_node->_imp->renderCallbacksRunning;
+    }
+    renderCallbackOfThread = this;
+}
+
+Node::RenderCallbackScope::~RenderCallbackScope()
+{
+    renderCallbackOfThread = _previous;
+    if (_node) {
+        --_node->_imp->renderCallbacksRunning;
+    }
+}
+
+std::weak_ptr<int>
+Node::RenderCallbackScope::runningCallbackOfThread()
+{
+    return renderCallbackOfThread ? std::weak_ptr<int>(renderCallbackOfThread->_running) : std::weak_ptr<int>();
+}
+
+bool
+Node::isRenderCallbackRunning() const
+{
+    return _imp->renderCallbacksRunning > 0;
+}
+
 void
 Node::destroyNode(bool blockingDestroy, bool autoReconnect)
 {
@@ -1038,16 +1104,20 @@ Node::isSupportedComponent(int inputNb,
 }
 
 
+// depth if the plug-in supports it, whatever the order of its supported depths; else float, short or 8 bits, the first
+// that it supports (a plug-in that listed float before 8 bits got float for an 8-bit input)
 ImageBitDepthEnum
 Node::getClosestSupportedBitDepth(ImageBitDepthEnum depth)
 {
+    if ( isSupportedBitDepth(depth) ) {
+        return depth;
+    }
+
     bool foundShort = false;
     bool foundByte = false;
 
     for (std::list<ImageBitDepthEnum>::const_iterator it = _imp->supportedDepths.begin(); it != _imp->supportedDepths.end(); ++it) {
-        if (*it == depth) {
-            return depth;
-        } else if (*it == eImageBitDepthFloat) {
+        if (*it == eImageBitDepthFloat) {
             return eImageBitDepthFloat;
         } else if (*it == eImageBitDepthShort) {
             foundShort = true;

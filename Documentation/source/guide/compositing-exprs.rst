@@ -131,7 +131,10 @@ An expression can use the parameters of:
   example ``thisGroup.mySize.get(frame)``;
 - the nodes inside the node, if the node is itself a group, for example
   ``Group1.Blur1.size.get(frame)[0]`` in an expression of a parameter of
-  ``Group1``.
+  ``Group1``;
+- any node of the project, with the ``thisApp`` variable and the path of
+  the node from the project, for example ``thisApp.Blur1.size.get(frame)[0]``
+  in an expression of a node inside a group.
 
 When you rename a node, Natron updates the expressions that refer to it.
 
@@ -163,6 +166,13 @@ These variables are defined in every expression:
     The group that contains the node. For top-level nodes, it is the
     application object (``app1``), which gives access to the top-level
     nodes.
+
+``thisApp``
+    The application object of the project (``app1`` in the first window),
+    which gives access to every node of the project by its path, for example
+    ``thisApp.Group1.Blur1``. Prefer it to ``app1.``: an expression that says
+    ``app1.`` reads the project of the first window, even when the project is
+    opened in another window.
 
 ``dimension``
     The index of the dimension being computed: 0 for x or r, 1 for y or g,
@@ -232,10 +242,10 @@ Play the animation of this parameter twice as fast::
     curve(frame * 2, dimension)
 
 Multiply the value of another parameter by the animation of this one (this is
-what **Ctrl+Shift** drag-and-drop writes, with ``thisGroup.`` instead of
-``app1.`` inside a group)::
+what **Ctrl+Shift** drag-and-drop writes onto a parameter of a node inside a
+group, with ``Blur1.`` instead of ``thisApp.Blur1.`` for a top-level node)::
 
-    app1.Blur1.size.getValue(dimension) * curve(frame,dimension)
+    thisApp.Blur1.size.getValue(dimension) * curve(frame,dimension)
 
 As explained above, use ``getValueAtTime(frame, dimension)`` instead of
 ``getValue(dimension)`` when the other parameter is animated and time may be

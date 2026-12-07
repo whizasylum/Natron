@@ -44,6 +44,7 @@
 //     choosing a preset sets "presetA", "presetB" and "presetC" in a paramEditBegin/paramEditEnd block,
 //     and sets "preset" back to 0;
 //   - "uiOnly" has kOfxParamPropEvaluateOnChange=0, "noUndo" has kOfxParamPropCanUndo=0;
+//   - "doubleStatic", "double2DStatic" and "stringStatic" have kOfxParamPropAnimates=0 (Tests/KnobNonAnimatingKeys_Test.cpp);
 //   - "double2DRanged" sets a range (kOfxParamPropMin/Max 0 to 1) but no display range, which the range resets
 //     (Tests/OfxParamRange_Test.cpp);
 //   - "intRect", "intRect2", "doubleRect" and "doubleRect2" are Natron rectangles (kNatronOfxParamPropTypeRectangle):
@@ -63,7 +64,9 @@
 //   It records the pixel aspect ratio of each input clip and image, times 1000, in render.
 // - net.natron.test.ClipGetImage: asks for a small region of Source in getRegionsOfInterest; in render,
 //   fetches that small region, then a larger one, and counts the images that don't cover the requested
-//   region (clipped to the RoD) and the calls that returned the same handle twice.
+//   region (clipped to the RoD) and the calls that returned the same handle twice. A render calls the function
+//   of NatronTestPluginSetClipGetImageRenderHook(), once, after it has fetched its images
+//   (Tests/RenderTLSLifetime_Test.cpp).
 // - net.natron.test.Sequential and net.natron.test.SequentialStatus: kOfxImageEffectInstancePropSequentialRender
 //   is 1 and 0 on their descriptors. They count the renders with kOfxImageEffectPropSequentialRenderStatus 1
 //   or 0, the renders with status 1 that are not in frame order (neither the frame of the previous render
@@ -105,6 +108,7 @@
 // "unload <id> live=<live instances>" to the file it names, for the tests that check what a Natron
 // process did before it exited (Tests/gui/run_renderer_exit_unload_test.py, #1557).
 
+#include <atomic>
 #include <chrono>
 #include <climits>
 #include <cstdio>
@@ -164,6 +168,8 @@ const OfxMessageSuiteV1* gMessageSuite = 0;
 // everything below is protected by gMutex: the host may call the actions from several threads
 std::mutex gMutex;
 std::map<std::string, int> gCounters;
+// the function of NatronTestPluginSetClipGetImageRenderHook()
+std::atomic<void (*)()> gClipGetImageRenderHook{nullptr};
 std::set<OfxImageEffectHandle> gLiveEffects;
 std::map<OfxInteractHandle, OfxImageEffectHandle> gInteractEffects;
 // net.natron.test.Params: the parameter sets of the live instances, and the reasons of the
@@ -725,6 +731,18 @@ paramsDescribeInContext(OfxImageEffectHandle effect)
         return kOfxStatFailed;
     }
     gPropSuite->propSetInt(props, kOfxParamPropCanUndo, 0, 0);
+    if (paramsDefine(paramSet, kOfxParamTypeDouble, "doubleStatic", &props) != kOfxStatOK) {
+        return kOfxStatFailed;
+    }
+    gPropSuite->propSetInt(props, kOfxParamPropAnimates, 0, 0);
+    if (paramsDefine(paramSet, kOfxParamTypeDouble2D, "double2DStatic", &props) != kOfxStatOK) {
+        return kOfxStatFailed;
+    }
+    gPropSuite->propSetInt(props, kOfxParamPropAnimates, 0, 0);
+    if (paramsDefine(paramSet, kOfxParamTypeString, "stringStatic", &props) != kOfxStatOK) {
+        return kOfxStatFailed;
+    }
+    gPropSuite->propSetInt(props, kOfxParamPropAnimates, 0, 0);
     // a range without a display range: setting the range resets the display range to it (ofxParam.h)
     if (paramsDefine(paramSet, kOfxParamTypeDouble2D, "double2DRanged", &props) != kOfxStatOK) {
         return kOfxStatFailed;
@@ -1316,6 +1334,9 @@ clipGetImagePluginMain(const char* action,
         if (large2) {
             gEffectSuite->clipReleaseImage(large2);
         }
+        if ( void (*hook)() = gClipGetImageRenderHook.exchange(nullptr) ) {
+            hook();
+        }
 
         return fillOutput(effect, inArgs, 0.f);
     }
@@ -1848,6 +1869,16 @@ NatronTestPluginGetCounter(const char* name)
 {
     return natronTestGetCounter(name);
 }
+// For the tests (Tests/OfxTestPlugin.h): hook is called by the next render of a ClipGetImage plug-in, once (nullptr:
+// none).
+OfxExport void NatronTestPluginSetClipGetImageRenderHook( void (*hook)() );
+
+OfxExport void
+NatronTestPluginSetClipGetImageRenderHook( void (*hook)() )
+{
+    gClipGetImageRenderHook = hook;
+}
+
 // For the tests (Tests/OfxTestPlugin.h): set a counter, e.g. to reset a maximum.
 OfxExport void NatronTestPluginSetCounter(const char* name, int value);
 

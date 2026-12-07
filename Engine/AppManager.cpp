@@ -55,6 +55,7 @@
 #include <cstring> // for std::memcpy
 #include <iostream>
 #include <sstream> // stringstream
+#include <utility> // std::as_const
 #include <locale>
 
 #include <QtGlobal> // for Q_OS_*
@@ -573,6 +574,15 @@ AppManager::~AppManager()
             QMutexLocker k(&_imp->_appInstancesMutex);
             appsEmpty = _imp->_appInstances.empty();
         }
+    }
+
+    // the effects left to destroy on the main thread (GPUContextPool::EffectDeleter), if the event loop did not run
+    // since (a command-line render, a quit right after an effect was released on another thread): before their plug-ins are unloaded (here,
+    // unless cleanUpAtPythonExit() unloaded them, and destroyed these effects first). They
+    // outlived their app (quitNow() above), so their destructors must not need it, its project or their node, as
+    // for any effect whose last reference drops after its node is gone.
+    // (until none is left: a nested call in a destructor's dialog may leave some, and its post would never run)
+    while ( _imp->renderingContextPool && _imp->renderingContextPool->destroyDetached() ) {
     }
 
     for (PluginsMap::iterator it = _imp->_plugins.begin(); it != _imp->_plugins.end(); ++it) {
@@ -1803,8 +1813,9 @@ AppManager::findAndRunScriptFile(const QString& path,
             QString absolutePath = path + *it;
             QFile file(absolutePath);
             if ( file.open(QIODevice::ReadOnly) ) {
-                QTextStream ts(&file);
-                QString content = ts.readAll();
+                // UTF-8, the encoding of Python 3 source files, whatever the locale (a QTextStream reads the locale
+                // encoding on Qt 5: on Windows, the ANSI code page)
+                QString content = NATRON_PYTHON_NAMESPACE::decodeScriptFile( file.readAll() );
                 // Its failure is given by its result, not by what it or other code wrote to sys.stderr (#1489)
                 std::string error, output;
                 if ( !NATRON_PYTHON_NAMESPACE::runPythonScriptFile(content.toStdString(), &error, &output) ) {
@@ -1835,7 +1846,7 @@ AppManager::findAndRunScriptFile(const QString& path,
 } // findAndRunScriptFile
 
 QStringList
-AppManager::getAllNonOFXPluginsPaths() const
+AppManager::getAllNonOFXPluginsPaths(bool withPathsAddedAfterStartup) const
 {
     QStringList templatesSearchPath;
 
@@ -1917,7 +1928,11 @@ AppManager::getAllNonOFXPluginsPaths() const
     // the first PyPlug module found wins, so that this order is their real precedence
     {
         QMutexLocker k(&_imp->sessionPyPlugsPathsMutex);
-        templatesSearchPath.append(_imp->sessionPyPlugsPaths);
+        for ( const QString& dir : std::as_const(_imp->sessionPyPlugsPaths) ) {
+            if ( withPathsAddedAfterStartup || !_imp->pyPlugsPathsAddedAfterStartup.contains(dir) ) {
+                templatesSearchPath.push_back(dir);
+            }
+        }
     }
     qDebug() << "templatesSearchPath: " << templatesSearchPath;
     
@@ -3229,6 +3244,12 @@ AppManager::setBackgroundRenderFailed()
     _imp->backgroundRenderFailed = true;
 }
 
+void
+AppManager::setInterpreterScriptFailed()
+{
+    _imp->interpreterScriptFailed = true;
+}
+
 int
 AppManager::exitStatus() const
 {
@@ -3239,8 +3260,9 @@ AppManager::exitStatus() const
         return code;
     }
 
-    // A farm manager reads the exit status: a render that failed must not report a success.
-    return _imp->backgroundRenderFailed ? 1 : 0;
+    // A farm manager reads the exit status: a render that failed must not report a success, nor a -t script that
+    // failed (#2371).
+    return (_imp->backgroundRenderFailed || _imp->interpreterScriptFailed) ? 1 : 0;
 }
 
 bool
@@ -3868,6 +3890,11 @@ AppManager::cleanUpAtPythonExit()
     // Wait for the images that the caches gave to their cleaner and deleter threads, as ~AppManager does. The caches
     // stay until ~AppManager (after the -t prompt) or exit().
     waitForCacheThreads();
+    // The effects left to destroy on the main thread (GPUContextPool::EffectDeleter: released on another thread, e.g.
+    // a node deleted during a render), which no event loop destroyed: before their plug-ins are
+    // unloaded (until none is left, as in ~AppManager)
+    while ( _imp->renderingContextPool && _imp->renderingContextPool->destroyDetached() ) {
+    }
     // Each loaded plug-in gets kOfxActionUnload, and its binary is unloaded, on the main thread, before exit().
     // The plug-ins are unloaded once: ~OfxHost won't unload them again.
     if (_imp->ofxHost) {
@@ -4017,10 +4044,13 @@ AppManager::appendToNatronPath(const std::string& path)
     bool afterStartup;
     {
         QMutexLocker k(&_imp->sessionPyPlugsPathsMutex);
+        afterStartup = _imp->pyPlugsSearched;
         if ( !_imp->sessionPyPlugsPaths.contains(dir) ) {
             _imp->sessionPyPlugsPaths.push_back(dir);
+            if (afterStartup) {
+                _imp->pyPlugsPathsAddedAfterStartup.push_back(dir);
+            }
         }
-        afterStartup = _imp->pyPlugsSearched;
     }
     if (afterStartup) {
         // e.g. from the Script Editor: a script that "installed" a path this way in Natron 2.5 now changes nothing
@@ -4899,6 +4929,23 @@ NATRON_PYTHON_NAMESPACE::isKeyword(const std::string& str)
 }
 
 bool
+NATRON_PYTHON_NAMESPACE::raiseIfNotMainThread(const char* function,
+                                               const char* later)
+{
+    if ( QThread::currentThread() == qApp->thread() ) {
+        return false;
+    }
+    if (later) {
+        PyErr_Format(PyExc_RuntimeError, "%s must be called from the main thread: call %s from a render callback or "
+                     "another thread", function, later);
+    } else {
+        PyErr_Format(PyExc_RuntimeError, "%s must be called from the main thread", function);
+    }
+
+    return true;
+}
+
+bool
 NATRON_PYTHON_NAMESPACE::raiseIfNodeDeleted(const Node* node,
                                              bool nullIsDestroyed)
 {
@@ -5258,6 +5305,18 @@ NATRON_PYTHON_NAMESPACE::getGroupInfos(const std::string& modulePath,
     return getGroupInfosInternal(modulePath, pythonModule, pluginID, pluginLabel, iconFilePath, grouping, description, isToolset, version);
 }
 
+QString
+NATRON_PYTHON_NAMESPACE::decodeScriptFile(const QByteArray& contents)
+{
+    QString ret = QString::fromUtf8(contents);
+
+    if ( ret.startsWith( QChar(0xFEFF) ) ) {
+        ret.remove(0, 1);
+    }
+
+    return ret;
+}
+
 void
 NATRON_PYTHON_NAMESPACE::getFunctionArguments(const std::string& pyFunc,
                                               std::string* error,
@@ -5275,6 +5334,11 @@ NATRON_PYTHON_NAMESPACE::getFunctionArguments(const std::string& pyFunc,
 
         return;
     }
+    // error may be null, as above
+    std::string ownError;
+    if (!error) {
+        error = &ownError;
+    }
     std::stringstream ss;
     ss << "import inspect\n";
     ss << "args_spec = inspect.getfullargspec(" << pyFunc << ")\n";
@@ -5282,7 +5346,14 @@ NATRON_PYTHON_NAMESPACE::getFunctionArguments(const std::string& pyFunc,
     // no output: what the script writes is forwarded rather than dropped
     bool ok = NATRON_PYTHON_NAMESPACE::interpretPythonScript(script, error, 0);
     if (!ok) {
-        throw std::runtime_error("NATRON_PYTHON_NAMESPACE::getFunctionArguments(): interpretPythonScript(" + script + " failed!");
+        // what is wrong: the last line of the traceback, e.g. "NameError: name 'f' is not defined", which says that
+        // the session doesn't define the function (a project's callback, defined by another script)
+        const QString lines = QString::fromUtf8( error->c_str() ).trimmed();
+        const QString what = lines.mid( lines.lastIndexOf( QLatin1Char('\n') ) + 1 ).trimmed();
+        if ( what.startsWith( QString::fromUtf8("NameError") ) ) {
+            throw std::runtime_error("the " + pyFunc + " callback is not defined");
+        }
+        throw std::runtime_error( "the " + pyFunc + " callback: " + ( what.isEmpty() ? std::string("not a function") : what.toStdString() ) );
     }
     PyObject* mainModule = NATRON_PYTHON_NAMESPACE::getMainModule();
     PyObject* args_specObj = 0;

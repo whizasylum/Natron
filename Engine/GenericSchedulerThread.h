@@ -254,6 +254,18 @@ public Q_SLOTS:
      **/
     bool abortThreadedTask(bool keepOldestRender = true);
 
+    /**
+     * @brief Drops the tasks that are queued and not started yet, also those queued while an abort is processed.
+     * Returns true if there were any.
+     **/
+    bool clearQueuedTasks();
+
+    /**
+     * @brief Returns true if a task is queued and not started yet (unlike hasTaskQueuedOrActive(), not if one is
+     * active only).
+     **/
+    bool hasQueuedTasks() const;
+
     void onWatcherTaskAbortedEmitted();
 
     void onWatcherTaskFinishedEmitted();

@@ -738,8 +738,6 @@ public:
 
     void fillZero( const RectI& roi );
 
-    void fillBoundsZero();
-
     /**
      * @brief Same as fill(const RectI&,float,float,float,float) but fills the R,G and B
      * components with the same value.
@@ -785,6 +783,7 @@ public:
      * 2) RGBA to alpha
      * 3) RGB to RGBA
      * 4) RGB to alpha
+     * 5) alpha to RGB or RGBA: an alpha-only image has no colour channel, so R, G and B are 0 (RGBA gets the alpha)
      *
      * Also this function converts to the output bit depth.
      *

@@ -129,6 +129,7 @@ public:
     std::atomic<bool> quitRequested; //< natron.quit() was called
     std::atomic<int> requestedExitCode; //< the exit code given to natron.quit()
     std::atomic<bool> backgroundRenderFailed; //< a render failed in background mode
+    bool interpreterScriptFailed; //< the script of the -t option is missing or raised an exception
     std::atomic<int> nestedEventLoops; //< see AppManager::NestedEventLoopRAII
     bool pythonInterpreterRunning; //< Py_Main() of the -t option is running
     QString _binaryPath; //< the path to the application's binary
@@ -193,6 +194,7 @@ public:
     // The directories added by natron.appendToNatronPath() (e.g. in init.py): searched for PyPlugs in this session
     // only, after the "PyPlugs search path" of the preferences (#1271)
     QStringList sessionPyPlugsPaths;
+    QStringList pyPlugsPathsAddedAfterStartup; // those of sessionPyPlugsPaths that the next start won't have
     bool pyPlugsSearched = false; // loadPythonGroups() has collected the PyPlugs (guarded by sessionPyPlugsPathsMutex)
     mutable QMutex sessionPyPlugsPathsMutex;
 

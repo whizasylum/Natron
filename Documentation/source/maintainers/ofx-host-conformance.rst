@@ -14,9 +14,12 @@ newer OFX API version. Natron advertises OFX API 1.5
    These pages describe Natron RB-2.6 at commit 01c7767d1 (2026-12-03), with
    HostSupport at commit c7ffe369. They come from an audit of Natron 7dea437a6
    and HostSupport 93c21ed7 (2026-11-19). The rows of the deviations fixed
-   after the audit were checked again at 01c7767d1. The line numbers of the
-   interacts, GPU and packaging page are those of 01c7767d1 and c7ffe369; on
-   the other pages, those of the rows not checked again are the audit's.
+   after the audit were checked again at 01c7767d1. The Natron line numbers of
+   the interacts, GPU and packaging page are those of 01c7767d1; on the other
+   pages, those of the rows not checked again are the audit's. On every page,
+   the HostSupport line numbers are those of HostSupport 2bddf052, and image
+   effects rows 6 and 8.3 and colour management row C4 describe HostSupport
+   2bddf052.
 
    Verdict counts per area, over the table rows. A row with a mixed verdict is
    counted by its first word. The image-effect page has one row without a

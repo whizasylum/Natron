@@ -49,10 +49,11 @@ fi
 cd "$TMP_PATH"
 
 # OpenColorIO-Configs setup
-# OCIO_CONFIGS_VERSION, else the version of the tag or branch being built, also when a tag is
-# built as a snapshot (release-ref.sh, #2180)
+# OCIO_CONFIGS_VERSION, else the version of the tag or release branch being built, also when a
+# tag is built as a snapshot (#2180), else that of the Natron tree checked out (a pull request
+# branch: the version of its base branch, #2345) (release-ref.sh)
 source "$CWD/release-ref.sh"
-OCIO_CONFIGS_VERSION=${OCIO_CONFIGS_VERSION:-$(natron_ocio_configs_version "${NATRON_GIT_BRANCH:-}")}
+OCIO_CONFIGS_VERSION=${OCIO_CONFIGS_VERSION:-$(natron_ocio_configs_version "${NATRON_GIT_BRANCH:-}" "$TMP_PATH/Natron")}
 echo "OpenColorIO-Configs: Natron-v$OCIO_CONFIGS_VERSION (NATRON_GIT_BRANCH=${NATRON_GIT_BRANCH:-})"
 
 OCIO_CONFIGS_URL=https://github.com/NatronGitHub/OpenColorIO-Configs/archive/Natron-v${OCIO_CONFIGS_VERSION}.tar.gz
@@ -335,11 +336,8 @@ if [ "$PKGOS" = "Linux" ]; then
         # the time limit (the x86_64 build runs it under valgrind)
         run_with_backtrace 1800 env LD_LIBRARY_PATH="$SDK_HOME/lib:$FFMPEG_PATH/lib:$LIBRAW_PATH/lib:$QTDIR/lib" "${TEST_BINARY_TO_RUN}"
     else
-        # DeepGraphRender.VeryDeepChain (a 5000-node graph) takes 7 minutes without valgrind and
-        # more than the whole 30-minute limit with it; NodeGroup.DeactivateGroupInputDoesNotDeadlockWithRenderThread
-        # (2000 deactivate/activate cycles against a render thread) took from 48 to 743 s in the x86_64 package job
-        # with it, depending on how valgrind schedules the threads. Both run in CI (ci.yml), without valgrind
-        run_with_backtrace 1800 env GTEST_FILTER=-DeepGraphRender.VeryDeepChain:NodeGroup.DeactivateGroupInputDoesNotDeadlockWithRenderThread LD_LIBRARY_PATH="$SDK_HOME/lib:$FFMPEG_PATH/lib:$LIBRAW_PATH/lib:$QTDIR/lib" valgrind --tool=memcheck --suppressions="$INC_PATH/natron/valgrind-python${PYV}.supp" "${TEST_BINARY_TO_RUN}"
+        # without the tests that are too slow under valgrind (NATRON_VALGRIND_GTEST_FILTER, common.sh)
+        run_with_backtrace 1800 env GTEST_FILTER="$NATRON_VALGRIND_GTEST_FILTER" LD_LIBRARY_PATH="$SDK_HOME/lib:$FFMPEG_PATH/lib:$LIBRAW_PATH/lib:$QTDIR/lib" valgrind --tool=memcheck --suppressions="$INC_PATH/natron/valgrind-python${PYV}.supp" "${TEST_BINARY_TO_RUN}"
     fi
     rm -f lib || true
     # ITS NOT POSSIBLE TO RUN THE WIN TESTS HERE, DO IT IN THE INSTALLER SCRIPT
@@ -362,9 +360,6 @@ elif [ "$PKGOS" = "Windows" ]; then
     # PATH, and Tests.exe is not next to the DLLs: PYTHONLEGACYWINDOWSDLLLOADING=1 (an MSYS2
     # Python extension) restores the PATH search, as in ci.yml (#1147)
     env PYTHONHOME="$SDK_HOME" PYTHONLEGACYWINDOWSDLLLOADING=1 PATH="$FFMPEG_PATH/bin:$LIBRAW_PATH/bin:$QTDIR/bin:$SDK_HOME/osmesa/lib:$SDK_HOME/bin:${PATH:-}" $TIMEOUT -s KILL 1800 "${TEST_BINARY_TO_RUN}" || testfail=1
-    if [ $testfail != 0 ]; then
-        echo "*** WARNING: Natron tests FAILED"
-    fi
     # sometimes Tests.exe just hangs. Try taskkill first, then tskill if it fails because of a message like:
     # $ taskkill -f -im Tests.exe -t
     # ERROR: The process with PID 3260 (child process of PID 3816) could not be terminated.
@@ -374,6 +369,11 @@ elif [ "$PKGOS" = "Windows" ]; then
     for p in "${processes[@]}"; do
         tskill "$p" || true
     done
+    # a failed test fails the build, as on Linux (#2431)
+    if [ $testfail != 0 ]; then
+        echo "*** Error: Natron tests FAILED"
+        exit 1
+    fi
 
 elif [ "$PKGOS" = "OSX" ]; then
     rm -rf  "$HOME/Library/Caches/INRIA/Natron"* &> /dev/null || true

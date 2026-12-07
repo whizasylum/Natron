@@ -31,6 +31,7 @@ set(Tests_SOURCES
     DocumentationServer_Test.cpp
     ExpressionDepsRenderArgs_Test.cpp
     ExpressionSetError_Test.cpp
+    ExpressionThisApp_Test.cpp
     ExprUtils_Test.cpp
     FailedRoDRender_Test.cpp
     FileSystemModel_Test.cpp
@@ -44,6 +45,7 @@ set(Tests_SOURCES
     KnobExpressionCache_Test.cpp
     KnobInvalidExpression_Test.cpp
     KnobLockOrder_Test.cpp
+    KnobNonAnimatingKeys_Test.cpp
     KnobFile_Test.cpp
     KnobHolderCreateKnob_Test.cpp
     KnobHolderPanel_Test.cpp
@@ -59,6 +61,7 @@ set(Tests_SOURCES
     MultiInputLinks_Test.cpp
     NaNGuards_FastMath.cpp
     NaNGuards_Test.cpp
+    NatronPath_Test.cpp
     NodeCreatedCallback_Test.cpp
     NodeGroup_Test.cpp
     NodeInputs_Test.cpp
@@ -70,11 +73,15 @@ set(Tests_SOURCES
     OfxBundlePyPlugs_Test.cpp
     OfxBytesParam_Test.cpp
     OfxChoiceOrder_Test.cpp
+    OfxChoiceRestore_Test.cpp
     OfxContexts_Test.cpp
     OfxCPURenderSupport_Test.cpp
+    OfxClipComponents_Test.cpp
     OfxClipComponentsView_Test.cpp
     OfxClipDepth_Test.cpp
     OfxClipGetImage_Test.cpp
+    OfxClipRoDView_Test.cpp
+    OfxClipTLS_Test.cpp
     OfxCustomParamInterp_Test.cpp
     OfxDrawSuite_Test.cpp
     OfxHostOverlayHandle_Test.cpp
@@ -82,6 +89,7 @@ set(Tests_SOURCES
     OfxImageMemory_Test.cpp
     OfxInstanceChanged_Test.cpp
     OfxInstanceChangedGIL_Test.cpp
+    OfxInstanceChangedLock_Test.cpp
     OfxInstanceEdit_Test.cpp
     OfxMultiThreadSuite_Test.cpp
     OfxMultiplePAR_Test.cpp
@@ -100,6 +108,7 @@ set(Tests_SOURCES
     OfxPluginScan_Test.cpp
     OfxProjectLoad_Test.cpp
     OfxQuestion_Test.cpp
+    OfxRegionsOfInterest_Test.cpp
     OfxRenderClone_Test.cpp
     OfxRenderLock_Test.cpp
     OfxSequenceRenderArgs_Test.cpp
@@ -108,6 +117,7 @@ set(Tests_SOURCES
     OfxSuiteStatus_Test.cpp
     OfxSyncPrivateData_Test.cpp
     OfxTestPlugin_Test.cpp
+    OfxViewParams_Test.cpp
     OpenGLRender_Test.cpp
     OpenGLRenderFailed_Test.cpp
     OpenGLRenderers_Test.cpp
@@ -139,12 +149,14 @@ set(Tests_SOURCES
     RenderThreadSafety_Test.cpp
     RenderThreads_Test.cpp
     RotoPaint_Test.cpp
+    RotoPaintStrokeRender_Test.cpp
     RotoRender_Test.cpp
     SequentialRender_Test.cpp
     Settings_Test.cpp
     ShadertoyOSMesa_Test.cpp
     ShuffleAutoConnect_Test.cpp
     StrUtilsFormat_Test.cpp
+    Timer_Test.cpp
     LibMVTrackRegion_Test.cpp
     Tracker_Test.cpp
     TrackerHeadless_Test.cpp
@@ -232,6 +244,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         FAIL_REGULAR_EXPRESSION "\\[  SKIPPED \\]"
         ENVIRONMENT "NATRON_OPENGL_ALLOW_SOFTWARE_RENDERER=1;NATRON_TESTS_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/tests-cache-opengl-software")
 endif()
+# The effects deferred to the main thread are destroyed before the plug-ins are unloaded at Python exit (#2133): the
+# test unloads the plug-ins, so it runs alone (in Tests, it only prints a note).
+add_test(NAME TestsOpenGLAtExit COMMAND Tests "--gtest_filter=OpenGLRenderAtExit.*")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_natron_tests_at_exit_env "NATRON_TESTS_UNLOAD_PLUGINS=1;NATRON_OPENGL_ALLOW_SOFTWARE_RENDERER=1;NATRON_TESTS_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/tests-cache-opengl-software")
+else()
+    set(_natron_tests_at_exit_env "NATRON_TESTS_UNLOAD_PLUGINS=1;NATRON_TESTS_CACHE_DIR=${NATRON_TESTS_CACHE_DIR}")
+endif()
+set_tests_properties(TestsOpenGLAtExit PROPERTIES FIXTURES_REQUIRED OfxPluginCache TIMEOUT 300
+    ENVIRONMENT "${_natron_tests_at_exit_env}")
 # A copy of that cache, made unreadable: Natron discards it, scans all the plug-ins again and rewrites it
 # (see OfxCacheCorrupt.cmake).
 add_test(NAME TestsOfxCacheCorrupt COMMAND ${CMAKE_COMMAND}
@@ -255,6 +277,27 @@ set_tests_properties(TestsUninitializedUpscale PROPERTIES TIMEOUT 600
     FAIL_REGULAR_EXPRESSION "Running 0 tests"
     SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]"
     ENVIRONMENT "MallocScribble=1;MALLOC_PERTURB_=165;NATRON_TESTS_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/tests-cache-uninitialized-upscale")
+
+# ProjectFileFormat.LargeProject loads a real project, whose state must not leak into the tests that run after it in
+# the same process: its timeline frame made MissingPlugins.PlaceholderKeepsParametersLinksAndExpressions fail. Which
+# runs first in Tests depends on the link order, so this runs both twice in one process (--gtest_repeat=2): X Y X Y,
+# so MissingPlugins runs after LargeProject whatever the order.
+# Like LargeProject, it runs only if NATRON_TEST_LARGE_PROJECT is set (the weekly and manual CI runs), and shows as not
+# run otherwise. Its own caches, as TestsUninitializedUpscale.
+add_test(NAME TestsLargeProjectIsolation COMMAND Tests "--gtest_filter=ProjectFileFormat.LargeProject:MissingPlugins.*"
+    --gtest_repeat=2)
+set_tests_properties(TestsLargeProjectIsolation PROPERTIES TIMEOUT 600
+    FAIL_REGULAR_EXPRESSION "Running 0 tests"
+    SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\] ProjectFileFormat.LargeProject"
+    ENVIRONMENT "NATRON_TESTS_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/tests-cache-large-project-isolation")
+
+# natron.appendToNatronPath() after startup (NatronPath.*): the directory can't be removed from the session's search
+# path, which the tests that run after it in the same process check, so it runs alone, and only here
+# (NATRON_TESTS_SESSION_PATH). Its own caches, as TestsUninitializedUpscale.
+add_test(NAME TestsNatronPath COMMAND Tests "--gtest_filter=NatronPath.*")
+set_tests_properties(TestsNatronPath PROPERTIES TIMEOUT 300
+    FAIL_REGULAR_EXPRESSION "Running 0 tests"
+    ENVIRONMENT "NATRON_TESTS_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/tests-cache-natron-path;NATRON_TESTS_SESSION_PATH=1")
 
 # The tests of operations that must stay fast (#2215), on graphs of two sizes (NatronTest::growsLinearly() in
 # TestUtils.h): most of them count (calls, render args set up, RoD requests, names read), which a slow runner can't
@@ -387,6 +430,12 @@ if(Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gui/run_renderer_exit_unload_test.py
                 $<TARGET_FILE:NatronRenderer> "${NATRON_TESTS_OFX_PLUGIN_DIR}")
     set_tests_properties(RendererExitUnloadTest PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 660)
+    # a node deleted during an app.render() of NatronRenderer, whose effect is released on a render thread, is destroyed
+    # before the plug-ins are unloaded, and NatronRenderer exits normally (#2240)
+    add_test(NAME RendererDeleteDuringRenderTest
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gui/run_renderer_delete_during_render_test.py
+                $<TARGET_FILE:NatronRenderer> "${NATRON_TESTS_OFX_PLUGIN_DIR}")
+    set_tests_properties(RendererDeleteDuringRenderTest PROPERTIES TIMEOUT 300)
     # --cache-dir: the cache version of the folder is in the folder (written, compared, the caches restored or
     # cleared), never in the preferences (#2276)
     add_test(NAME RendererCacheDirTest
@@ -452,13 +501,16 @@ if(Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gui/run_project_python_test.py $<TARGET_FILE:NatronRenderer>)
     set_tests_properties(ProjectPythonTest PROPERTIES TIMEOUT 400)
     # a project saved as Python keeps everything the .ntp keeps: .ntp -> .py -> .ntp, on the built-in projects (#2001;
-    # all of Natron-Tests: .github/workflows/project_python_roundtrip.yml)
+    # all of Natron-Tests: .github/workflows/project_python_roundtrip.yml), with the test plug-ins (the view params of
+    # Tests/data/ViewParams-2.5.ntp)
     add_test(NAME NtpPythonRoundTripTest
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gui/run_ntp_python_roundtrip_test.py $<TARGET_FILE:NatronRenderer>)
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gui/run_ntp_python_roundtrip_test.py $<TARGET_FILE:NatronRenderer>
+                --ofx-path "${NATRON_TESTS_OFX_PLUGIN_DIR}")
     set_tests_properties(NtpPythonRoundTripTest PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 if(Python3_Interpreter_FOUND)
-    # NatronRenderer -t exits at the end of a stdin that is not a console (the null device, a pipe)
+    # NatronRenderer -t exits at the end of a stdin that is not a console (the null device, a pipe), with status 1
+    # when its script raises an exception or doesn't exist
     add_test(NAME InterpreterStdinEofTest
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gui/run_interpreter_stdin_eof_test.py $<TARGET_FILE:NatronRenderer>)
     set_tests_properties(InterpreterStdinEofTest PROPERTIES TIMEOUT 300)
@@ -556,13 +608,24 @@ foreach(_natron_headless_test ${NatronHeadlessTests_SCRIPTS})
     get_filename_component(_natron_headless_test_name "${_natron_headless_test}" NAME_WE)
     string(REGEX REPLACE "^headless_" "" _natron_headless_test_name "${_natron_headless_test_name}")
     set(_natron_headless_test_target "headless.${_natron_headless_test_name}")
-    add_test(NAME ${_natron_headless_test_target} COMMAND NatronRenderer --no-settings
+    set(_natron_headless_test_args)
+    set(_natron_headless_test_env)
+    if(_natron_headless_test_name STREQUAL "roto_without_misc")
+        # no OpenFX plug-in at all, so that it runs where openfx-misc is installed (NATRON_TEST_EXPECT_NO_OFX: an
+        # openfx-misc plug-in found anyway fails the test instead of skipping it)
+        set(_natron_headless_test_args --setting useStdOFXPluginsLocation=False --setting useBundledPlugins=False)
+        set(_natron_headless_test_env "OFX_PLUGIN_PATH=" "NATRON_TEST_EXPECT_NO_OFX=1")
+    endif()
+    add_test(NAME ${_natron_headless_test_target} COMMAND NatronRenderer --no-settings ${_natron_headless_test_args}
         --cache-dir "${CMAKE_CURRENT_BINARY_DIR}/headless-tests-cache/${_natron_headless_test_name}"
         -t "${_natron_headless_test}")
     set_tests_properties(${_natron_headless_test_target} PROPERTIES
         LABELS headless
         SKIP_RETURN_CODE 77
         TIMEOUT 120)
+    if(_natron_headless_test_env)
+        set_property(TEST ${_natron_headless_test_target} APPEND PROPERTY ENVIRONMENT ${_natron_headless_test_env})
+    endif()
 endforeach()
 # thousands of nodes; several renders
 set_tests_properties(headless.node_naming headless.layer_passthrough headless.writer_pass_through
@@ -571,7 +634,8 @@ set_tests_properties(headless.node_naming headless.layer_passthrough headless.wr
 # timed (the last quarter of the chain against the first one): run alone, as TestsPerf
 set_tests_properties(headless.node_creation_linear PROPERTIES RUN_SERIAL TRUE LABELS "headless;perf")
 # the PyPlugs of the tests
-set_property(TEST headless.pyplug_rebound_app headless.unsaved_project_path APPEND PROPERTY ENVIRONMENT
+set_property(TEST headless.pyplug_rebound_app headless.unsaved_project_path headless.roto_pyplug_2_5 headless.pyplug_inner_values
+    APPEND PROPERTY ENVIRONMENT
     "NATRON_PLUGIN_PATH=${CMAKE_CURRENT_SOURCE_DIR}/data/pyplugs;PYTHONDONTWRITEBYTECODE=1")
 # an init.py that adds a directory of PyPlugs with natron.appendToNatronPath() (#1271)
 set_property(TEST headless.append_natron_path APPEND PROPERTY ENVIRONMENT

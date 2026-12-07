@@ -16,7 +16,7 @@ Functions
 ^^^^^^^^^
 
 - def :meth:`copy<NatronEngine.Param.copy>` (param[, dimension=-1])
-- def :meth:`curve<NatronEngine.Param.curve>` (time[, dimension=-1])
+- def :meth:`curve<NatronEngine.Param.curve>` (time[, dimension=0])
 - def :meth:`getAddNewLine<NatronEngine.Param.getAddNewLine>` ()
 - def :meth:`getCanAnimate<NatronEngine.Param.getCanAnimate>` ()
 - def :meth:`getEvaluateOnChange<NatronEngine.Param.getEvaluateOnChange>` ()
@@ -89,7 +89,10 @@ With a *dimension* that the parameter doesn't have, these functions do nothing, 
 return a value return 0, False, or -1 for :func:`getKeyIndex()<NatronEngine.AnimatedParam.getKeyIndex>`,
 as :func:`getValue()<NatronEngine.IntParam.getValue>` and :func:`setValue()<NatronEngine.IntParam.setValue>`
 do. Up to Natron 2.5, some of them crashed Natron (the keyframe functions of
-:doc:`AnimatedParam`, and *setDefaultValue()* and *restoreDefaultValue()*).
+:doc:`AnimatedParam`, *setDefaultValue()*, *restoreDefaultValue()*, *getIsEnabled()*, *setEnabled()*,
+*curve()*, *unslave()*, *copy()*, *getExpression()*, the minimum and maximum functions of :doc:`IntParam`,
+:doc:`DoubleParam` and :doc:`ColorParam`, and the functions of :doc:`ParametricParam`, whose dimension is
+a curve index).
 
 A Param object can outlive its parameter: the parameter is deleted with its node
 (:func:`Effect.destroy()<NatronEngine.Effect.destroy>`), or by
@@ -226,7 +229,7 @@ be copied.
 This function returns **True** upon success and **False** otherwise.
 
 
-.. method:: Param.curve(time [, dimension=-1])
+.. method:: Param.curve(time [, dimension=0])
 
     :param time: :class:`float`
     :param dimension: :class:`int`
@@ -579,6 +582,9 @@ drop-down menu will be updated whenever the *otherParam* menu is updated.
 This is used generally to make user parameters on groups with the "Pick" option of the
 "Manage User Parameters" dialog.
 
+Raises ``ValueError`` if *otherParam* is in the project of another application instance, or
+if one of the two parameters is a preference and the other one is not.
+
 
 .. method:: Param.slaveTo(otherParam, thisDimension, otherDimension)
 
@@ -594,6 +600,10 @@ They need to be both of the same *type* but may vary in dimension, as long as
 
 This parameter *thisDimension* will be controlled entirely by the *otherDimension* of
 *otherParam* until a call to :func:`unslave(thisDimension)<NatronEngine.Param.unslave>` is made
+
+Raises ``ValueError`` if *otherParam* is in the project of another application instance, or
+if one of the two parameters is a preference and the other one is not: a link only joins
+parameters of the same project.
 
 .. method:: Param.unslave(dimension)
 

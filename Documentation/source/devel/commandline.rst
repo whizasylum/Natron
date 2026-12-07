@@ -377,8 +377,12 @@ A script can also call ``sys.exit(status)`` to exit with its own status.
 Up to Natron 2.5, a Python error in these scripts did not set status 1, and the Write nodes
 were still rendered.
 
-In interpreter mode (:option:`-t`), a Python error in the script is printed, and the
-interpreter still starts, so that the error can be inspected.
+In interpreter mode (:option:`-t`), a Python error in the script or in the :option:`--onload` script,
+or a script that doesn't exist, is printed, and the interpreter still starts, so that the error can be
+inspected. NatronRenderer then exits with status 1, unless ``natron.quit(status)`` is called, or the
+commands read at the prompt fail with another status. Up to Natron 2.5, it exited with status 0.
+An :option:`--onload` script that doesn't exist is an error of the command line: NatronRenderer exits
+with status 1 at once, without starting the interpreter.
 
 NatronRenderer also exits with status 1 when the render of a Write node fails, for example
 when the output file can't be written, or when a movie writer can't open its file or rejects
@@ -392,9 +396,11 @@ renders that a script starts with :func:`app.render()<NatronEngine.App.render>`:
 - In a script, ``natron.quit(status)`` and ``sys.exit(status)`` take precedence: the script
   chooses the status, also 0, and the renders that they stop are not failures.
 - A render that is stopped while a frame is being rendered may count as failed, for example
-  when a render callback calls :func:`app.closeProject()<NatronEngine.App.closeProject>` or
-  :func:`app.resetProject()<NatronEngine.App.resetProject>`, or when a render run in a
-  separate process is cancelled from the GUI.
+  when a render run in a separate process is cancelled from the GUI. A render callback can't close
+  the project: it runs on a render thread, where
+  :func:`app.closeProject()<NatronEngine.App.closeProject>` and
+  :func:`app.resetProject()<NatronEngine.App.resetProject>` raise :class:`RuntimeError`, which
+  fails the render as any exception in a render callback does.
 - A render also fails when a node upstream reports an error, for example a Read node whose
   file doesn't exist, with "On missing frame: Error" (the default). With "On missing frame:
   Black", the missing frames are rendered black and the render succeeds.
@@ -529,7 +535,7 @@ without rendering anything::
 
     NatronRenderer -t -c "import natron_convert_project as c; c.convert_and_quit('/path/to/in.ntp', '/path/to/out.ntp', 'text')"
 
-``convert_and_quit(src, dst=None, to="text", discard_gui=False)`` saves ``src`` in the format
+``convert_and_quit(src, dst=None, to="text")`` saves ``src`` in the format
 ``to`` (``"text"``, ``"binary"`` or ``"python"``) as ``dst``, then quits. ``dst`` must have the
 extension of the format (``.ntp`` for text and binary, ``.py`` for Python): a mismatch is
 refused. Without ``dst``, the project is saved as ``src`` with that extension: ``src`` itself if
@@ -542,11 +548,8 @@ arguments, raises an exception instead, and doesn't quit; end the script with
 converted if it loads with errors (see :meth:`App.projectLoadedWithErrors<NatronEngine.App.projectLoadedWithErrors>`).
 NatronRenderer keeps the GUI data of the project (see
 :meth:`App.projectFileHasGuiData<NatronEngine.App.projectFileHasGuiData>`) that the destination
-format can hold (the Python format has no viewer settings or window layout). A *.ntp* project
-converted to Python keeps its Viewer nodes, but NatronRenderer doesn't create the Viewers of a
-Python project: a Python project with Viewers is not converted, unless ``discard_gui=True``;
-convert those projects with *Save Project As..* in Natron. The module finds the Viewers in the
-project file, by their plug-in ID.
+format can hold (the Python format has no viewer settings or window layout), and the Viewer
+nodes, with their positions and inputs.
 
 The Python format doesn't save everything (see the limitations in :ref:`pythonProjects`). A
 Python project is converted by running it, which builds the project, then saving that project:

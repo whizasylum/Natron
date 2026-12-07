@@ -87,7 +87,6 @@
 #include "Engine/OneViewNode.h"
 #include "Engine/OpenGLViewerI.h"
 #include "Engine/Plugin.h"
-#include "Engine/ProjectSerialization.h"
 #include "Engine/PrecompNode.h"
 #include "Engine/Project.h"
 #include "Engine/ReadNode.h"
@@ -234,7 +233,7 @@ Node::createRotoContextConditionnally()
         // RotoDrawableItem::createNodes()): without them, no shape can be created. Fail here, as the Tracker
         // node does without its internal nodes, so that createNode() returns null (#1828). After the context
         // is created: the destruction of a Roto or RotoPaint node needs it.
-        const char* const requiredIDs[] = { PLUGINID_OFX_ROTO, PLUGINID_OFX_MERGE };
+        const char* const requiredIDs[] = { PLUGINID_OFX_ROTO, PLUGINID_OFX_MERGE, PLUGINID_OFX_CONSTANT };
         for (const char* id : requiredIDs) {
             try {
                 Plugin* plugin = appPTR->getPluginBinary(QString::fromUtf8(id), -1, -1, false);
@@ -1149,7 +1148,9 @@ Node::computeHashAfterInputChange()
 
 void
 Node::loadKnobs(const NodeSerialization & serialization,
-                bool updateKnobGui)
+                bool updateKnobGui,
+                const NodePtr& loadedEmbeddedNode,
+                bool overScriptValues)
 {
     ///Only called from the main thread
     assert( QThread::currentThread() == qApp->thread() );
@@ -1164,10 +1165,44 @@ Node::loadKnobs(const NodeSerialization & serialization,
         _imp->createdComponents = serialization.getUserCreatedComponents();
     }
 
+    // The knobs of the decoder (encoder) of a Read (Write) node are knobs of the node too
+    // (OfxImageEffectInstance::newParam()). The decoder loaded them before its create instance action, where the
+    // plug-in may change their values and their hidden and enabled states, which OpenFX allows (e.g. to update a value
+    // saved by an older version, or to hide a parameter for the file): loading them again would undo these changes,
+    // and the plug-in would not know (#2407, #2408).
+    std::unordered_set<const KnobI*> loadedKnobs;
+    if (loadedEmbeddedNode) {
+        for (const KnobIPtr& knob : loadedEmbeddedNode->getKnobs()) {
+            loadedKnobs.insert( knob.get() );
+        }
+    }
     const std::vector<KnobIPtr> & nodeKnobs = getKnobs();
     ///for all knobs of the node
     for (U32 j = 0; j < nodeKnobs.size(); ++j) {
-        loadKnob(nodeKnobs[j], serialization, updateKnobGui);
+        const KnobIPtr& knob = nodeKnobs[j];
+        if ( loadedKnobs.count( knob.get() ) ) {
+            continue;
+        }
+        // The knobs that NodeSerialization saves (the user knobs are restored by restoreUserKnobs())
+        const bool savable = overScriptValues && !knob->isUserKnob() && !dynamic_cast<KnobGroup*>( knob.get() ) &&
+                             !dynamic_cast<KnobPage*>( knob.get() );
+        if ( savable && !knob->getAliasMaster() ) {
+            // the saved expressions and links are restored once all the nodes exist (storeKnobsLinks())
+            for (int d = 0; d < knob->getDimension(); ++d) {
+                if ( knob->isSlave(d) ) {
+                    knob->unSlave(d, false);
+                }
+                if ( !knob->getExpression(d).empty() ) {
+                    knob->clearExpression(d, true);
+                }
+            }
+        }
+        if ( !loadKnob(knob, serialization, updateKnobGui) && savable && knob->getIsPersistent() ) {
+            // not saved: it had its default value, with no expression and no link (NodeSerialization)
+            for (int d = 0; d < knob->getDimension(); ++d) {
+                knob->resetToDefaultValue(d);
+            }
+        }
     }
     ///now restore the roto context if the node has a roto context
     if (serialization.hasRotoContext() && _imp->rotoContext) {
@@ -1224,36 +1259,23 @@ Node::restoreSublabel()
     }
 }
 
-void
+bool
 Node::loadKnob(const KnobIPtr & knob,
                const NodeSerialization & serialization,
                bool /*updateKnobGui*/)
 {
+    return loadKnob( knob, serialization.getKnobsValues(), serialization.getPluginMajorVersion(), serialization.getPluginMinorVersion() );
+}
 
-    const NodeSerialization::KnobValues& knobsValues = serialization.getKnobsValues();
+bool
+Node::loadKnob(const KnobIPtr & knob,
+               const std::list<KnobSerializationPtr>& knobsValues,
+               int pluginMajorVersion,
+               int pluginMinorVersion)
+{
 
     ///try to find a serialized value for this knob
     const ProjectBeingLoadedInfo projectInfos = getApp()->getProjectBeingLoadedInfo();
-
-    std::string pluginID = getPluginID();
-
-    {
-        // Use the plug-in ID of the encoder/decoder for reader and writer
-        ReadNode* isReadNode = dynamic_cast<ReadNode*>( getEffectInstance().get() );
-        WriteNode* isWriteNode = dynamic_cast<WriteNode*>( getEffectInstance().get() );
-        if (isReadNode) {
-            NodePtr p = isReadNode->getEmbeddedReader();
-            if (p) {
-                pluginID = p->getPluginID();
-            }
-        } else if (isWriteNode) {
-            NodePtr p = isWriteNode->getEmbeddedWriter();
-            if (p) {
-                pluginID = p->getPluginID();
-            }
-        }
-    }
-
 
     KnobChoice* isChoice = dynamic_cast<KnobChoice*>( knob.get() );
     if (isChoice) {
@@ -1304,8 +1326,13 @@ Node::loadKnob(const KnobIPtr & knob,
         //if ( knob->getIsPersistent() ) {
         KnobIPtr serializedKnob = (*it)->getKnob();
 
+        // A view param (an OpenFX view chooser or view pair) saved as an Int param of the same name, its fallback
+        // on hosts without view params (e.g. Natron 2.5): the saved value is the view index
+        const bool intIntoViewParam = isChoice && (isChoice->getOptionRestoration() == KnobChoice::eOptionRestorationIndex) &&
+                                      dynamic_cast<KnobInt*>( serializedKnob.get() ) && ( serializedKnob->getDimension() == knob->getDimension() );
+
         // A knob might change its type between versions, do not load it
-        if ( knob->typeName() != serializedKnob->typeName() ) {
+        if ( ( knob->typeName() != serializedKnob->typeName() ) && !intIntoViewParam ) {
             continue;
         }
 
@@ -1321,7 +1348,9 @@ Node::loadKnob(const KnobIPtr & knob,
             knob->cloneDefaultValues( serializedKnob.get() );
         }
 
-        if (isChoice) {
+        if (intIntoViewParam) {
+            isChoice->restoreIndices( serializedKnob.get() );
+        } else if (isChoice) {
             const TypeExtraData* extraData = (*it)->getExtraData();
             const ChoiceExtraData* choiceData = dynamic_cast<const ChoiceExtraData*>(extraData);
             assert(choiceData);
@@ -1334,10 +1363,10 @@ Node::loadKnob(const KnobIPtr & knob,
                     int id = isChoice->choiceRestorationId(choiceSerialized, optionID);
                     if (id < 0) {
                         // no luck, try the filters
-                        filterKnobChoiceOptionCompat(getPluginID(), serialization.getPluginMajorVersion(), serialization.getPluginMinorVersion(), projectInfos.vMajor, projectInfos.vMinor, projectInfos.vRev, serializedName, &optionID);
+                        filterKnobChoiceOptionCompat(getPluginID(), pluginMajorVersion, pluginMinorVersion, projectInfos.vMajor, projectInfos.vMinor, projectInfos.vRev, serializedName, &optionID);
                         id = isChoice->choiceRestorationId(choiceSerialized, optionID);
                     }
-                    isChoice->choiceRestoration(choiceSerialized, optionID, id);
+                    isChoice->choiceRestoration(choiceSerialized, optionID, id, choiceData->_dimensionChoiceStrings);
                     //if (id >= 0) {
                     //    choiceData->_choiceString = isChoice->getEntry(id).id;
                     //}
@@ -1361,13 +1390,10 @@ Node::loadKnob(const KnobIPtr & knob,
             } else {
                 knob->cloneAndUpdateGui( serializedKnob.get() );
             }
-            knob->setSecret( serializedKnob->getIsSecret() );
-            if ( knob->getDimension() == serializedKnob->getDimension() ) {
-                for (int i = 0; i < knob->getDimension(); ++i) {
-                    knob->setEnabled( i, serializedKnob->isEnabled(i) );
-                }
-            }
+            knob->restoreSecretAndEnabled(*serializedKnob);
         }
+        // after choiceRestoration() too, which also clones the curves
+        knob->dropKeyFramesIfNotAnimating();
 
         if (keepSecret) {
             knob->setSecret(wasSecret);
@@ -1390,10 +1416,13 @@ Node::loadKnob(const KnobIPtr & knob,
             KnobIPtr serializedKnob = (*it)->getKnob();
             if ( ( (*it)->getName() == replacedBoolean ) && serializedKnob && ( serializedKnob->typeName() == KnobBool::typeNameStatic() ) ) {
                 loadChoiceFromReplacedBoolean(*isChoice, *serializedKnob);
+                loaded = true;
                 break;
             }
         }
     }
+
+    return loaded;
 } // Node::loadKnob
 
 
@@ -2815,6 +2844,10 @@ Node::handleFormatKnob(KnobI* knob)
     par->blockValueChanges();
     par->setValue( f.getPixelAspectRatio() );
     par->unblockValueChanges();
+    // a blocked change doesn't update whether the values differ from the defaults, which tells whether a project
+    // saves them: the size set from the format was not saved, in an .ntp nor in a Python project (#2017)
+    size->computeHasModifications();
+    par->computeHasModifications();
 
     _imp->effect->endChanges();
 
@@ -3080,6 +3113,10 @@ Node::deactivate(const std::list<NodePtr> & outputsToDisconnect,
                 if (!holder) {
                     continue;
                 }
+                // The parent Group's knobs (e.g. a user parameter that is an alias of a knob of this node) keep their
+                // links: undoing the deletion (activate()) gives a working Group back, and the Group's nodes are also
+                // deactivated while it is cleared (project reset, quit), when its knobs can't be unlinked. A project
+                // load that deletes the node for good unlinks them itself (ProjectPrivate::restoreFromSerialization()).
                 if ( ( holder == _imp->effect.get() ) || (holder == isParentGroup) ) {
                     continue;
                 }
@@ -3114,6 +3151,11 @@ Node::deactivate(const std::list<NodePtr> & outputsToDisconnect,
                         ss << tr("in expression.").toStdString();
                         listener->setExpressionInvalid( dim, false, ss.str() );
                     }
+                }
+                // an alias of the knob: unlinked above, with its values, and no longer an alias (which saving would
+                // write, with the name of this node)
+                if (listener->getAliasMaster() == knobs[i]) {
+                    listener->setKnobAsAliasOfThis(knobs[i], false);
                 }
                 isEffect->endChanges(true);
             }
@@ -3622,7 +3664,8 @@ Node::makePreviewImage(SequenceTime time,
 
     {
         QMutexLocker k(&_imp->isBeingDestroyedMutex);
-        if (_imp->isBeingDestroyed) {
+        // (or about to be: Effect.destroyLater())
+        if (_imp->isBeingDestroyed || _imp->destroyPending) {
             return false;
         }
     }
@@ -4018,6 +4061,21 @@ void
 Node::getPyPlugGrouping(std::list<std::string>* grouping) const
 {
     *grouping = _imp->pyPlugInfo.pyPlugGrouping;
+}
+
+std::string
+Node::getPyPlugGroupingString() const
+{
+    std::string ret;
+
+    for (const std::string& g : _imp->pyPlugInfo.pyPlugGrouping) {
+        if ( !ret.empty() ) {
+            ret += '/';
+        }
+        ret += g;
+    }
+
+    return ret;
 }
 
 
@@ -5638,9 +5696,14 @@ Node::Implementation::onMaskSelectorChanged(int inputNb,
     int index = channel->getValue();
     KnobBoolPtr enabled = selector.enabled.lock();
 
-    if ( (index == 0) && enabled->isEnabled(0) ) {
-        enabled->setValue(false);
-        enabled->setEnabled(0, false);
+    // "None" disables the mask; another channel enables it, if it was disabled. A disabled mask set to "None" stays
+    // disabled: it was enabled again, e.g. by a Python project, which sets the enabled state of the mask, then its
+    // channel (#2006).
+    if (index == 0) {
+        if ( enabled->isEnabled(0) ) {
+            enabled->setValue(false);
+            enabled->setEnabled(0, false);
+        }
     } else if ( !enabled->isEnabled(0) ) {
         enabled->setEnabled(0, true);
         if ( _publicInterface->getInput(inputNb) ) {
@@ -7846,8 +7909,10 @@ Node::refreshChannelSelectors()
         // selected nothing (#1685). The modification flag is computed again first: when the user or
         // a script chooses an entry, this runs in the handler of that value change, before the knob's
         // holder computes the flag (KnobHolder::endChanges()), so that the choice was replaced by Color.A.
+        // A channel that a Python project or a PyPlug chose before the mask was connected is kept as the active
+        // entry (ChoiceParam.set()), with the default value: it is selected below, as for an .ntp (#2017).
         channelKnob->computeHasModifications();
-        if ( !channelKnob->hasModifications() ) {
+        if ( !channelKnob->hasModifications() && channelKnob->isActiveEntryPresentInEntries() ) {
             const ChoiceOption alpha = ImagePlaneDesc::getRGBAComponents().getChannelOption(3);
             for (std::size_t c = 0; c < choices.size(); ++c) {
                 if (choices[c].id == alpha.id) {

@@ -25,6 +25,7 @@
 
 #include "OfxEffectInstance.h"
 
+#include <algorithm>
 #include <locale>
 #include <limits>
 #include <cassert>
@@ -120,37 +121,47 @@ public:
     ClipsThreadStorageSetter(OfxImageEffectInstance* effect,
                              ViewIdx view,
                              unsigned mipmapLevel)
-        : effect(effect)
+        : ClipsThreadStorageSetter() // constructed: the destructor pops what was pushed if a push throws
     {
         const std::map<std::string, OFX::Host::ImageEffect::ClipInstance*>& clips = effect->getClips();
 
+        _set.reserve( clips.size() );
         for (std::map<std::string, OFX::Host::ImageEffect::ClipInstance*>::const_iterator it = clips.begin(); it != clips.end(); ++it) {
             OfxClipInstance* clip = dynamic_cast<OfxClipInstance*>(it->second);
             assert(clip);
             if (clip) {
-                clip->setClipTLS( view, mipmapLevel, ImagePlaneDesc::getNoneComponents() );
+                push( clip, clip->setClipTLS( view, mipmapLevel, ImagePlaneDesc::getNoneComponents() ) );
             }
         }
     }
 
-    virtual ~ClipsThreadStorageSetter()
+    ClipsThreadStorageSetter(const ClipsThreadStorageSetter&) = delete;
+    ClipsThreadStorageSetter& operator=(const ClipsThreadStorageSetter&) = delete;
+
+    ~ClipsThreadStorageSetter()
     {
-        const std::map<std::string, OFX::Host::ImageEffect::ClipInstance*>& clips = effect->getClips();
-
-        for (std::map<std::string, OFX::Host::ImageEffect::ClipInstance*>::const_iterator it = clips.begin(); it != clips.end(); ++it) {
-            OfxClipInstance* clip = dynamic_cast<OfxClipInstance*>(it->second);
-            assert(clip);
-            if (clip) {
-                clip->invalidateClipTLS();
-            }
+        // what the constructor pushed, from the storages it pushed it on: a lookup could find another storage, or
+        // none (#2124)
+        for (std::vector<SetClip>::reverse_iterator it = _set.rbegin(); it != _set.rend(); ++it) {
+            it->first->invalidateClipTLS(it->second);
         }
     }
 
-private:
-    OfxImageEffectInstance* effect;
+protected:
+    ClipsThreadStorageSetter() {}
+
+    void push(OfxClipInstance* clip,
+              const OfxClipInstance::ClipDataTLSPtr& tls)
+    {
+        _set.push_back( std::make_pair(clip, tls) ); // no allocation: reserved
+    }
+
+    typedef std::pair<OfxClipInstance*, OfxClipInstance::ClipDataTLSPtr> SetClip;
+    std::vector<SetClip> _set;
 };
 
 class RenderThreadStorageSetter
+    : public ClipsThreadStorageSetter
 {
 public:
 
@@ -159,16 +170,16 @@ public:
                               unsigned int mipmapLevel,
                               const ImagePlaneDesc& currentPlane,
                               const EffectInstance::InputImagesMap& inputImages)
-        : effect(effect)
     {
         const std::map<std::string, OFX::Host::ImageEffect::ClipInstance*>& clips = effect->getClips();
 
+        _set.reserve( clips.size() );
         for (std::map<std::string, OFX::Host::ImageEffect::ClipInstance*>::const_iterator it = clips.begin(); it != clips.end(); ++it) {
             OfxClipInstance* clip = dynamic_cast<OfxClipInstance*>(it->second);
             assert(clip);
             if (clip) {
                 if ( clip->isOutput() ) {
-                    clip->setClipTLS(view, mipmapLevel, currentPlane);
+                    push( clip, clip->setClipTLS(view, mipmapLevel, currentPlane) );
                 } else {
                     int inputNb = clip->getInputNb();
                     EffectInstance::InputImagesMap::const_iterator foundClip = inputImages.find(inputNb);
@@ -176,30 +187,14 @@ public:
                     if ( ( foundClip != inputImages.end() ) && !foundClip->second.empty() ) {
                         const ImagePtr& img = foundClip->second.front();
                         assert(img);
-                        clip->setClipTLS( view, mipmapLevel, img->getComponents() );
+                        push( clip, clip->setClipTLS( view, mipmapLevel, img->getComponents() ) );
                     } else {
-                        clip->setClipTLS( view, mipmapLevel, ImagePlaneDesc::getNoneComponents() );
+                        push( clip, clip->setClipTLS( view, mipmapLevel, ImagePlaneDesc::getNoneComponents() ) );
                     }
                 }
             }
         }
     }
-
-    virtual ~RenderThreadStorageSetter()
-    {
-        const std::map<std::string, OFX::Host::ImageEffect::ClipInstance*>& clips = effect->getClips();
-
-        for (std::map<std::string, OFX::Host::ImageEffect::ClipInstance*>::const_iterator it = clips.begin(); it != clips.end(); ++it) {
-            OfxClipInstance* clip = dynamic_cast<OfxClipInstance*>(it->second);
-            assert(clip);
-            if (clip) {
-                clip->invalidateClipTLS();
-            }
-        }
-    }
-
-private:
-    OfxImageEffectInstance* effect;
 };
 } // anon namespace
 
@@ -1083,7 +1078,9 @@ OfxEffectInstance::createRenderClone()
         return EffectInstancePtr();
     }
 
-    OfxEffectInstancePtr clone( new OfxEffectInstance(*this) );
+    // destroyed on the main thread if its last reference drops on another thread (#2240) or on a thread that holds an
+    // OpenGL context (#2133)
+    OfxEffectInstancePtr clone( new OfxEffectInstance(*this), GPUContextPool::EffectDeleter() );
 
     clone->_imp->effect.reset( new OfxImageEffectInstance(*_imp->effect) );
     assert(clone->_imp->effect);
@@ -1664,6 +1661,65 @@ OfxEffectInstance::getRotoBrushInputIndex() const
     return -1;
 }
 
+// The contexts other than General tie the components of Output to those of their mandated inputs
+// (ofxImageEffectContexts.rst): Filter "a plugin cannot change the component type of the *Output* clip, it will
+// always be the same as the *Source* clip", Paint "the component type of *Source* and *Output* will always be the
+// same", Transition "the component types of the "SourceFrom", "SourceTo" and *Output* clips will always be the
+// same", Retimer "the component type of *Source* and *Output* will always be the same". The other inputs of these
+// contexts "must all be optional" and don't count. (Natron doesn't instantiate the Retimer context: OfxHost.cpp.)
+std::vector<int>
+OfxEffectInstance::getInputsWithOutputComponents() const
+{
+    std::vector<std::string> clipNames;
+    switch (_imp->context) {
+    case eContextFilter:
+    case eContextPaint:
+    case eContextRetimer:
+        clipNames.push_back(kOfxImageEffectSimpleSourceClipName);
+        break;
+    case eContextTransition:
+        clipNames.push_back(kOfxImageEffectTransitionSourceFromClipName);
+        clipNames.push_back(kOfxImageEffectTransitionSourceToClipName);
+        break;
+    default:
+        break;
+    }
+    std::vector<int> inputs;
+    for (std::size_t i = 0; i < _imp->clipsInfos.size(); ++i) {
+        const OfxClipInstance* clip = _imp->clipsInfos[i].clip;
+        if ( clip && ( std::find( clipNames.begin(), clipNames.end(), clip->getName() ) != clipNames.end() ) ) {
+            inputs.push_back( static_cast<int>(i) );
+        }
+    }
+
+    return inputs;
+}
+
+// The holder of the knobs of the parameters of effect: the Read or Write node of a decoder or encoder (see
+// OfxParamToKnob::getKnobHolder()), else effect.
+static KnobHolder*
+knobsHolderOf(OfxEffectInstance* effect)
+{
+#ifdef NATRON_ENABLE_IO_META_NODES
+    const NodePtr container = effect->getNode()->getIOContainer();
+    if (container) {
+        return container->getEffectInstance().get();
+    }
+#endif
+
+    return effect;
+}
+
+// Paint: "the pixel depths of the *Source*, *Brush* and *Output* clips will always be the same"; Transition: "the pixel
+// depths of the "SourceFrom", "SourceTo" and *Output* clips will always be the same"; Retimer: "the pixel depths of the
+// *Source* and *Output* clips will always be the same" (ofxImageEffectContexts.rst), even if the plug-in supports
+// multiple clip depths (#2471). The other inputs of these contexts "must all be optional".
+bool
+OfxEffectInstance::mandatedClipsHaveTheSameDepth() const
+{
+    return (_imp->context == eContextPaint) || (_imp->context == eContextTransition) || (_imp->context == eContextRetimer);
+}
+
 void
 OfxEffectInstance::onInputChanged(int inputNo)
 {
@@ -1754,6 +1810,9 @@ OfxEffectInstance::onInputsRestoredAfterProjectLoad()
                                             0);
         assert(_imp->effect);
 
+        // the parameters that the plug-in sets are evaluated once the action has returned (see
+        // EffectInstance::onKnobValueChanged_public(), #2102)
+        KnobChanges_RAII changes( knobsHolderOf(this) );
         InstanceChangedBracket_RAII bracket(this, kProjectLoadChangeReason, ViewIdx(0), 0);
         for (std::vector<std::string>::const_iterator it = clips.begin(); it != clips.end(); ++it) {
             ignore_result( _imp->effect->clipInstanceChangedAction(*it, kProjectLoadChangeReason, time, scale) );
@@ -2831,6 +2890,20 @@ OfxEffectInstance::setCurrentViewportForOverlays(OverlaySupport* viewport)
     }
 }
 
+void
+OfxEffectInstance::redrawOverlayInteractIfNeeded()
+{
+    // The redraw that parameter changes asked for (EffectInstance::onKnobValueChanged_public()). Its status is not the
+    // action's, which tells whether the interact trapped the event (OFX: kOfxStatReplyDefault, "the action was not
+    // trapped and the host can deal with it if it wants"): a key that is not trapped, e.g. K in the viewer just after a
+    // parameter change, must still reach the viewer (#2435).
+    if ( (getRecursionLevel() == 1) && checkIfOverlayRedrawNeeded() ) {
+        OfxStatus stat = _imp->overlayInteract->redraw();
+        assert(stat == kOfxStatOK || stat == kOfxStatReplyDefault);
+        Q_UNUSED(stat);
+    }
+}
+
 bool
 OfxEffectInstance::onOverlayPenDown(double time,
                                     const RenderScale & renderScale,
@@ -2859,11 +2932,7 @@ OfxEffectInstance::onOverlayPenDown(double time,
         OfxStatus stat = _imp->overlayInteract->penDownAction(time, renderScale.toOfxPointD(), view, _imp->overlayInteract->hasColorPicker() ? &_imp->overlayInteract->getLastColorPickerColor() : /*colourPicker=*/0, penPos, penPosViewport, pressure);
 
 
-        if ( (getRecursionLevel() == 1) && checkIfOverlayRedrawNeeded() ) {
-            OfxStatus redrawstat = _imp->overlayInteract->redraw();
-            assert(redrawstat == kOfxStatOK || redrawstat == kOfxStatReplyDefault);
-            Q_UNUSED(redrawstat);
-        }
+        redrawOverlayInteractIfNeeded();
 
         if (stat == kOfxStatOK) {
             _imp->penDown = true;
@@ -2901,10 +2970,7 @@ OfxEffectInstance::onOverlayPenMotion(double time,
         _imp->overlayInteract->setKeyModifiers(modifiers);
         stat = _imp->overlayInteract->penMotionAction(time, renderScale.toOfxPointD(), view, _imp->overlayInteract->hasColorPicker() ? &_imp->overlayInteract->getLastColorPickerColor() : /*colourPicker=*/0, penPos, penPosViewport, pressure);
 
-        if ( (getRecursionLevel() == 1) && checkIfOverlayRedrawNeeded() ) {
-            stat = _imp->overlayInteract->redraw();
-            assert(stat == kOfxStatOK || stat == kOfxStatReplyDefault);
-        }
+        redrawOverlayInteractIfNeeded();
 
         if (stat == kOfxStatOK) {
             return true;
@@ -2939,10 +3005,7 @@ OfxEffectInstance::onOverlayPenUp(double time,
         _imp->overlayInteract->setKeyModifiers(modifiers);
         OfxStatus stat = _imp->overlayInteract->penUpAction(time, renderScale.toOfxPointD(), view, _imp->overlayInteract->hasColorPicker() ? &_imp->overlayInteract->getLastColorPickerColor() : /*colourPicker=*/0, penPos, penPosViewport, pressure);
 
-        if ( (getRecursionLevel() == 1) && checkIfOverlayRedrawNeeded() ) {
-            stat = _imp->overlayInteract->redraw();
-            assert(stat == kOfxStatOK || stat == kOfxStatReplyDefault);
-        }
+        redrawOverlayInteractIfNeeded();
 
         if (stat == kOfxStatOK) {
             _imp->penDown = false;
@@ -2973,10 +3036,7 @@ OfxEffectInstance::onOverlayKeyDown(double time,
         _imp->overlayInteract->setKeyModifiers( keyModifiersAfterKeyEvent(key, modifiers, true) );
         OfxStatus stat = _imp->overlayInteract->keyDownAction( time, renderScale.toOfxPointD(), view,_imp->overlayInteract->hasColorPicker() ? &_imp->overlayInteract->getLastColorPickerColor() : /*colourPicker=*/0, (int)key, keyStr.data() );
 
-        if ( (getRecursionLevel() == 1) && checkIfOverlayRedrawNeeded() ) {
-            stat = _imp->overlayInteract->redraw();
-            assert(stat == kOfxStatOK || stat == kOfxStatReplyDefault);
-        }
+        redrawOverlayInteractIfNeeded();
 
         if (stat == kOfxStatOK) {
             return true;
@@ -3003,10 +3063,7 @@ OfxEffectInstance::onOverlayKeyUp(double time,
         _imp->overlayInteract->setKeyModifiers( keyModifiersAfterKeyEvent(key, modifiers, false) );
         OfxStatus stat = _imp->overlayInteract->keyUpAction( time, renderScale.toOfxPointD(), view, _imp->overlayInteract->hasColorPicker() ? &_imp->overlayInteract->getLastColorPickerColor() : /*colourPicker=*/0, (int)key, keyStr.data() );
 
-        if ( (getRecursionLevel() == 1) && checkIfOverlayRedrawNeeded() ) {
-            stat = _imp->overlayInteract->redraw();
-            assert(stat == kOfxStatOK || stat == kOfxStatReplyDefault);
-        }
+        redrawOverlayInteractIfNeeded();
 
         //assert(stat == kOfxStatOK || stat == kOfxStatReplyDefault);
         if (stat == kOfxStatOK) {
@@ -3036,10 +3093,7 @@ OfxEffectInstance::onOverlayKeyRepeat(double time,
         _imp->overlayInteract->setKeyModifiers( keyModifiersAfterKeyEvent(key, modifiers, true) );
         OfxStatus stat = _imp->overlayInteract->keyRepeatAction( time, renderScale.toOfxPointD(), view, _imp->overlayInteract->hasColorPicker() ? &_imp->overlayInteract->getLastColorPickerColor() : /*colourPicker=*/0, (int)key, keyStr.data() );
 
-        if ( (getRecursionLevel() == 1) && checkIfOverlayRedrawNeeded() ) {
-            stat = _imp->overlayInteract->redraw();
-            assert(stat == kOfxStatOK || stat == kOfxStatReplyDefault);
-        }
+        redrawOverlayInteractIfNeeded();
 
         if (stat == kOfxStatOK) {
             return true;
@@ -3359,6 +3413,8 @@ OfxEffectInstance::purgeCaches()
         RECURSIVE_ACTION();
         SET_CAN_SET_VALUE(true);
         assert(_imp->effect);
+        // what the plug-in sets is evaluated once the action has returned (see onSyncPrivateDataRequested())
+        KnobChanges_RAII changes( knobsHolderOf(this) );
 
         ///This action as all the overlay interacts actions can trigger recursive actions, such as
         ///getClipPreferences() so we don't take the clips preferences lock for read here otherwise we would
@@ -3529,6 +3585,10 @@ OfxEffectInstance::onSyncPrivateDataRequested()
     ///create a deadlock. This code then assumes that the instance changed action of the plug-in doesn't require
     ///the clip preferences to stay the same throughout the action.
     SET_CAN_SET_VALUE(true);
+    // A plug-in may set parameters in kOfxActionSyncPrivateData (ofxParameter.rst, "Setting Parameters"): they are
+    // evaluated once the action has returned, as in the instance-changed actions (see
+    // EffectInstance::onKnobValueChanged_public(), #2102)
+    KnobChanges_RAII changes( knobsHolderOf(this) );
     effectInstance()->syncPrivateDataAction();
 }
 

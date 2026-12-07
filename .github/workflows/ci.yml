@@ -49,6 +49,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # The project of ProjectFileFormat.LargeProject (weekly and manual runs, Linux and Windows), from Natron-Tests
+  LARGE_PROJECT_URL: https://raw.githubusercontent.com/NatronGitHub/Natron-Tests/cd2f368f5d61166885d61a488d141500cbe98ba1/Spaceship/Spaceship_Natron_23.ntp
+  LARGE_PROJECT_SHA256: cee07bb8dc8f29d530ad798f228b4b822c1a30d7a6a2e17646b7d3dbf88d3c70
+
 jobs:
   unix_test:
     timeout-minutes: 180
@@ -63,7 +68,7 @@ jobs:
     env:
       CI: 'True'
       PYTHON_VERSION: ${{ matrix.python-version }}
-      OCIO_CONFIG_VERSION: 2.5
+      OCIO_CONFIG_VERSION: 2.6
       MATRIX_OS: ${{ matrix.os }}
       # not CONFIG: MSYS2's pacman scripts read $CONFIG as their configuration file
       CI_CONFIG: ${{ matrix.config }}
@@ -92,7 +97,7 @@ jobs:
           python-version: '3.12'
     steps:
       - name: Checkout branch
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Unit tests of the Python tools (tools/utils)
@@ -100,14 +105,18 @@ jobs:
         run: python3 -m unittest discover -s tools/utils -p 'test_*.py' -v
       # The licence lists (tools/license: bundled-libraries.txt, components/README.md and
       # Gui/GuiResources.qrc) must agree, else the package jobs fail at their end; and the
-      # package-check scripts' own tests (a few seconds)
-      - name: Unit tests of the licence and package checks
+      # package-check and release scripts' own tests (a few seconds)
+      - name: Unit tests of the licence, package and release scripts
         shell: bash
         run: |
           tools/license/check-bundled-licenses_test.sh
           .github/workflows/collect_bundled_licenses_test.sh
+          .github/workflows/sdk_release_test.sh
+          .github/workflows/publish_weekly_test.sh
+          tools/jenkins/release-ref_test.sh
           tools/jenkins/check-plugin-bundles_test.sh
           tools/jenkins/include/scripts/build-Linux-sdk_test.sh
+          .github/workflows/check_natron_tests_test.sh
       # Since Ubuntu 26.04, apt installs the amd64v3 builds of the packages (-march=x86-64-v3) on the CPUs that
       # support them, the GitHub runners included. The amd64v3 libcairo2 1.18.4-3 rasterizes mesh patterns with
       # holes (most pixels of a patch stay empty), so the Roto feathers render transparent (RotoRenderTest,
@@ -157,20 +166,33 @@ jobs:
           tar xzf Natron-v${OCIO_CONFIG_VERSION}.tar.gz
           mv OpenColorIO-Configs-Natron-v${OCIO_CONFIG_VERSION} OpenColorIO-Configs
 
+      # ProjectFileFormat.LargeProject (Tests/ProjectFileFormat_Test.cpp, a few seconds) runs only with
+      # NATRON_TEST_LARGE_PROJECT, which this step sets in the weekly and manual runs only, not in pull requests,
+      # branch pushes or tags: an opt-in test that needs a download runs only there (maintainer decision,
+      # 2026-12-04). The project needs the OFX plug-ins (openfx-io, openfx-misc), so the macOS job, which has
+      # none, doesn't run it.
+      - name: Download the large test project (weekly)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          wget -O Spaceship_Natron_23.ntp "$LARGE_PROJECT_URL"
+          echo "$LARGE_PROJECT_SHA256  Spaceship_Natron_23.ntp" | sha256sum -c
+          echo "NATRON_TEST_LARGE_PROJECT=$PWD/Spaceship_Natron_23.ntp" >> "$GITHUB_ENV"
+
       - name: Download Plugins
         run: |
           mkdir Plugins && cd Plugins
           wget https://github.com/NatronGitHub/openfx-io/releases/download/natron_testing/openfx-io-build-ubuntu_24-testing.zip
           unzip openfx-io-build-ubuntu_24-testing.zip
-          # Misc, CImg and Shadertoy (the RotoPaint, Tracker, Shuffle, Merge... tests need them)
-          wget https://github.com/NatronGitHub/openfx-misc/releases/download/natron_testing/openfx-misc-build-ubuntu_24-testing.zip
-          unzip openfx-misc-build-ubuntu_24-testing.zip
+          # Misc, CImg and Shadertoy (the RotoPaint, Tracker, Shuffle, Merge... tests need them), built on
+          # Rocky Linux 9: openfx-misc no longer updates its ubuntu_24 bundle
+          wget https://github.com/NatronGitHub/openfx-misc/releases/download/natron_testing/openfx-misc-build-rocky9-testing.zip
+          unzip openfx-misc-build-rocky9-testing.zip
           cd ..
 
       - name: Restore ccache
         id: ccache
         if: matrix.config == 'Fast'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-${{ matrix.os }}-gcc-${{ matrix.config }}-${{ hashFiles('**/CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
@@ -199,7 +221,7 @@ jobs:
       - name: Save ccache
         # only from pushes to master and RB-* (and workflow_dispatch), never from pull requests
         if: matrix.config == 'Fast' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ${{ steps.ccache.outputs.cache-primary-key }}
@@ -228,7 +250,7 @@ jobs:
 
       - name: Upload ${{ matrix.os }} ${{ matrix.config }} Test Log artifacts
         if: always()
-        uses: actions/upload-artifact@v4.3.1
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.os }} ${{ matrix.config }} Test Logs
           path: ${{ github.workspace }}/build/Testing/Temporary/LastTest.log
@@ -249,7 +271,7 @@ jobs:
     env:
       CI: 'True'
       PYTHON_VERSION: ${{ matrix.python-version }}
-      OCIO_CONFIG_VERSION: 2.5
+      OCIO_CONFIG_VERSION: 2.6
       MATRIX_OS: ${{ matrix.os }}
       # not CONFIG: MSYS2's pacman scripts read $CONFIG as their configuration file
       CI_CONFIG: ${{ matrix.config }}
@@ -267,7 +289,7 @@ jobs:
         config: ${{ fromJSON((github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.build != 'fast')) && '["Debug","Release"]' || '["Fast"]') }}
     steps:
       - name: Checkout branch
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7
         with:
           submodules: recursive
 
@@ -322,10 +344,20 @@ jobs:
           tar xzf Natron-v${OCIO_CONFIG_VERSION}.tar.gz
           mv OpenColorIO-Configs-Natron-v${OCIO_CONFIG_VERSION} OpenColorIO-Configs
 
+      # ProjectFileFormat.LargeProject, in the weekly and manual runs only, not in pull requests, branch pushes or
+      # tags: an opt-in test that needs a download runs only there (maintainer decision, 2026-12-04; see unix_test).
+      # A Windows path for Tests.exe.
+      - name: Download the large test project (weekly)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          wget -O Spaceship_Natron_23.ntp "$LARGE_PROJECT_URL"
+          echo "$LARGE_PROJECT_SHA256  Spaceship_Natron_23.ntp" | sha256sum -c
+          echo "NATRON_TEST_LARGE_PROJECT=$(cygpath -m "$PWD")/Spaceship_Natron_23.ntp" >> "$GITHUB_ENV"
+
       - name: Restore ccache
         id: ccache
         if: matrix.config == 'Fast'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-${{ matrix.os }}-ucrt64-gcc-${{ matrix.config }}-${{ hashFiles('**/CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
@@ -354,7 +386,7 @@ jobs:
       - name: Save ccache
         # only from pushes to master and RB-* (and workflow_dispatch), never from pull requests
         if: matrix.config == 'Fast' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ${{ steps.ccache.outputs.cache-primary-key }}
@@ -389,7 +421,7 @@ jobs:
 
       - name: Upload ${{ matrix.os }} ${{ matrix.config }} Test Log artifacts
         if: always()
-        uses: actions/upload-artifact@v4.3.1
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.os }} ${{ matrix.config }} Test Logs
           path: ${{ github.workspace }}/build/Testing/Temporary/LastTest.log
@@ -425,7 +457,7 @@ jobs:
         shell: bash
     env:
       CI: 'True'
-      OCIO_CONFIG_VERSION: 2.5
+      OCIO_CONFIG_VERSION: 2.6
       MACPORTS_VERSION: 2.12.7
       # sha256 of MacPorts-${MACPORTS_VERSION}-15-Sequoia.pkg (its SHA2-256 in MacPorts-${MACPORTS_VERSION}.chk.txt)
       MACPORTS_PKG_SHA256: 87b2e87ed7adc4aca947b42eb7ff991614cc0edfccb486237f2bbc75f28aae63
@@ -437,13 +469,13 @@ jobs:
       CI_CONFIG: ${{ matrix.config }}
     steps:
       - name: Checkout branch
-        uses: actions/checkout@v4.1.1
+        uses: actions/checkout@v7
         with:
           submodules: recursive
 
       - name: Restore MacPorts from cache
         id: macports-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ~/macports-cache
           key: macports-${{ env.MACPORTS_CACHE_VERSION }}-macos15-arm64-${{ env.MACPORTS_VERSION }}-${{ hashFiles('tools/MacPorts/*/*/Portfile', 'tools/MacPorts/*/*/files/**') }}-${{ env.MACPORTS_PORTS }}
@@ -544,7 +576,7 @@ jobs:
 
       - name: Upload MacPorts cache
         if: steps.macports-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ~/macports-cache
           key: ${{ steps.macports-cache.outputs.cache-primary-key }}
@@ -594,7 +626,7 @@ jobs:
 
       - name: Upload macOS Test Log artifacts
         if: always()
-        uses: actions/upload-artifact@v4.3.1
+        uses: actions/upload-artifact@v7
         with:
           name: macos-15 ${{ matrix.config }} Test Logs
           path: ${{ github.workspace }}/build/Testing/Temporary/LastTest.log
