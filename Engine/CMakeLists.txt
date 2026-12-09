@@ -1,7 +1,6 @@
 # ***** BEGIN LICENSE BLOCK *****
 # This file is part of Natron <https://natrongithub.github.io/>,
-# (C) 2018-2023 The Natron developers
-# (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
+# (C) 2018-2027 The Natron developers
 #
 # Natron is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -64,6 +63,10 @@ list(APPEND NatronEngine_SOURCES
     ../libs/SequenceParsing/SequenceParsing.cpp
 )
 add_library(NatronEngine STATIC ${NatronEngine_HEADERS} ${NatronEngine_SOURCES})
+# the date of a snapshot build, for the update check (see the top-level CMakeLists.txt)
+if(NOT NATRON_BUILD_DATE STREQUAL "")
+    set_property(SOURCE AppInstance.cpp APPEND PROPERTY COMPILE_DEFINITIONS NATRON_BUILD_DATE=${NATRON_BUILD_DATE})
+endif()
 # The bundled libraries come first: their include directories are SYSTEM, and
 # SYSTEM include directories are searched in this order, so their headers stay
 # ahead of an installed copy (e.g. ceres or glog in /opt/local/include).
@@ -72,7 +75,6 @@ target_link_libraries(NatronEngine
         ceres
         md4c
         mv
-        openMVG
         tess
 )
 target_link_libraries(NatronEngine

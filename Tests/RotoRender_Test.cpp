@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2026 The Natron developers
+ * (C) 2018-2027 The Natron developers
  *
  * Natron is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -66,11 +66,14 @@
 #include "Engine/AppManager.h"
 #include "Engine/Bezier.h"
 #include "Engine/BezierCP.h"
+#include "Engine/CreateNodeArgs.h"
 #include "Engine/EffectInstance.h"
+#include "Engine/Format.h"
 #include "Engine/Image.h"
 #include "Engine/KnobTypes.h"
 #include "Engine/MergingEnum.h"
 #include "Engine/Node.h"
+#include "Engine/NodeSerialization.h"
 #include "Engine/ParallelRenderArgs.h"
 #include "Engine/Project.h"
 #include "Engine/RotoContext.h"
@@ -952,6 +955,98 @@ TEST_F(RotoRenderTest, BlendingModeInsideShapeOnly)
     }
 }
 
+// #2449: a blending-mode shape that reaches past the project format, over a background that is larger (overscan),
+// blends the image there with its colour too. The colour of the shape (a Constant node, RotoDrawableItem::createBlendNodes())
+// had the project format as its region of definition: outside it, the colour was 0, and a multiply shape turned that
+// part of the image black. A 200x200 project, a 500x500 background and a multiply square from 100 to 400.
+TEST_F(RotoRenderTest, BlendingModeOutsideTheProjectFormat)
+{
+    // the format and its auto-set are given back when the test ends: the next tests render in the default format
+    struct ProjectFormatScope
+    {
+        const ProjectPtr project = appPTR->getTopLevelInstance()->getProject();
+        Format format;
+        const bool autoSet = project->isAutoSetProjectFormatEnabled();
+        ProjectFormatScope()
+        {
+            project->getProjectDefaultFormat(&format);
+        }
+
+        ~ProjectFormatScope()
+        {
+            // setOrAddProjectFormat() changes the format only if it may be auto-set, and disables the auto-set
+            project->setAutoSetProjectFormatEnabled(true);
+            project->setOrAddProjectFormat(format);
+            project->setAutoSetProjectFormatEnabled(autoSet);
+        }
+    } projectFormat;
+    projectFormat.project->setAutoSetProjectFormatEnabled(true);
+    projectFormat.project->setOrAddProjectFormat( Format(0, 0, 200, 200, "A1Overscan", 1.) );
+    {
+        Format f;
+        projectFormat.project->getProjectDefaultFormat(&f);
+        ASSERT_EQ( 200, f.width() );
+        ASSERT_EQ( 200, f.height() );
+    }
+    const double background[4] = { 0.1, 0.2, 0.3, 1. };
+    NodePtr roto = makeRotoOverBackground(_nodes, PLUGINID_NATRON_ROTO, background);
+    ASSERT_TRUE( bool(roto) );
+    NodePtr bg = roto->getInput(0);
+    ASSERT_TRUE( bool(bg) );
+    KnobChoicePtr extent = std::dynamic_pointer_cast<KnobChoice>( bg->getKnobByName("extent") );
+    KnobDoublePtr bottomLeft = std::dynamic_pointer_cast<KnobDouble>( bg->getKnobByName("bottomLeft") );
+    KnobDoublePtr size = std::dynamic_pointer_cast<KnobDouble>( bg->getKnobByName("size") );
+    ASSERT_TRUE(extent && bottomLeft && size);
+    extent->setValueFromID("size", 0);
+    bottomLeft->setValues(0., 0., ViewSpec::all(), eValueChangedReasonNatronInternalEdited);
+    size->setValues(500., 500., ViewSpec::all(), eValueChangedReasonNatronInternalEdited);
+    BezierPtr shape = makePolygon(roto->getRotoContext(), kSquare, 0.);
+    ASSERT_TRUE( bool(shape) );
+    const double shapeColor[3] = { 1., 0.5, 0.25 };
+    shape->setColor(kTime, shapeColor[0], shapeColor[1], shapeColor[2]);
+    shape->getOperatorKnob()->setValue( (int)eMergeMultiply, ViewSpec::all(), 0, eValueChangedReasonUserEdited, NULL );
+    ASSERT_TRUE( bool( shape->getBlendNode() ) );
+
+    const Alpha image( renderFrame(roto, 0, RectI(0, 0, 500, 500)) );
+    for (int c = 0; c < 3; ++c) {
+        EXPECT_NEAR(background[c] * shapeColor[c], image.channelAt(150, 150, c), 1e-5) << "channel " << c << " inside the format";
+        EXPECT_NEAR(background[c] * shapeColor[c], image.channelAt(300, 300, c), 1e-5) << "channel " << c << " outside the format";
+        EXPECT_NEAR(background[c], image.channelAt(450, 450, c), 1e-6) << "channel " << c << " outside the shape";
+    }
+    // #2442: the colour and its blend are computed in the bounding box of the shape only, not in the whole image
+    const RectD bbox = shape->getBoundingBox(kTime);
+    for ( const NodePtr& node : { shape->getColorNode(), shape->getBlendNode() } ) {
+        RectD rod;
+        ASSERT_EQ( eStatusOK, node->getEffectInstance()->getRegionOfDefinition_public(node->getHashValue(), kTime, RenderScale::identity,
+                                                                                      ViewIdx(0), &rod, nullptr) );
+        EXPECT_NEAR(bbox.x1, rod.x1, 1.) << node->getScriptName();
+        EXPECT_NEAR(bbox.y1, rod.y1, 1.) << node->getScriptName();
+        EXPECT_NEAR(bbox.x2, rod.x2, 1.) << node->getScriptName();
+        EXPECT_NEAR(bbox.y2, rod.y2, 1.) << node->getScriptName();
+    }
+
+    // a multiply shape that covers the project format: its colour has the RoD of the image below it (the background),
+    // not its bounding box (computing the box would cost one more render of the shape and save nothing)
+    BezierPtr large = makePolygon(roto->getRotoContext(), { {-50., -50.}, {550., -50.}, {550., 550.}, {-50., 550.} }, 0.);
+    ASSERT_TRUE( bool(large) );
+    large->setColor(kTime, 0.5, 0.5, 0.5);
+    large->getOperatorKnob()->setValue( (int)eMergeMultiply, ViewSpec::all(), 0, eValueChangedReasonUserEdited, NULL );
+    ASSERT_TRUE( bool( large->getColorNode() ) );
+    {
+        const NodePtr color = large->getColorNode();
+        RectD rod;
+        ASSERT_EQ( eStatusOK, color->getEffectInstance()->getRegionOfDefinition_public(color->getHashValue(), kTime, RenderScale::identity,
+                                                                                       ViewIdx(0), &rod, nullptr) );
+        EXPECT_TRUE( (rod.x1 == 0.) && (rod.y1 == 0.) && (rod.x2 == 500.) && (rod.y2 == 500.) )
+                << "the RoD of the background: " << rod.x1 << " " << rod.y1 << " " << rod.x2 << " " << rod.y2;
+    }
+    const Alpha both( renderFrame(roto, 0, RectI(0, 0, 500, 500)) );
+    for (int c = 0; c < 3; ++c) {
+        EXPECT_NEAR(background[c] * shapeColor[c] * 0.5, both.channelAt(300, 300, c), 1e-5) << "channel " << c << " both shapes, outside the format";
+        EXPECT_NEAR(background[c] * 0.5, both.channelAt(450, 450, c), 1e-5) << "channel " << c << " the large shape only";
+    }
+}
+
 namespace {
 // The 60 px square from (20, 20) to (80, 80), a 10 px feather and the given fall-off curve and fall-off: the shapes of
 // the reference-host comparison (#2330, cases roto_feather_10, roto_falloff_*)
@@ -1251,6 +1346,10 @@ TEST_F(RotoRenderTest, EllipseIsACircle)
 // gets the 2.6 defaults.
 TEST_F(RotoRenderTest, FromBecomesMinusInA25Project)
 {
+    // the Blur stroke renders with CImgBlur, the Clone stroke with Transform, TimeOffset and FrameHold (#2559)
+    if ( !NatronTest::requirePlugins({ PLUGINID_OFX_BLURCIMG, PLUGINID_OFX_TRANSFORM, PLUGINID_OFX_TIMEOFFSET, PLUGINID_OFX_FRAMEHOLD }, "openfx-misc") ) {
+        return;
+    }
     QTemporaryDir tmpDir;
     ASSERT_TRUE( tmpDir.isValid() );
     const QString dir = tmpDir.path() + QLatin1Char('/');
@@ -1337,6 +1436,268 @@ TEST_F(RotoRenderTest, FromBecomesMinusInA25Project)
     newShape->getOperatorKnob()->setValue( (int)eMergeFrom, ViewSpec::all(), 0, eValueChangedReasonUserEdited, NULL );
     EXPECT_EQ( (int)eMergeFrom, newShape->getCompositingOperator() );
     project->resetProject();
+}
+
+// #2476: the conversion of FromBecomesMinusInA25Project, for an animated operator: in a project saved by Natron 2.5, a
+// "from" keyframe at another frame than the current one stayed "from" (only the value at the current frame was
+// converted), and rendered as 2.6's "from" there. A shape keyed multiply at frame 1 (the current frame) and from at
+// frame 2: once loaded as saved by 2.5, its keyframe at frame 2 is minus, and frame 2 renders B - a colour.
+TEST_F(RotoRenderTest, AnimatedFromBecomesMinusInA25Project)
+{
+    QTemporaryDir tmpDir;
+    ASSERT_TRUE( tmpDir.isValid() );
+    const QString dir = tmpDir.path() + QLatin1Char('/');
+    ProjectPtr project = appPTR->getTopLevelInstance()->getProject();
+    const double background[4] = { 0.1, 0.2, 0.3, 1. };
+    const double shapeColor[3] = { 1., 0.5, 0.25 };
+    const double opacity = 0.8;
+    {
+        // not in _nodes: loading the project below destroys them
+        NodePtr bg = NatronTest::createNode(PLUGINID_OFX_CONSTANT);
+        ASSERT_TRUE( bool(bg) );
+        KnobColorPtr bgColor = std::dynamic_pointer_cast<KnobColor>( bg->getKnobByName("color") );
+        ASSERT_TRUE( bool(bgColor) );
+        bgColor->setValues(background[0], background[1], background[2], background[3], ViewSpec::all(), eValueChangedReasonNatronInternalEdited);
+        NodePtr roto = NatronTest::createNode(PLUGINID_NATRON_ROTO);
+        ASSERT_TRUE( bool(roto) );
+        roto->setScriptName("Roto1");
+        for (const char* process : { "NatronOfxParamProcessR", "NatronOfxParamProcessG", "NatronOfxParamProcessB" }) {
+            KnobBoolPtr knob = std::dynamic_pointer_cast<KnobBool>( roto->getKnobByName(process) );
+            ASSERT_TRUE( bool(knob) ) << process;
+            knob->setValue(true);
+        }
+        ASSERT_TRUE( roto->connectInput(bg, 0) );
+        BezierPtr shape = makePolygon(roto->getRotoContext(), kSquare, 0.);
+        ASSERT_TRUE( bool(shape) );
+        shape->setScriptName("Bezier1");
+        shape->setColor(kTime, shapeColor[0], shapeColor[1], shapeColor[2]);
+        shape->setOpacity(opacity, kTime);
+        KnobChoicePtr op = shape->getOperatorKnob();
+        op->setValueAtTime(1., (int)eMergeMultiply, ViewSpec::all(), 0);
+        op->setValueAtTime(2., (int)eMergeFrom, ViewSpec::all(), 0);
+        ASSERT_TRUE( project->saveProject_imp(dir, QString::fromUtf8("from.ntp"), false, false, 0, 0, eProjectFileFormatText) );
+    }
+    QFile file( dir + QString::fromUtf8("from.ntp") );
+    ASSERT_TRUE( file.open(QIODevice::ReadOnly) );
+    QByteArray text = file.readAll();
+    file.close();
+    const QByteArray minor = QString::fromUtf8("<VersionMinor>%1</VersionMinor>").arg(NATRON_VERSION_MINOR).toUtf8();
+    ASSERT_TRUE( text.contains(minor) );
+    text.replace( minor, QByteArray("<VersionMinor>5</VersionMinor>") );
+    QFile file25( dir + QString::fromUtf8("from-2.5.ntp") );
+    ASSERT_TRUE( file25.open(QIODevice::WriteOnly) );
+    ASSERT_EQ( text.size(), file25.write(text) );
+    file25.close();
+
+    ASSERT_TRUE( project->loadProject( dir, QString::fromUtf8("from-2.5.ntp") ) );
+    BezierPtr shape = loadedShape(project);
+    ASSERT_TRUE( bool(shape) );
+    KnobChoicePtr op = shape->getOperatorKnob();
+    EXPECT_EQ( (int)eMergeMultiply, op->getValueAtTime(1.) );
+    EXPECT_EQ( (int)eMergeMinus, op->getValueAtTime(2.) );
+    const Alpha image( renderFrame( project->getNodeByName("Roto1"), 0, RectI(0, 0, 500, 500), 2. ) );
+    for (int c = 0; c < 3; ++c) {
+        EXPECT_NEAR(background[c] - opacity * shapeColor[c], image.channelAt(250, 250, c), 1e-5) << "channel " << c << " inside, frame 2";
+        EXPECT_NEAR(background[c], image.channelAt(50, 50, c), 1e-6) << "channel " << c << " outside, frame 2";
+    }
+    project->resetProject();
+}
+
+// #2499: an alpha-only image that a node gets as RGB or RGBA has black R, G and B (#2351), but the alpha in R, G and B
+// in a project saved by Natron 2.5 or earlier, as 2.5 rendered it (the "Natron 2.5 Alpha to Color" project setting):
+// - a Merge of an alpha-only A (a Constant) over a plate: the A input of an OpenFX effect;
+// - a Roto drawing R, G, B and A over the alpha-only Bg: R, G and B outside its shape;
+// - a Roto drawing only A, without an input: alpha-only in 2.6, RGBA in 2.5.
+// The setting is saved with the project when it is checked (.ntp or Python), so that the 2.5 project saved again by 2.6
+// keeps it; a new project doesn't have it. A node pasted from one project into the other converts as the project it is
+// pasted into, and changing the setting in an open project renders again (no cached image of the other conversion).
+TEST_F(RotoRenderTest, AlphaOnlyImagesAreGreyInA25Project)
+{
+    QTemporaryDir tmpDir;
+    ASSERT_TRUE( tmpDir.isValid() );
+    const QString dir = tmpDir.path() + QLatin1Char('/');
+    ProjectPtr project = appPTR->getTopLevelInstance()->getProject();
+    const double bgAlpha = 0.3;
+    const double plate[4] = { 0.2, 0.4, 0.6, 1. };
+    const int outside[2] = { 50, 50 }; // outside the square
+    const auto makeConstant = [](const char* name, const double color[4], bool alphaOnly) {
+        NodePtr node = NatronTest::createNode(PLUGINID_OFX_CONSTANT);
+        if (!node) {
+            return node;
+        }
+        node->setScriptName(name);
+        if (alphaOnly) {
+            KnobChoicePtr components = std::dynamic_pointer_cast<KnobChoice>( node->getKnobByName("outputComponents") );
+            EXPECT_TRUE( bool(components) );
+            if (components) {
+                components->setValueFromID("Alpha", 0);
+            }
+        }
+        KnobColorPtr knob = std::dynamic_pointer_cast<KnobColor>( node->getKnobByName("color") );
+        EXPECT_TRUE( bool(knob) );
+        if (knob) {
+            knob->setValues(color[0], color[1], color[2], color[3], ViewSpec::all(), eValueChangedReasonNatronInternalEdited);
+        }
+
+        return node;
+    };
+    {
+        // not in _nodes: loading the project below destroys them
+        const double matte[4] = { 0., 0., 0., bgAlpha };
+        NodePtr bg = makeConstant("Bg", matte, true);
+        NodePtr plateNode = makeConstant("Plate", plate, false);
+        ASSERT_TRUE( bg && plateNode );
+        NodePtr merge = NatronTest::createNode(PLUGINID_OFX_MERGE);
+        ASSERT_TRUE( bool(merge) );
+        merge->setScriptName("Merge1");
+        ASSERT_TRUE( merge->connectInput(plateNode, 0) ); // B
+        ASSERT_TRUE( merge->connectInput(bg, 1) ); // A
+        NodePtr roto = NatronTest::createNode(PLUGINID_NATRON_ROTO);
+        ASSERT_TRUE( bool(roto) );
+        roto->setScriptName("Roto1");
+        for (const char* process : { "NatronOfxParamProcessR", "NatronOfxParamProcessG", "NatronOfxParamProcessB" }) {
+            KnobBoolPtr knob = std::dynamic_pointer_cast<KnobBool>( roto->getKnobByName(process) );
+            ASSERT_TRUE( bool(knob) ) << process;
+            knob->setValue(true);
+        }
+        ASSERT_TRUE( roto->connectInput(bg, 0) );
+        ASSERT_TRUE( bool( makePolygon(roto->getRotoContext(), kSquare, 0.) ) );
+        NodePtr rotoA = NatronTest::createNode(PLUGINID_NATRON_ROTO); // only A (the default), no input
+        ASSERT_TRUE( bool(rotoA) );
+        rotoA->setScriptName("RotoA");
+        ASSERT_TRUE( bool( makePolygon(rotoA->getRotoContext(), kSquare, 0.) ) );
+        EXPECT_EQ( eAlphaToColorBlack, project->getAlphaToColor() );
+        ASSERT_TRUE( project->saveProject_imp(dir, QString::fromUtf8("alpha.ntp"), false, false, 0, 0, eProjectFileFormatText) );
+    }
+    QFile file( dir + QString::fromUtf8("alpha.ntp") );
+    ASSERT_TRUE( file.open(QIODevice::ReadOnly) );
+    QByteArray text = file.readAll();
+    file.close();
+    // a new project doesn't save the setting (its default)
+    EXPECT_FALSE( text.contains("natron25AlphaToColor") );
+    const QByteArray minor = QString::fromUtf8("<VersionMinor>%1</VersionMinor>").arg(NATRON_VERSION_MINOR).toUtf8();
+    ASSERT_TRUE( text.contains(minor) );
+    text.replace( minor, QByteArray("<VersionMinor>5</VersionMinor>") );
+    QFile file25( dir + QString::fromUtf8("alpha-2.5.ntp") );
+    ASSERT_TRUE( file25.open(QIODevice::WriteOnly) );
+    ASSERT_EQ( text.size(), file25.write(text) );
+    file25.close();
+
+    // The renders of the nodes named with prefix in the loaded project
+    const auto check = [&](const std::string& prefix, AlphaToColorEnum expected) {
+        const double color = (expected == eAlphaToColorCopyAlpha) ? bgAlpha : 0.;
+        {
+            const Alpha image( renderFrame( project->getNodeByName(prefix + "Roto1"), 0, RectI(0, 0, 500, 500) ) );
+            for (int c = 0; c < 3; ++c) {
+                EXPECT_NEAR( color, image.channelAt(outside[0], outside[1], c), 1e-6 ) << "Roto, channel " << c;
+            }
+            EXPECT_NEAR( bgAlpha, image.at(outside[0], outside[1]), 1e-6 ) << "Roto";
+            EXPECT_NEAR( 1., image.channelAt(250, 250, 0), 1e-6 ) << "Roto: the white shape";
+        }
+        {
+            const Alpha image( renderFrame( project->getNodeByName(prefix + "Merge1"), 0, RectI(0, 0, 500, 500) ) );
+            for (int c = 0; c < 3; ++c) {
+                EXPECT_NEAR( color + plate[c] * (1. - bgAlpha), image.channelAt(outside[0], outside[1], c), 1e-5 ) << "Merge, channel " << c;
+            }
+        }
+    };
+    // The setting of the loaded project, its Roto drawing only A, and its renders
+    const auto checkProject = [&](const char* what, AlphaToColorEnum expected) {
+        SCOPED_TRACE(what);
+        EXPECT_EQ( expected, project->getAlphaToColor() );
+        NodePtr rotoA = project->getNodeByName("RotoA");
+        ASSERT_TRUE( bool(rotoA) );
+        EXPECT_EQ( (expected == eAlphaToColorCopyAlpha) ? 4 : 1, rotoA->getEffectInstance()->getMetadataNComps(-1) );
+        check("", expected);
+    };
+    // Copies of Bg, Plate, Merge1 and Roto1 of the loaded project, to paste into another project
+    const auto copyNodes = [&]() {
+        std::list<NodeSerializationPtr> copies;
+        for (const char* name : { "Bg", "Plate", "Merge1", "Roto1" }) {
+            NodePtr node = project->getNodeByName(name);
+            EXPECT_TRUE( bool(node) ) << name;
+            if (node) {
+                copies.push_back( std::make_shared<NodeSerialization>(node) );
+            }
+        }
+
+        return copies;
+    };
+    // Pastes the copies as "Pasted<name>" into the loaded project, connected as they were, and checks their renders
+    const auto pasteAndCheck = [&](const std::list<NodeSerializationPtr>& copies, AlphaToColorEnum expected) {
+        SCOPED_TRACE("pasted");
+        for (const NodeSerializationPtr& copy : copies) {
+            CreateNodeArgs args( copy->getPluginID(), project );
+            args.setProperty<NodeSerializationPtr>(kCreateNodeArgsPropNodeSerialization, copy);
+            args.setProperty<bool>(kCreateNodeArgsPropAutoConnect, false);
+            args.setProperty<bool>(kCreateNodeArgsPropAddUndoRedoCommand, false);
+            args.setProperty<bool>(kCreateNodeArgsPropSettingsOpened, false);
+            NodePtr node = project->getApplication()->createNode(args);
+            ASSERT_TRUE( bool(node) ) << copy->getNodeScriptName();
+            node->setScriptName( "Pasted" + copy->getNodeScriptName() );
+        }
+        NodePtr bg = project->getNodeByName("PastedBg");
+        NodePtr merge = project->getNodeByName("PastedMerge1");
+        NodePtr roto = project->getNodeByName("PastedRoto1");
+        ASSERT_TRUE( bg && merge && roto );
+        ASSERT_TRUE( merge->connectInput(project->getNodeByName("PastedPlate"), 0) );
+        ASSERT_TRUE( merge->connectInput(bg, 1) );
+        ASSERT_TRUE( roto->connectInput(bg, 0) );
+        check("Pasted", expected);
+    };
+
+    // a new project, saved by 2.6: black
+    ASSERT_TRUE( project->loadProject( dir, QString::fromUtf8("alpha.ntp") ) );
+    checkProject("saved by 2.6", eAlphaToColorBlack);
+    const std::list<NodeSerializationPtr> copiesOf26 = copyNodes();
+
+    // the setting checked in the open project: the alpha in R, G and B, not the cached black renders; it is saved
+    KnobBoolPtr setting = std::dynamic_pointer_cast<KnobBool>( project->getKnobByName("natron25AlphaToColor") );
+    ASSERT_TRUE( bool(setting) );
+    setting->setValue(true, ViewSpec::all(), 0, eValueChangedReasonUserEdited, nullptr);
+    checkProject("saved by 2.6, setting checked", eAlphaToColorCopyAlpha);
+    ASSERT_TRUE( project->saveProject_imp(dir, QString::fromUtf8("alpha-checked.ntp"), false, false, 0, 0, eProjectFileFormatText) );
+    {
+        QFile saved( dir + QString::fromUtf8("alpha-checked.ntp") );
+        ASSERT_TRUE( saved.open(QIODevice::ReadOnly) );
+        EXPECT_TRUE( saved.readAll().contains("natron25AlphaToColor") );
+    }
+    EXPECT_TRUE( project->exportToPython().contains( QString::fromUtf8("natron25AlphaToColor") ) );
+    setting->setValue(false, ViewSpec::all(), 0, eValueChangedReasonUserEdited, nullptr);
+    checkProject("saved by 2.6, setting unchecked again", eAlphaToColorBlack);
+
+    // saved by 2.5: the alpha in R, G and B; nodes pasted from the 2.6 project too
+    ASSERT_TRUE( project->loadProject( dir, QString::fromUtf8("alpha-2.5.ntp") ) );
+    checkProject("saved by 2.5", eAlphaToColorCopyAlpha);
+    const std::list<NodeSerializationPtr> copiesOf25 = copyNodes();
+    pasteAndCheck(copiesOf26, eAlphaToColorCopyAlpha);
+
+    // the 2.5 project saved by 2.6, as .ntp or Python, with the setting: loaded again, still the alpha in R, G and B
+    ASSERT_TRUE( project->saveProject_imp(dir, QString::fromUtf8("alpha-2.5-saved.ntp"), false, false, 0, 0, eProjectFileFormatText) );
+    {
+        QFile saved( dir + QString::fromUtf8("alpha-2.5-saved.ntp") );
+        ASSERT_TRUE( saved.open(QIODevice::ReadOnly) );
+        const QByteArray savedText = saved.readAll();
+        EXPECT_TRUE( savedText.contains(minor) );
+        EXPECT_TRUE( savedText.contains("natron25AlphaToColor") );
+    }
+    EXPECT_TRUE( project->exportToPython().contains( QString::fromUtf8("natron25AlphaToColor") ) );
+    ASSERT_TRUE( project->loadProject( dir, QString::fromUtf8("alpha-2.5-saved.ntp") ) );
+    checkProject("saved by 2.5, then by 2.6", eAlphaToColorCopyAlpha);
+
+    // the 2.6 project again: black, and nodes pasted from the 2.5 project too
+    ASSERT_TRUE( project->loadProject( dir, QString::fromUtf8("alpha.ntp") ) );
+    checkProject("saved by 2.6, after the 2.5 project", eAlphaToColorBlack);
+    pasteAndCheck(copiesOf25, eAlphaToColorBlack);
+
+    // the genuine Natron 2.5.0 save of Tests/data
+    ASSERT_TRUE( copyFeatherProject(dir, QString::fromUtf8("feather-2.5.ntp"), 5) );
+    ASSERT_TRUE( project->loadProject( dir, QString::fromUtf8("feather-2.5.ntp") ) );
+    EXPECT_EQ( eAlphaToColorCopyAlpha, project->getAlphaToColor() );
+
+    // a new project
+    project->resetProject();
+    EXPECT_EQ( eAlphaToColorBlack, project->getAlphaToColor() );
 }
 
 // #2406: two shapes over the same operator share one Merge node; the operator of the second one is animated, over at
@@ -1820,6 +2181,60 @@ TEST_F(RotoSelectionTest, ShapesKeepTheirValuesWhenSelectedTogether)
     EXPECT_DOUBLE_EQ( 0.4, b->getOpacity(kTime) ) << "after another edit, deselected";
 }
 
+// #2533: the undo of a panel edit of shapes selected together gives each its own value back. The undo commands of the
+// GUI that edit a parameter of a node (Gui/KnobUndoCommand.h and .cpp: an edit in the panel, an overlay drag, a paste,
+// Reset to default; Gui/CurveEditorUndoRedo.cpp: Set Key, Remove Key) record the shapes that keep their own value with
+// RotoItemKnobStates::record() before the edit, and after they set the panel back on undo, give them their value back
+// (RotoItemKnobStates::restore()). A and B have opacities 0.3 and 0.7, the panel sets 0.6, Undo: 0.3 and 0.7, not the
+// panel's former 0.3 for both; Redo: 0.6 for both again. C's opacity is linked to a parameter of another node: the
+// edit doesn't change it, and the undo leaves the link.
+TEST_F(RotoSelectionTest, PanelEditUndoGivesTheShapesTheirOwnValues)
+{
+    ASSERT_TRUE( makeShapes(false) );
+    a->getOpacityKnob()->setValue(0.3);
+    b->getOpacityKnob()->setValue(0.7);
+    const BezierPtr c = makePolygon(context, kSquare, 0.);
+    const NodePtr other = makeRoto();
+    ASSERT_TRUE(c && other);
+    const KnobDoublePtr otherOpacity = panelKnob(other, "opacity");
+    ASSERT_TRUE(otherOpacity);
+    otherOpacity->setValue(0.2);
+    context->clearSelection(RotoItem::eSelectionReasonOther); // a new shape is selected
+    ASSERT_TRUE( c->getOpacityKnob()->slaveTo(0, otherOpacity, 0) );
+    const KnobDoublePtr panelOpacity = panelKnob(roto, "opacity");
+    ASSERT_TRUE(panelOpacity);
+    selectBoth();
+    context->select(c, RotoItem::eSelectionReasonOther);
+    ASSERT_DOUBLE_EQ( 0.3, panelOpacity->getValue() ) << "the panel";
+
+    // the panel's edit (redo() of the undo command)
+    RotoItemKnobStates states;
+    states.record(panelOpacity);
+    panelOpacity->setValue(0.6, ViewSpec::all(), 0, eValueChangedReasonUserEdited, NULL);
+    EXPECT_DOUBLE_EQ( 0.6, a->getOpacity(kTime) ) << "after an edit of the panel";
+    EXPECT_DOUBLE_EQ( 0.6, b->getOpacity(kTime) ) << "after an edit of the panel";
+    EXPECT_DOUBLE_EQ( 0.2, c->getOpacity(kTime) ) << "linked to the other node";
+    // its undo
+    panelOpacity->setValue(0.3, ViewSpec::all(), 0, eValueChangedReasonUserEdited, NULL);
+    states.restore();
+    EXPECT_DOUBLE_EQ( 0.3, a->getOpacity(kTime) ) << "after the undo";
+    EXPECT_DOUBLE_EQ( 0.7, b->getOpacity(kTime) ) << "after the undo";
+    EXPECT_EQ( KnobIPtr(otherOpacity), c->getOpacityKnob()->getMaster(0).second ) << "after the undo, the user's link";
+    // its redo
+    states.record(panelOpacity); // nothing: already recorded
+    panelOpacity->setValue(0.6, ViewSpec::all(), 0, eValueChangedReasonUserEdited, NULL);
+    EXPECT_DOUBLE_EQ( 0.6, a->getOpacity(kTime) ) << "after the redo";
+    EXPECT_DOUBLE_EQ( 0.6, b->getOpacity(kTime) ) << "after the redo";
+    // a second undo
+    panelOpacity->setValue(0.3, ViewSpec::all(), 0, eValueChangedReasonUserEdited, NULL);
+    states.restore();
+    EXPECT_DOUBLE_EQ( 0.7, b->getOpacity(kTime) ) << "after the second undo";
+    panelOpacity->setValue(0.6, ViewSpec::all(), 0, eValueChangedReasonUserEdited, NULL);
+    context->clearSelection(RotoItem::eSelectionReasonOther);
+    EXPECT_DOUBLE_EQ( 0.6, b->getOpacity(kTime) ) << "after the redo, deselected";
+    EXPECT_EQ( KnobIPtr(otherOpacity), c->getOpacityKnob()->getMaster(0).second ) << "deselected, the user's link";
+}
+
 // #2509: a part of a parameter (the red of a color) set from a script on one selected shape, then the whole color on
 // the other one: each shape keeps what was set on it. The whole color is set as the Python ColorParam.set() does (one
 // dimension at a time), or with setValues() (the shape list's color swatch, RotoPanel); either way it is set on the
@@ -1951,4 +2366,32 @@ TEST_F(RotoSelectionTest, ValueSetOnOneOfTwoSelectedStrokes)
     ctx->clearSelection(RotoItem::eSelectionReasonOther);
     EXPECT_DOUBLE_EQ( 0.25, s1->getOpacity(kTime) ) << "deselected";
     EXPECT_DOUBLE_EQ( 1., s2->getOpacity(kTime) ) << "deselected";
+}
+
+// #2445: the colour of the selected shapes set twice from the panel, (1, 0.5, 0.25) then (0.5, 0.5, 0.5): once they are
+// deselected, they keep the colour that the panel gave them last. A shape had (1, 1, 0.5), neither colour of the
+// panel nor its own (RotoContext::deselectInternal() copied the panel's state into some dimensions only). A alone,
+// then A and B.
+TEST_F(RotoSelectionTest, DeselectedShapesKeepThePanelColor)
+{
+    for (bool both : { false, true }) {
+        SCOPED_TRACE(both ? "A and B selected" : "A selected");
+        ASSERT_TRUE( makeShapes(false) );
+        context->select(a, RotoItem::eSelectionReasonOther);
+        if (both) {
+            context->select(b, RotoItem::eSelectionReasonOther);
+        }
+        const KnobColorPtr panelColor = panelColorKnob(roto);
+        ASSERT_TRUE(panelColor);
+        panelColor->setValues(1., 0.5, 0.25, ViewSpec::all(), eValueChangedReasonUserEdited);
+        panelColor->setValues(0.5, 0.5, 0.5, ViewSpec::all(), eValueChangedReasonUserEdited);
+        expectColor(a, kTime, 0.5, 0.5, 0.5, "A, selected");
+        context->clearSelection(RotoItem::eSelectionReasonOther);
+        expectColor(a, kTime, 0.5, 0.5, 0.5, "A, deselected");
+        if (both) {
+            expectColor(b, kTime, 0.5, 0.5, 0.5, "B, deselected");
+        } else {
+            expectColor(b, kTime, 1., 1., 1., "B, never selected");
+        }
+    }
 }

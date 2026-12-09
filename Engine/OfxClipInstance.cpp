@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
+ * (C) 2018-2027 The Natron developers
  * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
  *
  * Natron is free software: you can redistribute it and/or modify
@@ -886,13 +886,11 @@ OfxClipInstance::getInputImageInternal(const OfxTime time,
                     comp = found->second.front();
                     foundCompsInTLS = true;
                     if ( (found->second.size() > 1) && !effect->isMultiPlanar() ) {
-                        // An effect that processes all the layers, asked for several of them at once, renders
-                        // them one after the other: the layer to fetch is the one being rendered, not the
-                        // first of those asked.
-                        std::map<ImagePlaneDesc, EffectInstance::PlaneToRender> renderedPlanes;
+                        // An effect that is not multi-planar and is asked for several planes at once (all the
+                        // layers, or a paired plane: motion vectors, disparity) renders them one after the
+                        // other: the plane to fetch is the one being rendered, not the first of those asked.
                         ImagePlaneDesc planeBeingRendered;
-                        RectI renderWindow;
-                        if ( effect->getThreadLocalRenderedPlanes(&renderedPlanes, &planeBeingRendered, &renderWindow) &&
+                        if ( effect->getThreadLocalPlaneBeingRendered(&planeBeingRendered) &&
                              (planeBeingRendered.getNumComponents() > 0) ) {
                             std::list<ImagePlaneDesc>::const_iterator same = ImagePlaneDesc::findEquivalentLayer( planeBeingRendered, found->second.begin(), found->second.end() );
                             if ( same != found->second.end() ) {
@@ -995,6 +993,7 @@ OfxClipInstance::getInputImageInternal(const OfxTime time,
     bool multiPlanar = effect->isMultiPlanar();
     RectI renderWindow;
     Transform::Matrix3x3Ptr transform;
+    int transformEdges = 0;
     // Rendering the input may wait for other threads (a render lock held by another render, tiles, the
     // multi-thread suite, an image being rendered elsewhere), and so may locking the image below (OfxImage takes
     // a ReadAccess, which waits while another render writes into the same image). Those threads may need the GIL,
@@ -1010,7 +1009,8 @@ OfxClipInstance::getInputImageInternal(const OfxTime time,
                                       eStorageModeRAM,
                                       nullptr,
                                       &renderWindow,
-                                      &transform);
+                                      &transform,
+                                      &transformEdges);
 
 
     if ( !image || renderWindow.isNull() ) {
@@ -1047,7 +1047,7 @@ OfxClipInstance::getInputImageInternal(const OfxTime time,
     // would wait for the write lock forever (#248). It gets a copy of its source images.
     const OfxImageCommon::AccessEnum sourceAccess = ( effect->getSequentialPreference() == eSequentialPreferenceOnlySequential ) ?
                                               OfxImageCommon::eAccessReadCopy : OfxImageCommon::eAccessRead;
-    OfxImage* ofxImage = new OfxImage(renderData, image, sourceAccess, renderWindow, transform, components, nComps, par);
+    OfxImage* ofxImage = new OfxImage(renderData, image, sourceAccess, renderWindow, transform, transformEdges, components, nComps, par);
     *retImage = ofxImage;
     OfxImageCommon* retCommon = ofxImage;
     if (renderData) {
@@ -1180,7 +1180,7 @@ OfxClipInstance::getOutputImageInternal(const std::string* ofxPlane,
 
     //The output clip doesn't have any transform matrix
     double par = getAspectRatio();
-    OfxImage* ret =  new OfxImage(renderData, outputImage, OfxImageCommon::eAccessWrite, renderWindow, Transform::Matrix3x3Ptr(), ofxComponents, nComps, par);
+    OfxImage* ret =  new OfxImage(renderData, outputImage, OfxImageCommon::eAccessWrite, renderWindow, Transform::Matrix3x3Ptr(), 0, ofxComponents, nComps, par);
     *retImage = ret;
     OfxImageCommon* retCommon = ret;
 
@@ -1355,6 +1355,7 @@ OfxImageCommon::OfxImageCommon(OFX::Host::ImageEffect::ImageBase* ofxImageBase,
                                AccessEnum accessMode,
                                const RectI& renderWindow,
                                const Transform::Matrix3x3Ptr& mat,
+                               int transformEdges,
                                const std::string& components,
                                int nComps,
                                double par)
@@ -1493,6 +1494,10 @@ OfxImageCommon::OfxImageCommon(OFX::Host::ImageEffect::ImageBase* ofxImageBase,
             // A matrix filled with zeroes is considered as the identity matrix (i.e. no transform)
 
             { kFnOfxPropMatrix2D, OFX::Host::Property::eDouble, 9, true, "0" },
+            // the edge handling of the folded transform, next to it (ofxNatron.h: Natron sets
+            // kNatronOfxImageEffectHostPropSupportsTransformEdges): the value of the folded node closest to the
+            // source that isn't 0, or 0 (see EffectInstance::tryConcatenateTransforms())
+            { kNatronOfxImageEffectPropTransformEdges, OFX::Host::Property::eInt, 1, true, "0" },
             OFX::Host::Property::propSpecEnd
         };
         ofxImageBase->addProperties(propSpec);
@@ -1508,6 +1513,8 @@ OfxImageCommon::OfxImageCommon(OFX::Host::ImageEffect::ImageBase* ofxImageBase,
         ofxImageBase->setDoubleProperty(kFnOfxPropMatrix2D, mat->g, 6);
         ofxImageBase->setDoubleProperty(kFnOfxPropMatrix2D, mat->h, 7);
         ofxImageBase->setDoubleProperty(kFnOfxPropMatrix2D, mat->i, 8);
+
+        ofxImageBase->setIntProperty(kNatronOfxImageEffectPropTransformEdges, transformEdges);
     } else {
         for (int i = 0; i < 9; ++i) {
             ofxImageBase->setDoubleProperty(kFnOfxPropMatrix2D, 0., i);

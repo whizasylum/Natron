@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
+ * (C) 2018-2027 The Natron developers
  * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
  *
  * Natron is free software: you can redistribute it and/or modify
@@ -54,13 +54,14 @@ FileDownloader::FileDownloader(const QUrl& imageUrl,
              SLOT(fileDownloaded(QNetworkReply*)) );
 
     QNetworkRequest request(imageUrl);
+    // follow redirects (e.g. GitHub's releases/latest/download/), never from https to http; Qt 6's default, not Qt 5's
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     if (!useNetworkCache) {
         request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
     }
 
     m_reply = m_WebCtrl->get(request);
     m_timer->start();
-    QObject::connect( m_reply, SIGNAL(error(QNetworkReply::NetworkError)), this, SIGNAL(error()) );
     QObject::connect( m_reply, SIGNAL(downloadProgress(qint64,qint64)), this, SLOT(onDownloadProgress(qint64,qint64)) );
 }
 
@@ -97,7 +98,12 @@ FileDownloader::onDownloadProgress(qint64 /*bytesReceived*/,
 void
 FileDownloader::fileDownloaded(QNetworkReply* pReply)
 {
-    *m_DownloadedData = pReply->readAll();
+    // an aborted or failed reply has nothing to read (and reading it warns "device not open")
+    if (pReply->error() == QNetworkReply::NoError) {
+        *m_DownloadedData = pReply->readAll();
+    } else {
+        m_DownloadedData->clear();
+    }
     Q_EMIT downloaded();
 }
 

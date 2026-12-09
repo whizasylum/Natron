@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
+ * (C) 2018-2027 The Natron developers
  * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
  *
  * Natron is free software: you can redistribute it and/or modify
@@ -519,11 +519,13 @@ TEST(ImageMipmapTest, DownscaleShortMatchesExactMean)
 
 // An alpha-only image converted to RGB or RGBA (the host mapping an alpha-only input to the RGBA a plug-in asks for,
 // e.g. Merge's A) has no colour: R, G and B are 0 and RGBA gets the alpha, as in the reference host. They were the
-// alpha before, so an alpha-only Roto merged over a plate gave a white matte instead of a black one (#170).
+// alpha before, so an alpha-only Roto merged over a plate gave a white matte instead of a black one (#170). In the
+// nodes of a project saved by Natron 2.5 or earlier, they are still the alpha (eAlphaToColorCopyAlpha, #2499).
 template <typename PIX>
 static void
 checkAlphaConversion(ImageBitDepthEnum depth,
-                     float maxValue)
+                     float maxValue,
+                     AlphaToColorEnum alphaToColor)
 {
     const RectI bounds(-2, -1, 6, 5);
     const RectD rod( bounds.x1, bounds.y1, bounds.x2, bounds.y2 );
@@ -542,13 +544,17 @@ checkAlphaConversion(ImageBitDepthEnum depth,
         const int nComps = comps.getNumComponents();
         Image dst(comps, rod, bounds, 0, 1., depth, eImagePremultiplicationPremultiplied, eImageFieldingOrderNone, false);
         dst.fill(bounds, 1., 1., 1., 1.);
-        src.convertToFormat(bounds, eViewerColorSpaceLinear, eViewerColorSpaceLinear, -1, false, false, &dst);
+        src.convertToFormat(bounds, eViewerColorSpaceLinear, eViewerColorSpaceLinear, -1, false, false, alphaToColor, &dst);
         Image::ReadAccess acc( &dst );
         for (int y = bounds.y1; y < bounds.y2; ++y) {
             for (int x = bounds.x1; x < bounds.x2; ++x) {
                 const PIX* p = (const PIX*)acc.pixelAt(x, y);
                 for (int c = 0; c < 3; ++c) {
-                    ASSERT_EQ(0, p[c]) << "nComps=" << nComps << " channel " << c << " at (" << x << "," << y << ")";
+                    if (alphaToColor == eAlphaToColorCopyAlpha) {
+                        ASSERT_NEAR(expectedAlpha, p[c] / maxValue, 1e-6) << "nComps=" << nComps << " channel " << c << " at (" << x << "," << y << ")";
+                    } else {
+                        ASSERT_EQ(0, p[c]) << "nComps=" << nComps << " channel " << c << " at (" << x << "," << y << ")";
+                    }
                 }
                 if (nComps == 4) {
                     ASSERT_NEAR(expectedAlpha, p[3] / maxValue, 1e-6) << "alpha at (" << x << "," << y << ")";
@@ -560,15 +566,124 @@ checkAlphaConversion(ImageBitDepthEnum depth,
 
 TEST(ImageConvertTest, AlphaToColourIsBlackFloat)
 {
-    checkAlphaConversion<float>(eImageBitDepthFloat, 1.f);
+    checkAlphaConversion<float>(eImageBitDepthFloat, 1.f, eAlphaToColorBlack);
+}
+
+TEST(ImageConvertTest, AlphaToColourCopiesAlphaFloat)
+{
+    checkAlphaConversion<float>(eImageBitDepthFloat, 1.f, eAlphaToColorCopyAlpha);
 }
 
 TEST(ImageConvertTest, AlphaToColourIsBlackByte)
 {
-    checkAlphaConversion<unsigned char>(eImageBitDepthByte, 255.f);
+    checkAlphaConversion<unsigned char>(eImageBitDepthByte, 255.f, eAlphaToColorBlack);
+}
+
+TEST(ImageConvertTest, AlphaToColourCopiesAlphaByte)
+{
+    checkAlphaConversion<unsigned char>(eImageBitDepthByte, 255.f, eAlphaToColorCopyAlpha);
 }
 
 TEST(ImageConvertTest, AlphaToColourIsBlackShort)
 {
-    checkAlphaConversion<unsigned short>(eImageBitDepthShort, 65535.f);
+    checkAlphaConversion<unsigned short>(eImageBitDepthShort, 65535.f, eAlphaToColorBlack);
+}
+
+TEST(ImageConvertTest, AlphaToColourCopiesAlphaShort)
+{
+    checkAlphaConversion<unsigned short>(eImageBitDepthShort, 65535.f, eAlphaToColorCopyAlpha);
+}
+
+// A one-channel plane that isn't alpha (depth.Z) converted to RGBA, RGB or XY has its value in every channel, the alpha
+// of RGBA included, as in Natron 2.5 and the reference host, also with a 0 alpha for RGB to RGBA (useAlpha0, the
+// Roto background) and in a project saved by Natron 2.5 (eAlphaToColorCopyAlpha). Natron 2.6 made it black before
+// #2554, as an alpha-only image.
+template <typename PIX>
+static void
+checkOneChannelConversion(ImageBitDepthEnum depth,
+                          float maxValue,
+                          AlphaToColorEnum alphaToColor,
+                          bool useAlpha0)
+{
+    const RectI bounds(-2, -1, 6, 5);
+    const RectD rod( bounds.x1, bounds.y1, bounds.x2, bounds.y2 );
+    const ImagePlaneDesc depthPlane( "depth", "depth", "Z", std::vector<std::string>(1, "Z") );
+    ASSERT_FALSE( depthPlane.isAlphaOnly() );
+    Image src(depthPlane, rod, bounds, 0, 1., depth, eImagePremultiplicationOpaque, eImageFieldingOrderNone, false);
+    const float value = 0.6f;
+    src.fill(bounds, value, value, value, value);
+    float expected;
+    {
+        Image::ReadAccess srcAcc( &src );
+        expected = *(const PIX*)srcAcc.pixelAt(bounds.x1, bounds.y1) / maxValue; // the value in the source depth
+    }
+    ASSERT_NEAR(value, expected, 1. / 255);
+    const ImagePlaneDesc dstComps[] = {
+        ImagePlaneDesc::getRGBAComponents(), ImagePlaneDesc::getRGBComponents(), ImagePlaneDesc::getXYComponents()
+    };
+    for (const ImagePlaneDesc& comps : dstComps) {
+        const int nComps = comps.getNumComponents();
+        Image dst(comps, rod, bounds, 0, 1., depth, eImagePremultiplicationOpaque, eImageFieldingOrderNone, false);
+        dst.fill(bounds, 1., 1., 1., 1.);
+        if (useAlpha0) {
+            src.convertToFormatAlpha0(bounds, eViewerColorSpaceLinear, eViewerColorSpaceLinear, -1, false, false, alphaToColor, &dst);
+        } else {
+            src.convertToFormat(bounds, eViewerColorSpaceLinear, eViewerColorSpaceLinear, -1, false, false, alphaToColor, &dst);
+        }
+        Image::ReadAccess acc( &dst );
+        for (int y = bounds.y1; y < bounds.y2; ++y) {
+            for (int x = bounds.x1; x < bounds.x2; ++x) {
+                const PIX* p = (const PIX*)acc.pixelAt(x, y);
+                for (int c = 0; c < nComps; ++c) {
+                    ASSERT_NEAR(expected, p[c] / maxValue, 1e-6) << "nComps=" << nComps << " channel " << c << " at (" << x << "," << y << ")";
+                }
+            }
+        }
+    }
+}
+
+TEST(ImageConvertTest, OneChannelToColourEveryChannelFloat)
+{
+    checkOneChannelConversion<float>(eImageBitDepthFloat, 1.f, eAlphaToColorBlack, false);
+    checkOneChannelConversion<float>(eImageBitDepthFloat, 1.f, eAlphaToColorBlack, true);
+    checkOneChannelConversion<float>(eImageBitDepthFloat, 1.f, eAlphaToColorCopyAlpha, false);
+}
+
+TEST(ImageConvertTest, OneChannelToColourEveryChannelByte)
+{
+    checkOneChannelConversion<unsigned char>(eImageBitDepthByte, 255.f, eAlphaToColorBlack, false);
+    checkOneChannelConversion<unsigned char>(eImageBitDepthByte, 255.f, eAlphaToColorBlack, true);
+    checkOneChannelConversion<unsigned char>(eImageBitDepthByte, 255.f, eAlphaToColorCopyAlpha, false);
+}
+
+TEST(ImageConvertTest, OneChannelToColourEveryChannelShort)
+{
+    checkOneChannelConversion<unsigned short>(eImageBitDepthShort, 65535.f, eAlphaToColorBlack, false);
+    checkOneChannelConversion<unsigned short>(eImageBitDepthShort, 65535.f, eAlphaToColorBlack, true);
+    checkOneChannelConversion<unsigned short>(eImageBitDepthShort, 65535.f, eAlphaToColorCopyAlpha, false);
+}
+
+// R, G and B of a one-channel plane that isn't alpha go through the colour-space conversion of RGB; its alpha
+// doesn't: a float depth.Z of 0.6 converted from linear to an sRGB byte RGBA image gives sRGB(0.6) = 203 in R, G
+// and B (dithered, so within 1) and 0.6 * 255 = 153 in the alpha
+TEST(ImageConvertTest, OneChannelToColourColorSpace)
+{
+    const RectI bounds(0, 0, 8, 4);
+    const RectD rod( bounds.x1, bounds.y1, bounds.x2, bounds.y2 );
+    const ImagePlaneDesc depthPlane( "depth", "depth", "Z", std::vector<std::string>(1, "Z") );
+    Image src(depthPlane, rod, bounds, 0, 1., eImageBitDepthFloat, eImagePremultiplicationOpaque, eImageFieldingOrderNone, false);
+    src.fill(bounds, 0.6f, 0.6f, 0.6f, 0.6f);
+    Image dst(ImagePlaneDesc::getRGBAComponents(), rod, bounds, 0, 1., eImageBitDepthByte, eImagePremultiplicationOpaque, eImageFieldingOrderNone, false);
+    dst.fill(bounds, 0., 0., 0., 0.);
+    src.convertToFormat(bounds, eViewerColorSpaceLinear, eViewerColorSpaceSRGB, -1, false, false, eAlphaToColorBlack, &dst);
+    Image::ReadAccess acc( &dst );
+    for (int y = bounds.y1; y < bounds.y2; ++y) {
+        for (int x = bounds.x1; x < bounds.x2; ++x) {
+            const unsigned char* p = (const unsigned char*)acc.pixelAt(x, y);
+            for (int c = 0; c < 3; ++c) {
+                ASSERT_NEAR(203, p[c], 1) << "channel " << c << " at (" << x << "," << y << ")";
+            }
+            ASSERT_EQ(153, p[3]) << "alpha at (" << x << "," << y << ")";
+        }
+    }
 }

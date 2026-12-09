@@ -1,7 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
- * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
+ * (C) 2018-2027 The Natron developers
  *
  * Natron is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -26,6 +25,7 @@
 #include "PythonUndoGroup.h"
 
 #include <algorithm>
+#include <optional>
 #include <set>
 
 #include <QDebug>
@@ -35,6 +35,7 @@
 #include "Engine/KnobTypes.h"
 #include "Engine/Curve.h"
 #include "Engine/Node.h"
+#include "Engine/NodeGroup.h"
 #include "Engine/ViewIdx.h"
 
 NATRON_NAMESPACE_ENTER
@@ -61,6 +62,18 @@ PythonUndoGroupCommand::~PythonUndoGroupCommand()
     }
 }
 
+namespace {
+// The link of the dimension of knob, unless the selection makes it (the undo group neither records nor restores those)
+std::pair<int, KnobIPtr>
+linkOf(const KnobIPtr& knob,
+       int dimension)
+{
+    const std::pair<int, KnobIPtr> master = knob->getMaster(dimension);
+
+    return RotoContext::isSelectionLink(knob, master.second) ? std::make_pair( -1, KnobIPtr() ) : master;
+}
+}
+
 bool
 PythonUndoGroupCommand::getKnobState(const KnobIPtr& knob,
                                      KnobState* state)
@@ -76,7 +89,7 @@ PythonUndoGroupCommand::getKnobState(const KnobIPtr& knob,
     for (int i = 0; i < nDims; ++i) {
         state->expressions[i] = knob->getExpression(i);
         state->expressionsHaveRet[i] = knob->isExpressionUsingRetVariable(i);
-        std::pair<int, KnobIPtr> master = knob->getMaster(i);
+        const std::pair<int, KnobIPtr> master = linkOf(knob, i);
         state->masters[i] = std::make_pair( master.first, KnobIWPtr(master.second) );
         // The copy keeps the values and the animation; the expressions are recorded above, and set back on the
         // knob itself (setKnobState()). The copy has no holder: setExpression() can't make the function of the
@@ -118,6 +131,22 @@ sameValues(const KnobIPtr& a,
 }
 
 bool
+PythonUndoGroupCommand::sameKnobState(const KnobState& a,
+                                      const KnobState& b)
+{
+    for (std::size_t i = 0; i < a.expressions.size() && i < b.expressions.size(); ++i) {
+        const KnobIPtr masterA = a.masters[i].second.lock();
+        if ( (a.expressions[i] != b.expressions[i]) || ( masterA != b.masters[i].second.lock() ) ||
+             ( masterA && (a.masters[i].first != b.masters[i].first) ) ) {
+            return false;
+        }
+    }
+    // the parametric and bytes knobs are not compared
+    return sameValues<int>(a.copy, b.copy) && sameValues<bool>(a.copy, b.copy) &&
+           sameValues<double>(a.copy, b.copy) && sameValues<std::string>(a.copy, b.copy);
+}
+
+bool
 PythonUndoGroupCommand::knobHasState(const KnobIPtr& knob,
                                      const KnobState& state)
 {
@@ -126,15 +155,8 @@ PythonUndoGroupCommand::knobHasState(const KnobIPtr& knob,
     if ( !getKnobState(knob, &current) ) {
         return true;
     }
-    for (std::size_t i = 0; i < state.expressions.size() && i < current.expressions.size(); ++i) {
-        if ( (state.expressions[i] != current.expressions[i]) || (state.masters[i].first != current.masters[i].first) ||
-             (state.masters[i].second.lock() != current.masters[i].second.lock()) ) {
-            return false;
-        }
-    }
-    // the parametric and bytes knobs are not compared
-    return sameValues<int>(current.copy, state.copy) && sameValues<bool>(current.copy, state.copy) &&
-           sameValues<double>(current.copy, state.copy) && sameValues<std::string>(current.copy, state.copy);
+
+    return sameKnobState(current, state);
 }
 
 void
@@ -144,9 +166,9 @@ PythonUndoGroupCommand::setKnobState(const KnobIPtr& knob,
     // the links first: a slave gets its master's values
     const int nDims = std::min( knob->getDimension(), (int)state.masters.size() );
     for (int i = 0; i < nDims; ++i) {
-        std::pair<int, KnobIPtr> current = knob->getMaster(i);
+        const std::pair<int, KnobIPtr> current = linkOf(knob, i);
         KnobIPtr master = state.masters[i].second.lock();
-        if ( (current.second == master) && (current.first == state.masters[i].first) ) {
+        if ( (current.second == master) && ( !master || (current.first == state.masters[i].first) ) ) {
             continue;
         }
         if (current.second) {
@@ -175,13 +197,42 @@ PythonUndoGroupCommand::setKnobState(const KnobIPtr& knob,
 }
 
 void
-PythonUndoGroupCommand::recordKnob(const KnobIPtr& knob)
+PythonUndoGroupCommand::recordKnob(const KnobIPtr& knob,
+                                   const PythonUndoGroupCommands& later)
 {
-    if ( !knob || !_recordedKnobs.insert( knob.get() ).second ) {
+    if (!knob) {
+        return;
+    }
+    // the later commands that changed the knob, before this change: this one takes their records, and the state
+    // before the first of them
+    std::optional<KnobState> before;
+    RotoItemKnobStates items;
+    for (const std::shared_ptr<PythonUndoGroupCommand>& command : later) {
+        for (auto it = command->_knobs.begin(); it != command->_knobs.end(); ++it) {
+            if (it->knob.lock() == knob) {
+                if (!before) {
+                    before = it->before;
+                    items = it->items;
+                }
+                command->_knobs.erase(it);
+                command->_recordedKnobs.erase( knob.get() );
+                break;
+            }
+        }
+    }
+    if ( !_recordedKnobs.insert( knob.get() ).second ) {
         return; // the state before the group is already recorded
     }
     KnobRecord r;
     r.knob = knob;
+    if (before) {
+        r.before = *before;
+        r.items = items;
+        _knobs.push_back(r);
+
+        return;
+    }
+    r.items.record(knob);
     if ( !getKnobState(knob, &r.before) ) {
         // a knob without values (button, separator, page...), or a type that cannot be copied
         qDebug() << "Undo group: the changes of" << knob->getName().c_str() << "(" << knob->typeName().c_str() << ") are not recorded";
@@ -192,14 +243,33 @@ PythonUndoGroupCommand::recordKnob(const KnobIPtr& knob)
 }
 
 void
-PythonUndoGroupCommand::recordInputs(const NodePtr& node)
+PythonUndoGroupCommand::recordInputs(const NodePtr& node,
+                                     const PythonUndoGroupCommands& later)
 {
-    if ( !node || !_recordedInputs.insert( node.get() ).second ) {
+    if (!node) {
+        return;
+    }
+    // as recordKnob(), but the later command keeps the record, marked taken: its redo() sets the inputs after the
+    // script (finish()), which the redo of a node change of its own may have changed (Node::activate() and
+    // deactivate() change the inputs of the outputs)
+    std::optional<std::vector<NodeWPtr> > before;
+    for (const std::shared_ptr<PythonUndoGroupCommand>& command : later) {
+        for (InputsRecord& r : command->_inputs) {
+            if ( !r.taken && (r.node.lock() == node) ) {
+                if (!before) {
+                    before = r.before;
+                }
+                r.taken = true;
+                break;
+            }
+        }
+    }
+    if ( !_recordedInputs.insert( node.get() ).second ) {
         return;
     }
     InputsRecord r;
     r.node = node;
-    r.before = node->getInputs_copy();
+    r.before = before ? *before : node->getInputs_copy();
     _inputs.push_back(r);
 }
 
@@ -216,12 +286,49 @@ PythonUndoGroupCommand::recordNodeCreated(const NodePtr& node)
     _nodes.push_back(r);
 }
 
+// whether n is node, or a node inside it (a Group), at any depth
+static bool
+isInNode(const NodePtr& n,
+         const NodePtr& node)
+{
+    for (NodePtr current = n; current; ) {
+        if (current == node) {
+            return true;
+        }
+        NodeGroupPtr group = std::dynamic_pointer_cast<NodeGroup>( current->getGroup() );
+        current = group ? group->getNode() : NodePtr();
+    }
+
+    return false;
+}
+
 void
 PythonUndoGroupCommand::deleteNode(const NodePtr& node,
-                                   bool autoReconnect)
+                                   bool autoReconnect,
+                                   const PythonUndoGroupCommands& later)
 {
     if (!node) {
         return;
+    }
+    // The connections that the deletion changes (Node::deactivate() disconnects the outputs, or reconnects them to
+    // the input), as the inputs that the Python API changes: so they compose with the later commands too
+    NodesWList outputs;
+    node->getOutputs_mt_safe(outputs);
+    for (const NodeWPtr& output : outputs) {
+        recordInputs(output.lock(), later);
+    }
+    recordInputs(node, later);
+    // A later command that created the node, or a node inside it (a Group) at any depth, gives its record: this
+    // command then creates and deletes it
+    for (const std::shared_ptr<PythonUndoGroupCommand>& command : later) {
+        for (auto it = command->_nodes.begin(); it != command->_nodes.end(); ) {
+            if ( isInNode(it->node.lock(), node) ) {
+                _nodes.push_back(*it);
+                it = command->_nodes.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
     NodeRecord r;
     r.node = node;
@@ -239,22 +346,51 @@ PythonUndoGroupCommand::deleteNode(const NodePtr& node,
 bool
 PythonUndoGroupCommand::isEmpty() const
 {
-    return _knobs.empty() && _inputs.empty() && _nodes.empty();
+    // the taken records alone change nothing: the script's command restores them
+    const bool noInputs = std::all_of( _inputs.begin(), _inputs.end(), [](const InputsRecord& r) { return r.taken; } );
+
+    return _knobs.empty() && noInputs && _nodes.empty();
 }
 
 void
-PythonUndoGroupCommand::finish()
+PythonUndoGroupCommand::finish(const PythonUndoGroupCommands& later)
 {
+    // The later commands are undone first, from the last to the first: the state after this group is the one that
+    // their undo gives (restoreKnobs() keeps a knob changed since a command, restoreInputs() always restores).
     for (std::list<KnobRecord>::iterator it = _knobs.begin(); it != _knobs.end(); ++it) {
         KnobIPtr knob = it->knob.lock();
-        if (knob) {
-            getKnobState(knob, &it->after);
+        if (!knob) {
+            continue;
+        }
+        getKnobState(knob, &it->after);
+        for (auto command = later.rbegin(); command != later.rend(); ++command) {
+            for (const KnobRecord& r : (*command)->_knobs) {
+                if ( r.before.copy && r.after.copy && (r.knob.lock() == knob) && sameKnobState(it->after, r.after) ) {
+                    it->after = r.before;
+                }
+            }
         }
     }
     for (std::list<InputsRecord>::iterator it = _inputs.begin(); it != _inputs.end(); ++it) {
         NodePtr node = it->node.lock();
-        if (node) {
-            it->after = node->getInputs_copy();
+        if (!node) {
+            continue;
+        }
+        it->after = node->getInputs_copy();
+        for (auto command = later.rbegin(); command != later.rend(); ++command) {
+            for (const InputsRecord& r : (*command)->_inputs) {
+                if ( !r.taken && (r.node.lock() == node) ) {
+                    it->after = r.before;
+                }
+            }
+        }
+        // the records taken over: redone after this command, they set the same inputs
+        for (const std::shared_ptr<PythonUndoGroupCommand>& command : later) {
+            for (InputsRecord& r : command->_inputs) {
+                if ( r.taken && (r.node.lock() == node) ) {
+                    r.after = it->after;
+                }
+            }
         }
     }
 }
@@ -279,6 +415,10 @@ PythonUndoGroupCommand::restoreKnobs(bool after)
             continue;
         }
         setKnobState(knob, state);
+        if (!after) {
+            // the selected Roto items that kept their own value get it back
+            it->items.restore();
+        }
         if ( knob->getHolder() ) {
             holders.insert( knob->getHolder() );
         }
@@ -293,7 +433,7 @@ PythonUndoGroupCommand::restoreInputs(bool after)
 {
     for (std::list<InputsRecord>::reverse_iterator it = _inputs.rbegin(); it != _inputs.rend(); ++it) {
         NodePtr node = it->node.lock();
-        if (!node) {
+        if ( !node || (it->taken && !after) ) {
             continue;
         }
         const std::vector<NodeWPtr>& inputs = after ? it->after : it->before;

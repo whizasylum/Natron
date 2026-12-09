@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2026 The Natron developers
+ * (C) 2018-2027 The Natron developers
  *
  * Natron is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -243,6 +243,14 @@ TEST_F(OfxClipRoDView, ClipRoDOfEachView)
         resetCounters("render", view);
         EXPECT_TRUE( bool( NatronTestPlugin::renderFrame(reader, kTime, true, AbortableRenderInfoPtr(), nullptr, view) ) ) << "view " << view;
         expectClipRoDs("render", view);
+    }
+    // the test plug-ins write their output: a node whose output contained NaN values (uninitialised memory,
+    // #2571) would have a persistent warning
+    EXPECT_FALSE( reader->hasPersistentMessage() );
+    for (int inputNb = 0; inputNb < join->getNInputs(); ++inputNb) {
+        NodePtr generator = join->getInput(inputNb);
+        ASSERT_TRUE( bool(generator) ) << "input " << inputNb;
+        EXPECT_FALSE( generator->hasPersistentMessage() ) << "input " << inputNb;
     }
 }
 

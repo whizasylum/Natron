@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
+ * (C) 2018-2027 The Natron developers
  * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
  *
  * Natron is free software: you can redistribute it and/or modify
@@ -131,6 +131,12 @@ ImagePlaneDesc::isColorPlane() const
 }
 
 
+
+bool
+ImagePlaneDesc::isAlphaOnly() const
+{
+    return _channels.size() == 1 && _channels[0] == alphaComps[0];
+}
 
 bool
 ImagePlaneDesc::operator==(const ImagePlaneDesc& other) const

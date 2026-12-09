@@ -43,8 +43,10 @@ on:
 permissions:
   contents: read
 
+# One group per event (#2497): a manual run can't replace a waiting weekly run, nor the reverse;
+# manual runs still run one at a time per ref.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -172,6 +174,8 @@ jobs:
           sparse-checkout: |
             .github/workflows/attach_to_prerelease.sh
             .github/workflows/publish_weekly.sh
+            .github/workflows/version_feed.sh
+            Global/Macros.h
             .github/workflows/sdk_release.sh
             tools/jenkins/macos-release.sh
           sparse-checkout-cone-mode: false

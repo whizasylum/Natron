@@ -1,7 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
- * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
+ * (C) 2018-2027 The Natron developers
  *
  * Natron is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -173,6 +172,9 @@ TEST_F(CacheHolderID, CleanupOfDestroyedNodeKeepsEntriesOfNewNodeWithSameName)
     ASSERT_EQ( scriptName, node->getScriptName() );
     EXPECT_NE( destroyedCacheID, node->getCacheID() );
 
+    // No trim of the node cache, whatever memory the machine has free (MemoryPressureMonitor)
+    NatronTest::ScopedMemoryPressure noPressure(eMemoryPressureLevelNormal);
+    ASSERT_TRUE( noPressure.isValid() );
     // The hash of the node: a request queued for a change of its hash can't remove the entries
     const U64 nodeHash = node->getHashValue();
     const ImageKey imageKey(node.get(), nodeHash, false, 0., ViewIdx(0), 1., false, false);
@@ -193,8 +195,6 @@ TEST_F(CacheHolderID, CleanupOfDestroyedNodeKeepsEntriesOfNewNodeWithSameName)
         ASSERT_TRUE( bool(texture) );
         texture->allocateMemory();
     }
-    // The node cache last: creating an entry in any cache evicts entries of the node cache while the free RAM of the
-    // system is below the "System RAM to keep free" preference (AppManager::checkCacheFreeMemoryIsGoodEnough())
     {
         ImagePtr image;
         ASSERT_FALSE( appPTR->getImageOrCreate(imageKey, makeImageParams(), &image) );

@@ -1,7 +1,8 @@
 #!/bin/bash
 # ***** BEGIN LICENSE BLOCK *****
 # This file is part of Natron <http://www.natron.fr/>,
-# Copyright (C) 2016 INRIA and Alexandre Gauthier
+# Copyright (C) 2018-2027 The Natron developers
+# Copyright (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
 #
 # Natron is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -371,6 +372,11 @@ echo "Done"
 
 # every bundled library has a licence entry (#2228)
 "$CWD"/check-licenses.sh "$TMP_PATH/Natron" "${TMP_PORTABLE_DIR}/bin" "${TMP_PORTABLE_DIR}/Plugins/OFX/Natron/"*.ofx.bundle/Contents/"${OFX_ARCHDIR}"
+# GPL packages: the bundled LibRaw has both GPL demosaic packs (AMaZE included), as the licence
+# notices say
+if [ "${NATRON_LICENSE:-}" = "GPL" ]; then
+    "$CWD"/check-gpl-libraw.sh "${TMP_PORTABLE_DIR}"
+fi
 
 # A COMMERCIAL build must not contain or link any GPL library (#1302, #1177). This runs on the
 # finished tree (after Mesa, the docs and pip), just before it is zipped: it inspects the contents
@@ -395,7 +401,23 @@ NATRON_ISS_ARCH=x64
 if [ "$ARCH" = "aarch64" ]; then
     NATRON_ISS_ARCH=arm64
 fi
-(cd "${NATRON_ISS_DIR}" && MSYS2_ARG_CONV_EXCL='*' "${ISCC_BIN}" /Q "/DNatronArch=${NATRON_ISS_ARCH}" "/DNatronSource=$(cygpath -w "${TMP_PORTABLE_DIR}")" "/O$(cygpath -w "${BUILD_ARCHIVE_DIRECTORY}")" "/F${INSTALLER_BASENAME}-Setup" Natron.iss)
+# The licence page shows both licences: the source code is GPL 2.0 or later, and the package is
+# distributed under the GPL 3.0 as a whole (the same notice as the About window's "License" tab,
+# Gui/AboutWindow.cpp, and README.md: keep them in step)
+NATRON_ISS_LICENSE="${TMP_PATH}/Natron-Setup-LICENSE.txt"
+{
+    echo "Natron's source code is licensed under the GNU General Public License, version 2 or (at your"
+    echo "option) any later version. The binary packages distributed by the Natron developers also contain"
+    echo "components under the GPL 3.0, the LGPL 3.0 and the Apache 2.0 licence, so they are distributed"
+    echo "under the GPL 3.0 as a whole. Both licences follow: version 2, then version 3."
+    echo
+    echo
+    cat "${TMP_PORTABLE_DIR}/docs/LICENSE.txt"
+    echo
+    echo
+    cat "${TMP_PORTABLE_DIR}/docs/LICENSE-GPL-3.0.txt"
+} > "${NATRON_ISS_LICENSE}"
+(cd "${NATRON_ISS_DIR}" && MSYS2_ARG_CONV_EXCL='*' "${ISCC_BIN}" /Q "/DNatronArch=${NATRON_ISS_ARCH}" "/DNatronSource=$(cygpath -w "${TMP_PORTABLE_DIR}")" "/DNatronLicense=$(cygpath -w "${NATRON_ISS_LICENSE}")" "/O$(cygpath -w "${BUILD_ARCHIVE_DIRECTORY}")" "/F${INSTALLER_BASENAME}-Setup" Natron.iss)
 if [ ! -f "${BUILD_ARCHIVE_DIRECTORY}/${INSTALLER_BASENAME}-Setup.exe" ]; then
     echo "Error: ISCC did not make ${BUILD_ARCHIVE_DIRECTORY}/${INSTALLER_BASENAME}-Setup.exe"
     exit 1

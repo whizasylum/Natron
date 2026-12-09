@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
+ * (C) 2018-2027 The Natron developers
  * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
  *
  * Natron is free software: you can redistribute it and/or modify
@@ -96,6 +96,9 @@ public:
     virtual ~RotoItem();
 
     virtual void clone(const RotoItem*  other);
+
+    // clone(), but the item keeps its parent layer, its name and its label (the panel's paste onto an item)
+    void cloneKeepingPlace(const RotoItem* other);
 
     ///only callable on the main-thread
     bool setScriptName(const std::string & name);

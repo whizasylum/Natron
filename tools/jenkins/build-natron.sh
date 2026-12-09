@@ -1,7 +1,8 @@
 #!/bin/bash
 # ***** BEGIN LICENSE BLOCK *****
 # This file is part of Natron <http://www.natron.fr/>,
-# Copyright (C) 2013-2018 INRIA and Alexandre Gauthier
+# Copyright (C) 2018-2027 The Natron developers
+# Copyright (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
 #
 # Natron is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -214,8 +215,16 @@ case "$NATRON_BUILD_CONFIG" in
         fi
         CMAKE_FLAGS+=(-DNATRON_BUILD_CONFIG="$NATRON_BUILD_CONFIG" -DNATRON_BUILD_NUMBER="$NATRON_BUILD_NUMBER")
         ;;
-    SNAPSHOT|STABLE)
-        CMAKE_FLAGS+=(-DNATRON_BUILD_CONFIG="$NATRON_BUILD_CONFIG")
+    SNAPSHOT)
+        CMAKE_FLAGS+=(-DNATRON_BUILD_CONFIG=SNAPSHOT)
+        # its date (CURRENT_DATE is YYYYMMDDHHMM, common.sh), that the update check compares with the latest
+        # weekly build's (LATEST_WEEKLY-<os>-<arch>.txt: the date of the weekly run, never later than this one)
+        if [[ ${CURRENT_DATE:-} =~ ^[0-9]{8} ]]; then
+            CMAKE_FLAGS+=(-DNATRON_BUILD_DATE="${CURRENT_DATE:0:8}")
+        fi
+        ;;
+    STABLE)
+        CMAKE_FLAGS+=(-DNATRON_BUILD_CONFIG=STABLE)
         ;;
     CUSTOM)
         if [ -z "${NATRON_CUSTOM_BUILD_USER_NAME:-}" ]; then
@@ -225,13 +234,6 @@ case "$NATRON_BUILD_CONFIG" in
         CMAKE_FLAGS+=(-DNATRON_BUILD_CONFIG=CUSTOM -DNATRON_CUSTOM_BUILD_USER_NAME="$NATRON_CUSTOM_BUILD_USER_NAME")
         ;;
 esac
-
-# OpenMP (openMVG, for the tracker): off only when the compiler has none (COMPILER=clang, see compiler-common.sh)
-if [ "$COMPILER" = "clang" ]; then
-    CMAKE_FLAGS+=(-DNATRON_USE_OPENMP=OFF)
-else
-    CMAKE_FLAGS+=(-DNATRON_USE_OPENMP=ON)
-fi
 
 if [ "$COMPILE_TYPE" != "debug" ]; then
     # No assertions. No fast math (the release builds use -O3 without it):
@@ -291,7 +293,6 @@ if [ "$PKGOS" = "OSX" ]; then
     cp -a "$CMAKE_APP_CONTENTS/Resources/." "$RES_DIR/"
     cp -a "$CMAKE_APP_CONTENTS/Plugins/PyPlugs" "$TMP_BINARIES_PATH/PyPlugs"
     cp "$CMAKE_APP_CONTENTS/Plugins/natron_convert_project.py" "$TMP_BINARIES_PATH/"
-    cp LICENSE.txt "$TMP_BINARIES_PATH/docs/natron/"
     cp Gui/Resources/Images/splashscreen.* "$TMP_BINARIES_PATH/"
 else
     cp -a "$CMAKE_INSTALL_DIR/bin/." "$TMP_BINARIES_PATH/bin/"
@@ -336,8 +337,9 @@ if [ "$PKGOS" = "Linux" ]; then
         # the time limit (the x86_64 build runs it under valgrind)
         run_with_backtrace 1800 env LD_LIBRARY_PATH="$SDK_HOME/lib:$FFMPEG_PATH/lib:$LIBRAW_PATH/lib:$QTDIR/lib" "${TEST_BINARY_TO_RUN}"
     else
-        # without the tests that are too slow under valgrind (NATRON_VALGRIND_GTEST_FILTER, common.sh)
-        run_with_backtrace 1800 env GTEST_FILTER="$NATRON_VALGRIND_GTEST_FILTER" LD_LIBRARY_PATH="$SDK_HOME/lib:$FFMPEG_PATH/lib:$LIBRAW_PATH/lib:$QTDIR/lib" valgrind --tool=memcheck --suppressions="$INC_PATH/natron/valgrind-python${PYV}.supp" "${TEST_BINARY_TO_RUN}"
+        # without the tests that are too slow under valgrind (NATRON_VALGRIND_GTEST_FILTER, common.sh);
+        # the suite took 21 min under valgrind on a GitHub x86_64 runner on 2026-12-06, 30 min on 2026-12-09
+        run_with_backtrace 3600 env GTEST_FILTER="$NATRON_VALGRIND_GTEST_FILTER" LD_LIBRARY_PATH="$SDK_HOME/lib:$FFMPEG_PATH/lib:$LIBRAW_PATH/lib:$QTDIR/lib" valgrind --tool=memcheck --suppressions="$INC_PATH/natron/valgrind-python${PYV}.supp" "${TEST_BINARY_TO_RUN}"
     fi
     rm -f lib || true
     # ITS NOT POSSIBLE TO RUN THE WIN TESTS HERE, DO IT IN THE INSTALLER SCRIPT

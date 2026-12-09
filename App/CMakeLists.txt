@@ -1,7 +1,6 @@
 # ***** BEGIN LICENSE BLOCK *****
 # This file is part of Natron <https://natrongithub.github.io/>,
-# (C) 2018-2023 The Natron developers
-# (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
+# (C) 2018-2027 The Natron developers
 #
 # Natron is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -209,7 +208,8 @@ if(NATRON_INSTALL_PYPLUGSDIR)
     install(FILES ../tools/natron_convert_project.py DESTINATION "${_natron_pymodulesdir}")
 endif()
 if(NATRON_INSTALL_DOCDIR)
-    install(FILES ../LICENSE.txt DESTINATION "${NATRON_INSTALL_DOCDIR}")
+    # the source code is GPL 2.0 or later, the binary packages GPL 3.0 as a whole: both texts
+    install(FILES ../LICENSE.txt ../tools/license/components/LICENSE-GPL-3.0.txt DESTINATION "${NATRON_INSTALL_DOCDIR}")
 endif()
 
 if(NATRON_INSTALL_LAYOUT STREQUAL "FHS")

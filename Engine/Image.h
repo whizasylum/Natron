@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
+ * (C) 2018-2027 The Natron developers
  * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
  *
  * Natron is free software: you can redistribute it and/or modify
@@ -573,6 +573,7 @@ private:
                                         ViewerColorSpaceEnum dstColorSpace,
                                         int channelForAlpha,
                                         bool useAlpha0,
+                                        AlphaToColorEnum alphaToColor,
                                         bool copyBitmap,
                                         bool requiresUnpremult);
 
@@ -585,6 +586,7 @@ private:
                                                     ViewerColorSpaceEnum srcColorSpace,
                                                     ViewerColorSpaceEnum dstColorSpace,
                                                     bool useAlpha0,
+                                                    AlphaToColorEnum alphaToColor,
                                                     bool copyBitmap,
                                                     int channelForAlpha);
 
@@ -596,6 +598,7 @@ private:
                                                      Image & dstImg,
                                                      bool copyBitmap,
                                                      bool useAlpha0,
+                                                     AlphaToColorEnum alphaToColor,
                                                      ViewerColorSpaceEnum srcColorSpace,
                                                      ViewerColorSpaceEnum dstColorSpace,
                                                      int channelForAlpha);
@@ -609,6 +612,7 @@ private:
                                                 ViewerColorSpaceEnum dstColorSpace,
                                                 int channelForAlpha,
                                                 bool useAlpha0,
+                                                AlphaToColorEnum alphaToColor,
                                                 bool copyBitmap,
                                                 bool requiresUnpremult);
 
@@ -783,7 +787,11 @@ public:
      * 2) RGBA to alpha
      * 3) RGB to RGBA
      * 4) RGB to alpha
-     * 5) alpha to RGB or RGBA: an alpha-only image has no colour channel, so R, G and B are 0 (RGBA gets the alpha)
+     * 5) alpha to RGB or RGBA: an alpha-only image has no color channel, so R, G and B are 0 (RGBA gets the alpha), or
+     *    the alpha with eAlphaToColorCopyAlpha, as in Natron 2.5 and earlier (see Project::getAlphaToColor())
+     * 6) a one-channel plane that isn't alpha-only (depth.Z, ImagePlaneDesc::isAlphaOnly()) to RGB or RGBA: its value
+     *    in every channel, R, G and B converted like those of an RGB image (colour spaces, dithering), as in Natron 2.5
+     *    and the reference host; with eAlphaToColorCopyAlpha, copied as in case 5)
      *
      * Also this function converts to the output bit depth.
      *
@@ -804,6 +812,8 @@ public:
      * @param requiresUnpremult If true, if a component conversion from RGBA to RGB happens
      * the RGB channels will be divided by the alpha channel when copied to the output image.
      *
+     * @param alphaToColor The R, G and B of case 5), and the conversion of case 6).
+     *
      * Note that this function is mainly used for the following conversion:
      * RGBA --> Alpha
      * or bit depth conversion
@@ -815,6 +825,7 @@ public:
                          int channelForAlpha,
                          bool copyBitMap,
                          bool requiresUnpremult,
+                         AlphaToColorEnum alphaToColor,
                          Image* dstImg) const;
 
     void convertToFormatAlpha0(const RectI & renderWindow,
@@ -823,6 +834,7 @@ public:
                                int channelForAlpha,
                                bool copyBitMap,
                                bool requiresUnpremult,
+                               AlphaToColorEnum alphaToColor,
                                Image* dstImg) const;
 
 private:
@@ -833,6 +845,7 @@ private:
                                ViewerColorSpaceEnum dstColorSpace,
                                int channelForAlpha,
                                bool useAlpha0,
+                               AlphaToColorEnum alphaToColor,
                                bool copyBitMap,
                                bool requiresUnpremult,
                                Image* dstImg) const;

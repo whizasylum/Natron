@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2026 The Natron developers
+ * (C) 2018-2027 The Natron developers
  *
  * Natron is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -25,7 +25,7 @@
 // - "planeV2.<v>": clipGetRegionOfDefinition of FnOfxImageEffectPlaneSuiteV2
 //   at the view v, for v in 0 and 1.
 // A clip RoD that couldn't be read is kept as -1. Its region of definition is the default (that of the
-// source). Its render action does not write the output image.
+// source). Its render action fills the output image with 0 (#2571).
 
 #include <cstring>
 #include <string>
@@ -141,7 +141,8 @@ clipRoDViewMain(const char* action,
     if (std::strcmp(action, kOfxImageEffectActionRender) == 0) {
         readSourceRoDs(effect, inArgs, "render");
 
-        return kOfxStatOK;
+        // the test reads the RoDs only, but the host reads the output (#2571)
+        return natronTestFillOutput(gPropSuite, gEffectSuite, effect, inArgs, 0.f);
     }
 
     return kOfxStatReplyDefault;

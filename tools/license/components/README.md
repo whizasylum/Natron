@@ -11,18 +11,18 @@ Natron binaries include components from the following libraries:
 * GLAD (MIT) http://glad.dav1d.de/
 * GLFW (libpng/zlib license) http://www.glfw.org/
 * openfx (Modified BSD) https://github.com/ofxa/openfx
-* openfx-io (GPLv2) https://github.com/NatronGitHub/openfx-io
-* openfx-misc (GPLv2) https://github.com/NatronGitHub/openfx-misc
-* openfx-arena (GPLv2) https://github.com/NatronGitHub/openfx-arena
+* openfx-io (GPL 2.0 or later) https://github.com/NatronGitHub/openfx-io
+* openfx-misc (GPL 2.0 or later) https://github.com/NatronGitHub/openfx-misc
+* openfx-arena (GPL 2.0 or later) https://github.com/NatronGitHub/openfx-arena
 * openfx-gmic (CeCILL-C, LGPL-like) https://github.com/NatronGitHub/openfx-gmic
-* Eigen 3 (MPL 2.0) https://libeigen.gitlab.io/
+* Eigen (MPL 2.0; the bfloat16 code under the Apache License 2.0, the Intel MKL/BLAS/LAPACKE/PARDISO bindings and AlignedBox::transform under the BSD 3-Clause License, the half-float conversions under a BSD-style notice, and the COLAMD ordering and SparseLU code under the permissive COLAMD and SuperLU notices) https://libeigen.gitlab.io/
 * Ceres Solver (New BSD; two headers from Abseil under the Apache License 2.0) http://ceres-solver.org/
-* libmv (BSD) https://developer.blender.org/project/profile/59/
-* openMVG (MPL 2.0) http://imagine.enpc.fr/~moulonp/openMVG/
+* libmv (MIT) https://projects.blender.org/blender/blender/src/branch/main/intern/libmv
+* openMVG (MPL 2.0) https://github.com/openMVG/openMVG (the tracker's PROSAC robust estimator in Engine/, written for Natron on the model of openMVG's code; it keeps openMVG's MPL 2.0 notice)
 * qhttpserver (BSD) https://github.com/nikhilm/qhttpserver
 * md4c (MIT) https://github.com/mity/md4c
 * libtess (SGI Free Software License B, X11-like) ftp://ftp.freedesktop.org/pub/mesa/glu/
-* LLVM runtimes (Apache 2.0 with LLVM Exceptions) https://llvm.org (the OpenMP runtime libomp, used by Natron and the plug-ins on macOS and Windows arm64; libc++ and libunwind, Windows arm64 binaries)
+* LLVM runtimes (Apache 2.0 with LLVM Exceptions) https://llvm.org (the OpenMP runtime libomp, used by the plug-ins on macOS and Windows arm64; libc++ and libunwind, Windows arm64 binaries)
 
 # Additional dependencies
 
@@ -43,8 +43,8 @@ Natron binaries include components from the following libraries:
 
 ### Video codecs and formats
 
-* x264 (GPLv2) http://www.videolan.org/developers/x264.html (used by openfx-io via FFmpeg) 
-* x265 (GPLv2) http://x265.org/ (used by openfx-io via FFmpeg) 
+* x264 (GPL 2.0 or later) http://www.videolan.org/developers/x264.html (used by openfx-io via FFmpeg) 
+* x265 (GPL 2.0 or later) http://x265.org/ (used by openfx-io via FFmpeg) 
 * libogg (3-clause BSD) https://xiph.org/ogg/ (used by openfx-io via FFmpeg)
 * libvorbis (3-clause BSD) https://xiph.org/vorbis/ (used by openfx-io via FFmpeg)
 * libtheora (3-clause BSD) http://www.theora.org/ (used by openfx-io via FFmpeg)
@@ -56,12 +56,10 @@ Natron binaries include components from the following libraries:
 * Snappy (3-clause BSD) https://github.com/google/snappy (used by openfx-io via FFmpeg)
 * libaom (2-clause BSD, with the Alliance for Open Media Patent License 1.0) https://aomedia.googlesource.com/aom/ (used by openfx-io via FFmpeg and libheif)
 * dav1d (2-clause BSD) https://code.videolan.org/videolan/dav1d (used by openfx-io via FFmpeg and libheif)
-* SVT-AV1 (3-clause Clear BSD, with the Alliance for Open Media Patent License 1.0) https://gitlab.com/AOMediaCodec/SVT-AV1 (used by openfx-io via FFmpeg and libheif)
+* SVT-AV1 (3-clause Clear BSD, with the Alliance for Open Media Patent License 1.0) https://gitlab.com/AOMediaCodec/SVT-AV1 (used by openfx-io via libheif, macOS and Windows binaries)
 * rav1e (2-clause BSD, with the Alliance for Open Media Patent License 1.0) https://github.com/xiph/rav1e (used by openfx-io via libheif, Windows binaries)
 * libvpx (3-clause BSD, with a patent grant) https://chromium.googlesource.com/webm/libvpx (used by openfx-io via FFmpeg)
 * Xvid (GPL 2.0 or later) https://www.xvid.com (used by openfx-io via FFmpeg)
-* vid.stab (GPL 2.0 or later; its versions after 1.1.2 are LGPL 2.1 or later) https://github.com/georgmartius/vid.stab (used by openfx-io via FFmpeg)
-* zvbi (GPL 2.0 or later; parts under the LGPL 2.0 or later, MIT and BSD licences) https://github.com/zapping-vbi/zvbi (used by openfx-io via FFmpeg)
 * libsoxr (LGPL 2.1 or later) https://sourceforge.net/projects/soxr/ (used by openfx-io via FFmpeg)
 
 ### Image formats
@@ -83,9 +81,9 @@ Natron binaries include components from the following libraries:
 * HDF5 (Modified BSD) https://www.hdfgroup.org/HDF5 (used by openfx-io via OpenImageIO) 
 * Field3D (Modified BSD) https://github.com/imageworks/Field3D (used by openfx-io via OpenImageIO) 
 * GIFLIB (X Consortium-like licence) http://giflib.sourceforge.net (used by openfx-io via OpenImageIO) 
-* LibRaw (LGPL 2.1 or CDDL 1.0 license; GPL builds also include LibRaw's GPL 2.0 demosaic pack, with the AHD-Mod, AFD, VCD, Mixed and LMMSE methods, which makes that LibRaw GPL 2.0 or later; the GPL 3.0 pack is not included) https://www.libraw.org (used by openfx-io directly and via OpenImageIO) 
+* LibRaw (LGPL 2.1 or CDDL 1.0 license; GPL builds also include LibRaw's GPL 2.0 demosaic pack, GPL 2.0 or later, with the AHD-Mod, AFD, VCD, Mixed and LMMSE methods, and its GPL 3.0 demosaic pack, GPL 3.0 or later, with the AMaZE method, which makes that LibRaw GPL 3.0 or later) https://www.libraw.org (used by openfx-io directly and via OpenImageIO) 
 * JasPer (MIT) http://www.ece.uvic.ca/~frodo/jasper/ (used by openfx-io via LibRaw) 
-* libheif (LGPL 3.0; GPL builds also include its x264 and x265 encoders, which are GPL 2.0, COMMERCIAL builds a libheif without them) https://github.com/strukturag/libheif (used by openfx-io via OpenImageIO)
+* libheif (LGPL 3.0; GPL builds also include its x264 and x265 encoders, which are GPL 2.0 or later, COMMERCIAL builds a libheif without them) https://github.com/strukturag/libheif (used by openfx-io via OpenImageIO)
 * libde265 (LGPL 3.0) https://github.com/strukturag/libde265 (used by openfx-io via libheif)
 * kvazaar (3-clause BSD) https://github.com/ultravideo/kvazaar (used by openfx-io via libheif)
 * Crypto++ (Boost Software License) https://cryptopp.com (used by openfx-io via kvazaar, Windows binaries)
@@ -104,7 +102,7 @@ Natron binaries include components from the following libraries:
 * librevenge (MPL 2.0) https://sourceforge.net/p/libwpd/librevenge/
 * libcdr (MPL 2.0) https://github.com/LibreOffice/libcdr
 * libxml (MIT) http://www.xmlsoft.org/
-* poppler (GPL 2.0) https://poppler.freedesktop.org/ (used by openfx-arena via ReadPDF) 
+* poppler (GPL 2.0 or 3.0 for the code from Xpdf, GPL 2.0 or later for the Poppler changes) https://poppler.freedesktop.org/ (used by openfx-arena via ReadPDF) 
 * FriBidi (LGPL 2.1 or later) https://github.com/fribidi/fribidi (used by openfx-arena via Pango)
 * libthai (LGPL 2.1 or later) https://github.com/tlwg/libthai (with libdatrie, used by openfx-arena via Pango, Windows binaries)
 * curl (curl licence, MIT-like) https://curl.se/docs/copyright.html (used by openfx-arena via poppler)
@@ -157,7 +155,6 @@ Natron binaries include components from the following libraries:
 * ICU (MIT) http://www.icu-project.org/ (used by Boost and openfx-arena via libcdr)
 * Graphite (LGPL 2.1) http://graphite.sil.org (used by openfx-arena via HarfBuzz)
 * libedit (BSD) http://thrysoee.dk/editline/ (used by Python) 
-* Berkeley DB (AGPLv3) http://www.oracle.com/us/products/database/berkeley-db (used by Python) 
 * SQLite (Public Domain) https://www.sqlite.org/ (used by Python)
 * bzip2 (Modified BSD) http://www.bzip.org (used by Natron, openfx-io and openfx-arena via FreeType and FFmpeg) 
 * liblzma (Public Domain) http://tukaani.org/xz/ (used by openfx-io and openfx-arena via FFmpeg and libxml) 

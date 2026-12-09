@@ -1,7 +1,8 @@
 #!/bin/bash
 # ***** BEGIN LICENSE BLOCK *****
 # This file is part of Natron <http://www.natron.fr/>,
-# Copyright (C) 2016 INRIA and Alexandre Gauthier
+# Copyright (C) 2018-2027 The Natron developers
+# Copyright (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
 #
 # Natron is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -696,6 +697,11 @@ checkBundle "${TMP_PORTABLE_DIR}"
 natron_qt_check_libs "${TMP_PORTABLE_DIR}/lib"
 # every bundled library has a licence entry (#2228)
 "$CWD"/check-licenses.sh "$TMP_PATH/Natron" "${TMP_PORTABLE_DIR}/lib" "${TMP_PORTABLE_DIR}/Plugins/OFX/Natron/"*.ofx.bundle/Libraries
+# GPL packages: the bundled LibRaw has both GPL demosaic packs (AMaZE included), as the licence
+# notices say
+if [ "${NATRON_LICENSE:-}" = "GPL" ]; then
+    "$CWD"/check-gpl-libraw.sh "${TMP_PORTABLE_DIR}"
+fi
 
 # The OFX plug-in bundles, with openfx's linuxCheckBundle.sh: it also checks their DT_RUNPATH/
 # DT_RPATH, which fixrpath and installPlugin set with "patchelf ... || true", and that every
@@ -717,8 +723,9 @@ rm -rf "$HOME/.cache/INRIA/Natron"* &> /dev/null || true
 # be put in the archive with the tree (#1923). run_with_backtrace (common.sh): a hung test prints the
 # backtraces of all threads (#2137).
 if command -v valgrind > /dev/null 2>&1 && [ "${ARCH:-$(uname -m)}" != aarch64 ]; then
-    # without the tests that are too slow under valgrind (NATRON_VALGRIND_GTEST_FILTER, common.sh)
-    run_with_backtrace 1800 env PYTHONDONTWRITEBYTECODE=1 GTEST_FILTER="$NATRON_VALGRIND_GTEST_FILTER" QT_QPA_PLATFORM=offscreen valgrind --tool=memcheck --suppressions="$INC_PATH/natron/valgrind-python${PYV}.supp" "${TMP_PORTABLE_DIR}/bin/Tests"
+    # without the tests that are too slow under valgrind (NATRON_VALGRIND_GTEST_FILTER, common.sh);
+    # the suite took 21 min under valgrind on a GitHub x86_64 runner on 2026-12-06, 30 min on 2026-12-09
+    run_with_backtrace 3600 env PYTHONDONTWRITEBYTECODE=1 GTEST_FILTER="$NATRON_VALGRIND_GTEST_FILTER" QT_QPA_PLATFORM=offscreen valgrind --tool=memcheck --suppressions="$INC_PATH/natron/valgrind-python${PYV}.supp" "${TMP_PORTABLE_DIR}/bin/Tests"
 else
     # without valgrind
     echo "Warning: valgrind not found, or aarch64: running the bundled unit tests without it"

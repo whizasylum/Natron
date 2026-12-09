@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
+ * (C) 2018-2027 The Natron developers
  * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
  *
  * Natron is free software: you can redistribute it and/or modify
@@ -248,6 +248,15 @@ glErrorString(GLenum errorCode)
 
 
 #ifdef __cplusplus
+
+// Whether the bound framebuffer can be drawn into. The framebuffer of a QOpenGLWidget is incomplete when the
+// widget is larger than the largest framebuffer OpenGL allows (GL_MAX_TEXTURE_SIZE, GL_MAX_RENDERBUFFER_SIZE, in
+// device pixels): its paintGL() then draws nothing, instead of failing on every OpenGL call (#2591).
+inline bool
+glFramebufferIsComplete()
+{
+    return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+}
 
 
 // an RAII helper class to push/pop attribs

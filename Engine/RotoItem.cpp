@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
+ * (C) 2018-2027 The Natron developers
  * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
  *
  * Natron is free software: you can redistribute it and/or modify
@@ -126,6 +126,20 @@ RotoItem::clone(const RotoItem*  other)
     _imp->label = other->_imp->label;
     _imp->globallyActivated = other->_imp->globallyActivated;
     _imp->locked = other->_imp->locked;
+}
+
+void
+RotoItem::cloneKeepingPlace(const RotoItem* other)
+{
+    const RotoLayerPtr parent = getParentLayer();
+    const std::string name = getScriptName();
+    const std::string label = getLabel();
+
+    clone(other);
+    QMutexLocker l(&itemMutex);
+    _imp->parentLayer = parent;
+    _imp->scriptName = name;
+    _imp->label = label;
 }
 
 void
@@ -359,12 +373,17 @@ RotoItem::setScriptName(const std::string & name)
         return false;
     }
 
-    RotoItemPtr existingItem = getContext()->getItemByName(name);
+    // the name that is set (a space becomes '_')
+    RotoItemPtr existingItem = getContext()->getItemByName(cpy);
     if ( existingItem && (existingItem.get() != this) ) {
         return false;
     }
 
     std::string oldFullName = getFullyQualifiedName();
+    // the Python attribute of the old name is renamed only if it is this item's: a copy (RotoContext::makeItemCopy(),
+    // the panel's paste onto an item) has the name of the original until it is renamed, and a copy not inserted yet
+    // has no attribute
+    const bool declared = getContext()->isOnlyItemNamed( this, getScriptName() );
     bool oldNameEmpty;
     {
         QMutexLocker l(&itemMutex);
@@ -374,7 +393,7 @@ RotoItem::setScriptName(const std::string & name)
     std::string newFullName = getFullyQualifiedName();
     RotoContextPtr c = _imp->context.lock();
     if (c) {
-        if (!oldNameEmpty) {
+        if (!oldNameEmpty && declared) {
             RotoStrokeItem* isStroke = dynamic_cast<RotoStrokeItem*>(this);
             ///Strokes are unsupported in Python currently
             if (!isStroke) {

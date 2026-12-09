@@ -39,13 +39,12 @@ The module dependency graph comes from the targets' link dependencies (each
 parentheses). In short::
 
     mv (libs/libmv)             → ceres
-    openMVG (libs/openMVG)      → ceres
-    NatronEngine (Engine)       → ceres mv openMVG tess md4c
+    NatronEngine (Engine)       → ceres mv tess md4c
                                   HostSupport HostSupportOpenGL
     NatronRenderer (Renderer)   → NatronEngine
     NatronGui (Gui)             → NatronEngine qhttpserver
     Natron (App)                → NatronGui
-    Tests                       → NatronEngine mv openMVG qhttpserver
+    Tests                       → NatronEngine mv qhttpserver
     NatronTestPlugin (Tests)    → openfx::Api (the OFX headers) and OpenGL
     NatronPython (PythonBin)    → Python only
 
@@ -53,7 +52,7 @@ parentheses). In short::
 and ``OfxHostOpenGL`` targets, built from ``libs/OpenFX/HostSupport``.
 
 So the build order is: the bundled libraries first (``ceres``, ``mv``,
-``openMVG``, ``qhttpserver``, ``md4c``, ``tess``) and ``HostSupport``, then
+``qhttpserver``, ``md4c``, ``tess``) and ``HostSupport``, then
 ``NatronEngine``, then ``NatronRenderer``, ``NatronGui`` and ``Tests``, then
 ``Natron``. ``NatronPython`` (the ``natron-python`` executable) and the OpenFX
 test plug-in ``NatronTestPlugin`` (built from ``Tests/OfxTestPlugin``, which
@@ -63,7 +62,7 @@ Third-party dependencies
 ------------------------
 
 Some dependencies are **bundled** in ``libs/`` and built from source as part of
-the project: ``ceres``, ``openMVG`` and ``libmv`` (the tracker), ``Eigen3``
+the project: ``ceres`` and ``libmv`` (the tracker), ``Eigen``
 (headers), ``md4c`` (CommonMark Markdown → HTML for node docs and tooltips),
 ``libtess`` (polygon tessellation for roto), ``qhttpserver`` (the internal
 documentation web server) and ``SequenceParsing`` (image sequence detection). ``-DNATRON_SYSTEM_LIBS=ON``
@@ -194,14 +193,15 @@ installer script rebuilds the bundle from the executables, ``Info.plist`` and
   ``Resources/OpenColorIO-Configs``, ``Resources/pixmaps`` (Linux PNG or
   Windows ICO icons), ``Resources/stylesheets/mainstyle.qss``,
   ``Plugins/PyPlugs``, the ``natron_convert_project`` Python module in
-  ``Plugins/`` (always on the Python path) and ``docs/natron/LICENSE.txt``. On
-  macOS, the same inside ``Natron.app/Contents``: the executables in ``MacOS/``,
-  everything else in ``Resources/`` and ``Plugins/``. Installed binaries only get
-  relative RPATHs: ``$ORIGIN/../lib`` on Linux; ``@loader_path/../Frameworks``
-  and the PySide/Shiboken directories in the bundled Python framework on
-  macOS. The installer scripts still add the third-party libraries, Qt,
-  Python, the OpenFX plug-ins, and on macOS the DMG background
-  (``Gui/Resources/Images/splashscreen.*``).
+  ``Plugins/`` (always on the Python path), and the GPL 2.0 and GPL 3.0 texts
+  (``docs/natron/LICENSE.txt`` and ``LICENSE-GPL-3.0.txt``). On macOS, the same
+  inside ``Natron.app/Contents``: the executables in ``MacOS/``, everything
+  else, the two licence texts included, in ``Resources/`` and ``Plugins/``.
+  Installed binaries only get relative RPATHs: ``$ORIGIN/../lib`` on Linux;
+  ``@loader_path/../Frameworks`` and the PySide/Shiboken directories in the
+  bundled Python framework on macOS. The installer scripts still add the
+  third-party libraries, Qt, Python, the OpenFX plug-ins, and on macOS the DMG
+  background (``Gui/Resources/Images/splashscreen.*``).
 
 Each destination can be overridden: ``NATRON_INSTALL_BUNDLEDIR``,
 ``NATRON_INSTALL_BINDIR``, ``NATRON_INSTALL_RESOURCESDIR``,
@@ -230,7 +230,7 @@ CMake build options
 -------------------
 
 These cache variables select the build options. Their defaults give a plain developer build; the installers
-(``tools/jenkins/build-natron.sh``) turn on the release flavour, OpenMP and
+(``tools/jenkins/build-natron.sh``) turn on the release flavour and
 ``NATRON_NO_ASSERTIONS``, but not ``NATRON_FAST_MATH``: the release builds use
 ``-O3`` without fast math.
 
@@ -250,16 +250,6 @@ These cache variables select the build options. Their defaults give a plain deve
    ``Global/Macros.h`` turns into a string, so the name can't contain a comma,
    a quote, a backslash, a parenthesis, ``;``, ``#``, ``//`` or ``/*``:
    CMake stops with an error.
-``NATRON_USE_OPENMP`` (``ON`` with GCC except on macOS and with MSYS2's clang, ``OFF`` otherwise)
-   Compile the bundled openMVG, which the tracker uses, with OpenMP
-   (``OPENMVG_USE_OPENMP``, ``OpenMP::OpenMP_CXX``). The bundled Ceres uses
-   C++ threads.
-   Apple clang has no OpenMP runtime: install MacPorts' ``libomp``, which is
-   found automatically in ``/opt/local/include/libomp`` and
-   ``/opt/local/lib/libomp``. For another libomp, set ``OpenMP_ROOT`` to its
-   prefix (e.g. ``-DOpenMP_ROOT=$(brew --prefix libomp)``).
-   When OpenMP is not found, the default only gives a warning and builds
-   without it; an explicit ``-DNATRON_USE_OPENMP=ON`` stops the configure.
 ``NATRON_NO_ASSERTIONS`` (``OFF``)
    Define ``NDEBUG``, ``QT_NO_DEBUG``, ``QT_NO_DEBUG_OUTPUT`` and
    ``QT_NO_WARNING_OUTPUT`` in every configuration, which removes
@@ -293,8 +283,7 @@ checkout without one is an error.
 
 - it configures with ``-DNATRON_INSTALL_LAYOUT=PORTABLE``, the release flavour
   (``NATRON_BUILD_CONFIG``, ``NATRON_BUILD_NUMBER``,
-  ``NATRON_CUSTOM_BUILD_USER_NAME``), ``NATRON_USE_OPENMP`` (``OFF`` only
-  with ``COMPILER=clang``, e.g. Apple clang without MacPorts' ``libomp``), ``NATRON_NO_ASSERTIONS`` (except for ``COMPILE_TYPE=debug``),
+  ``NATRON_CUSTOM_BUILD_USER_NAME``), ``NATRON_NO_ASSERTIONS`` (except for ``COMPILE_TYPE=debug``),
   the OpenColorIO configs it downloaded, and the compilers, Qt and Python
   chosen by ``common.sh`` and ``compiler-common.sh``. ``COMPILE_TYPE``
   ``release``, ``relwithdebinfo`` and ``debug`` become the ``Release``,
@@ -328,22 +317,80 @@ Code style and the pre-commit hook
 Natron enforces a consistent C++ style with **astyle**. The exact invocation is
 pinned in ``.git-hooks/pre-commit``::
 
-    astyle -p -H -f -j -z2 -c -k3 -U -A8
+    astyle --options=none --project=none -p -H -j -z2 -c -m0 -M120 -o -O
+
+``--options=none --project=none`` make astyle ignore the user's and the
+environment's option files (``~/.astylerc``, ``ARTISTIC_STYLE_OPTIONS``,
+``ARTISTIC_STYLE_PROJECT_OPTIONS``). The other flags were tuned with astyle
+3.6.13 (the MacPorts ``astyle`` port) to change as little of the existing code
+as possible; another astyle version may format some constructs differently.
+They pad operators and commas (``-p``) and the parenthesis after
+``if``/``for``/``while`` (``-H``), add braces to one-line conditionals
+(``-j``), convert tabs to spaces (``-c``), use LF line endings (``-z2``), align
+continuation lines with the opening parenthesis up to 120 columns of indent
+(``-M120``), with no extra indent for continued conditions (``-m0``), and keep
+one-line blocks and statements (``-o -O``). They leave alone what the code does
+not do consistently: the padding inside parentheses, the pointer and reference
+alignment, the blank lines around blocks and the brace placement.
+
+``-p`` also pads the hyphens of the warning names in the ``*_DIAG_ON`` and
+``*_DIAG_OFF`` macros: ``GCC_DIAG_OFF(unused-parameter)`` becomes
+``GCC_DIAG_OFF(unused - parameter)``, which names an unknown warning, so the
+warning is no longer silenced. The hook puts the hyphens back after running
+astyle; astyle run by hand does not.
 
 The hook runs on every staged ``.c``/``.cpp``/``.h`` file under ``Global/``,
 ``Engine/``, ``Gui/``, ``App/``, ``Renderer/``, ``PythonBin/`` and ``Tests/``
 (not the bundled ``libs/``, nor the generated glad loaders in ``Global/``) and
-**rejects the commit** if the file is not already formatted. Install it once
-per clone::
+**rejects the commit** if the file is not already formatted. It works with the
+BSD (macOS) and the GNU (Linux, MSYS2) command-line tools. Install it once per
+clone::
 
     cd Natron
     mkdir -p .git/hooks
     ln -s ../../.git-hooks/pre-commit .git/hooks/pre-commit
 
-If the hook complains, re-format and re-stage the offending file::
+If the hook complains, re-format the offending file in place with the hook
+itself, which runs astyle and restores the warning names, then re-stage it::
 
-    astyle -p -H -f -j -z2 -c -k3 -U -A8 -n path/to/File.cpp
+    .git-hooks/pre-commit --fix path/to/File.cpp
     git add path/to/File.cpp
+
+The hook also checks that the ``SIGNAL()``/``SLOT()`` strings of these files are
+normalized, with ``tools/normalize/normalize.py`` (Python 3.8 or later; see
+``tools/normalize/README.md``). The string-based connections are the Qt 4 way,
+not the recommended one with Qt 5 and Qt 6, where the pointer-to-member
+``connect`` is checked at compile time; porting them is the long-term plan.
+Until then, writing their strings in the normalized form (what
+``QMetaObject::normalizedSignature()`` returns) avoids normalizing them again at
+run time, at each ``connect()``. If the hook complains about the strings,
+normalize and re-stage the file::
+
+    python3 tools/normalize/normalize.py --modify path/to/File.cpp
+    git add path/to/File.cpp
+
+astyle's ``-p`` adds a space after the commas inside these strings, so the hook
+normalizes astyle's output before comparing it, and ``--fix`` runs
+``normalize.py`` after astyle. The Linux CI job runs ``normalize.py`` on the
+whole of Natron's own code (the directories that ``.git-hooks/pre-commit --dirs``
+prints) and fails when a file needs changes.
+
+``normalize.py`` applies the rules of Qt 5.15's
+``QMetaObject::normalizedSignature()`` by default, and those of Qt 6 with
+``--qt=6``. On RB-2.6, Qt 5 is the reference, and the hook and CI check the Qt 5
+spellings. Qt 6 spells some types differently (``QVector<T>`` and ``QList<T>``,
+``> >`` and ``>>``, ``long int`` and ``long``, ...), and Qt 5 would not match
+these spellings. The ``normalize`` program (``tools/normalize/main.cpp``, built
+with the tests as ``build/tools/normalize/normalize``) calls Qt's own function,
+so it applies the rules of the Qt it is built with; it is the reference that the
+``normalize_tool`` test compares ``normalize.py`` with, using the same Qt's
+rules.
+
+On RB-2.6, fix the strings only with ``normalize.py`` without ``--qt``.
+``--modify`` with ``--qt=6``, or with a Qt 6 build of ``normalize``, writes Qt 6
+spellings (``QList<int>``, ``uchar``, ``std::pair<...>``) that a Qt 5 build does
+not match, and that the Qt 5 check does not report, since Qt 5 leaves them as
+they are.
 
 A ``.clang-format`` file is also provided for editor integration, but astyle is
 the authoritative formatter used by the hook.

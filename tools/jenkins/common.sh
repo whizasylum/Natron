@@ -1,7 +1,8 @@
 #!/bin/bash
 # ***** BEGIN LICENSE BLOCK *****
 # This file is part of Natron <http://www.natron.fr/>,
-# Copyright (C) 2016 INRIA and Alexandre Gauthier
+# Copyright (C) 2018-2027 The Natron developers
+# Copyright (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
 #
 # Natron is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -127,8 +128,10 @@ GSORT="sort"
 TIMEOUT="timeout"
 #WGET="wget --referer https://natron.fr/"
 
-# tell curl to continue downloads and follow redirects
-curlopts="--location --continue-at -"
+# tell curl to continue downloads, follow redirects and retry transient network errors (a DNS
+# failure, a reset connection, an HTTP 5xx; --retry-all-errors needs curl 7.71: macOS 12, Rocky
+# Linux 9 and MSYS2 have it)
+curlopts="--location --continue-at - --retry 5 --retry-delay 10 --retry-all-errors"
 CURL="curl $curlopts"
 
 # Get OS
@@ -455,7 +458,7 @@ if [ "$PKGOS" = "Windows" ]; then
             (>&2 echo "Info: Setting FFMPEG_PATH=$SDK_HOME/ffmpeg-gpl2")
             FFMPEG_PATH="$SDK_HOME/ffmpeg-gpl2"
         fi
-        LIBRAW_PATH="$CUSTOM_BUILDS_PATH/libraw-gpl2"        
+        LIBRAW_PATH="$CUSTOM_BUILDS_PATH/libraw-gpl3"
     elif [ -z "${NATRON_LICENSE+x}" ] || [ "${NATRON_LICENSE:-}" = "COMMERCIAL" ]; then
         FFMPEG_PATH="$CUSTOM_BUILDS_PATH/ffmpeg-lgpl"
         LIBRAW_PATH="$CUSTOM_BUILDS_PATH/libraw-lgpl"
@@ -471,7 +474,7 @@ elif [ "$PKGOS" = "Linux" ]; then
             (>&2 echo "Info: Setting FFMPEG_PATH=$SDK_HOME/ffmpeg-gpl2")
             FFMPEG_PATH="$SDK_HOME/ffmpeg-gpl2"
         fi
-        LIBRAW_PATH="$CUSTOM_BUILDS_PATH/libraw-gpl2"
+        LIBRAW_PATH="$CUSTOM_BUILDS_PATH/libraw-gpl3"
     elif [ -z "${NATRON_LICENSE+x}" ] || [ "${NATRON_LICENSE:-}" = "COMMERCIAL" ]; then
         FFMPEG_PATH="$CUSTOM_BUILDS_PATH/ffmpeg-lgpl"
         LIBRAW_PATH="$CUSTOM_BUILDS_PATH/libraw-lgpl"
@@ -485,8 +488,8 @@ elif [ "$PKGOS" = "OSX" ]; then
         elif [ -d "$CUSTOM_BUILDS_PATH/ffmpeg-gpl2" ]; then
             FFMPEG_PATH="$CUSTOM_BUILDS_PATH/ffmpeg-gpl2"
         fi
-        if [ -d "$CUSTOM_BUILDS_PATH/libraw-gpl2" ]; then
-            LIBRAW_PATH="$CUSTOM_BUILDS_PATH/libraw-gpl2"
+        if [ -d "$CUSTOM_BUILDS_PATH/libraw-gpl3" ]; then
+            LIBRAW_PATH="$CUSTOM_BUILDS_PATH/libraw-gpl3"
         fi
     elif [ -z "${NATRON_LICENSE+x}" ] || [ "${NATRON_LICENSE:-}" = "COMMERCIAL" ]; then
         # the MacPorts overlay's subports ffmpeg-lgpl, libraw-lgpl and libheif-lgpl
@@ -532,13 +535,12 @@ if [ "$PKGOS" = "Windows" ]; then
     fi
 fi
 
-# ImageMagick 7, used by openfx-arena (build-plugins.sh). On macOS, ImageMagick 6 stays in
-# SDK_HOME (MacPorts' ImageMagick, which other ports use); the Linux SDK has no ImageMagick 6.
+# ImageMagick 7, used by openfx-arena (build-plugins.sh). No SDK has ImageMagick 6.
 # - Linux: the SDK's $SDK_HOME/magick7 (include/scripts/pkg/imagemagick7.sh);
 # - macOS: MacPorts' ImageMagick7 +natron (tools/MacPorts/graphics/ImageMagick7), installed in
 #   $SDK_HOME/lib/ImageMagick7;
 # - Windows: natron_imagemagick (tools/MINGW-packages/mingw-w64-imagemagick), which replaces
-#   ImageMagick 6 in the MSYS2 prefix.
+#   MSYS2's imagemagick (a shared Q16 build) in the MSYS2 prefix.
 if [ -z "${MAGICK7_PREFIX:-}" ]; then
     if [ "$PKGOS" = "Linux" ]; then
         MAGICK7_PREFIX="$SDK_HOME/magick7"

@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
+ * (C) 2018-2027 The Natron developers
  * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
  *
  * Natron is free software: you can redistribute it and/or modify
@@ -96,7 +96,6 @@
 #include <cairo/cairo.h>
 #include <boost/version.hpp>
 #include <ceres/version.h>
-#include <openMVG/version.hpp>
 
 #include <QDateTime>
 #include <QDebug>
@@ -552,6 +551,8 @@ AppManager::~AppManager()
 {
     // The atexit hook of Python, run by Py_Finalize() in tearDownPython() below, must not clean up: this does it
     _imp->destroying = true;
+    // first: its thread trims _nodeCache, through appPTR
+    _imp->memoryPressureMonitor.reset();
 #ifdef __NATRON_UNIX__
     disarmShutDownSignalPipe();
 #endif
@@ -1118,6 +1119,7 @@ AppManager::loadInternalAfterInitGui(const CLArgs& cl)
         _imp->_diskCache = std::make_shared<Cache<Image> >("DiskCache", NATRON_CACHE_VERSION, maxDiskCacheNode, 0.);
         _imp->_viewerCache = std::make_shared<Cache<FrameEntry> >("ViewerCache", NATRON_CACHE_VERSION, viewerCacheSize, 0.);
         _imp->setViewerCacheTileSize();
+        _imp->startMemoryPressureMonitor();
     } catch (std::logic_error&) {
         // ignore
     }
@@ -3451,24 +3453,48 @@ AppManager::isNodeCacheAlmostFull() const
 }
 
 void
-AppManager::checkCacheFreeMemoryIsGoodEnough()
+AppManager::trimNodeCache(double keepFraction)
 {
-    ///Before allocating the memory check that there's enough space to fit in memory
-    size_t systemRAMToKeepFree = getSystemTotalRAM() * appPTR->getCurrentSettings()->getUnreachableRamPercent();
-    size_t totalFreeRAM = getAmountFreePhysicalRAM();
-
-    while (totalFreeRAM <= systemRAMToKeepFree) {
-#ifdef NATRON_DEBUG_CACHE
-        qDebug() << "Total system free RAM is below the threshold:" << printAsRAM(totalFreeRAM)
-        << ", clearing least recently used NodeCache image...";
-#endif
-        if ( !_imp->_nodeCache->evictLRUInMemoryEntry() ) {
-            break;
-        }
-
-
-        totalFreeRAM = getAmountFreePhysicalRAM();
+    if (!_imp->_nodeCache) {
+        return;
     }
+#ifdef NATRON_DEBUG_CACHE
+    qDebug() << "The system is short of memory: trimming the NodeCache to" << keepFraction << "of" << printAsRAM( _imp->_nodeCache->getMemoryCacheSize() );
+#endif
+    _imp->_nodeCache->trimInMemoryPortion(keepFraction);
+}
+
+void
+AppManager::allowNodeCacheGrowth()
+{
+    if (_imp->_nodeCache) {
+        _imp->_nodeCache->allowGrowth();
+    }
+}
+
+void
+AppManagerPrivate::startMemoryPressureMonitor()
+{
+    if (!_nodeCache) {
+        return;
+    }
+    const std::function<U64()> ramToKeepFree = [this] {
+        return U64( getSystemTotalRAM() * _settings->getUnreachableRamPercent() );
+    };
+    const std::function<void(double)> trim = [](double keepFraction) { appPTR->trimNodeCache(keepFraction); };
+    const std::function<void()> allowGrowth = [] { appPTR->allowNodeCacheGrowth(); };
+    memoryPressureMonitor = std::make_unique<MemoryPressureMonitor>(createSystemMemoryPressureSource(ramToKeepFree), trim, allowGrowth);
+    memoryPressureMonitor->start();
+}
+
+std::unique_ptr<MemoryPressureSource>
+AppManager::setMemoryPressureSource(std::unique_ptr<MemoryPressureSource> source)
+{
+    if (!_imp->memoryPressureMonitor) {
+        return std::unique_ptr<MemoryPressureSource>();
+    }
+
+    return _imp->memoryPressureMonitor->setSource( std::move(source) );
 }
 
 void
@@ -4236,13 +4262,6 @@ QString
 AppManager::getCeresVersion() const
 {
     return QString::fromUtf8(CERES_VERSION_STRING);
-}
-
-
-QString
-AppManager::getOpenMVGVersion() const
-{
-    return QString::fromUtf8(OPENMVG_VERSION_STRING);
 }
 
 

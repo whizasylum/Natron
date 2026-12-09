@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
+ * (C) 2018-2027 The Natron developers
  * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
  *
  * Natron is free software: you can redistribute it and/or modify
@@ -5389,11 +5389,11 @@ KnobHolder::KnobHolder(const KnobHolder& other)
 : QObject()
 , _imp (new KnobHolderPrivate(*other._imp))
 {
-    QObject::connect( this, SIGNAL( doEndChangesOnMainThread() ), this, SLOT( onDoEndChangesOnMainThreadTriggered() ) );
-    QObject::connect( this, SIGNAL( doEvaluateOnMainThread(bool, bool) ), this,
-                     SLOT( onDoEvaluateOnMainThread(bool, bool) ) );
-    QObject::connect( this, SIGNAL( doValueChangeOnMainThread(KnobI*, int, double, ViewSpec, bool) ), this,
-                     SLOT( onDoValueChangeOnMainThread(KnobI*, int, double, ViewSpec, bool) ) );
+    QObject::connect( this, SIGNAL(doEndChangesOnMainThread()), this, SLOT(onDoEndChangesOnMainThreadTriggered()) );
+    QObject::connect( this, SIGNAL(doEvaluateOnMainThread(bool,bool)), this,
+                     SLOT(onDoEvaluateOnMainThread(bool,bool)) );
+    QObject::connect( this, SIGNAL(doValueChangeOnMainThread(KnobI*,int,double,ViewSpec,bool)), this,
+                     SLOT(onDoValueChangeOnMainThread(KnobI*,int,double,ViewSpec,bool)) );
 }
 
 KnobHolder::~KnobHolder()

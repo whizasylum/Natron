@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
+ * (C) 2018-2027 The Natron developers
  * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
  *
  * Natron is free software: you can redistribute it and/or modify
@@ -40,6 +40,9 @@
 #include <QtGlobal>      // for Q_UNUSED
 #include <QObject>  // for Q_OBJECT, Q_SIGNALS, Q_SLOTS
 #include <QMutex>
+#include <QByteArray>
+#include <QString>
+#include <QStringList>
 
 #include "Global/GlobalDefines.h"
 #include "Engine/RectD.h"
@@ -49,6 +52,45 @@
 NATRON_NAMESPACE_ENTER
 
 struct AppInstancePrivate;
+
+/**
+ * @brief A Natron build as an update feed describes it (LATEST_VERSION.txt, LATEST_WEEKLY-<os>-<arch>.txt), or the
+ * running build.
+ * The file has "Tag: value" lines; '#' starts a comment and unknown tags are skipped, so that older Natrons read the
+ * files with the Build date and Git commit lines too.
+ **/
+struct VersionFeed
+{
+    QString softwareVersion; // "2.6.0"
+    int versionEncoded = 0; // NATRON_VERSION_ENCODE() of softwareVersion; 0 if not understood
+    QString devStatus; // NATRON_DEVELOPMENT_STATUS: "Release", "RC", "Snapshot"...
+    int buildNumber = 0; // the N of RC N, Beta N, Alpha N
+    int buildDate = 0; // YYYYMMDD (UTC) of a snapshot or a release; 0 if unknown
+    QString commit; // the Natron commit; empty if unknown
+
+    bool isValid() const { return versionEncoded > 0; }
+
+    // invalid if the file is not understood (another file version, a version that is not MAJOR.MINOR.REVISION, an
+    // unknown status)
+    static VersionFeed parse(const QByteArray& data);
+
+    static VersionFeed runningBuild();
+
+    // the platform of the weekly packages, and of their feed, as in their names: Linux-x86_64, Linux-aarch64,
+    // macOS-arm64, macOS-x86_64, Windows-x86_64, Windows-arm64. os is Linux, macOS or Windows, cpu a
+    // QSysInfo::buildCpuArchitecture() (x86_64, arm64). Empty if no weekly package is made for it.
+    static QString weeklyPlatform(const QString& os, const QString& cpu);
+    // the platform of the running build
+    static QString weeklyPlatform();
+    // the URL of the feed of the latest weekly build of platform (NATRON_WEEKLY_FEEDS_URL); empty if platform is
+    // empty
+    static QString weeklyFeedUrl(const QString& platform);
+
+    // whether this build is an update of other: a later version, a later release status of the same version (Alpha,
+    // Beta, RC, Release; a higher build number for the same status: 0 for a release), or a later snapshot; a release
+    // is newer than a snapshot of its version made before it (or without a date)
+    bool isNewerThan(const VersionFeed& other) const;
+};
 
 
 class FlagSetter
@@ -277,7 +319,10 @@ public:
      * between beginUndoGroup() and endUndoGroup() are recorded, and become one undo step on the undo stack of
      * the node graph when the outermost group ends (see PythonUndoGroupCommand). Groups nest. In background
      * mode, nothing is recorded. endUndoGroup() returns false if no group is open. Only on the main thread:
-     * elsewhere they return false and the record functions do nothing.
+     * elsewhere they return false and the record functions do nothing. While an UndoGroupsSuspender lives, the
+     * groups that were open when it was made stay open but record nothing, and a group begun meanwhile is a new
+     * outermost one, whose undo step is pushed after the step of the suspended group, when that group ends.
+     * getUndoGroupDepth() counts the suspended groups too; it returns 0 off the main thread.
      **/
     bool beginUndoGroup(const std::string& text); // false if not called from the main thread
     bool endUndoGroup();
@@ -291,8 +336,9 @@ public:
 
     /**
      * @brief Called by the Python API before it changes a knob, the inputs of a node, or after it creates a
-     * node, while an undo group is open (they do nothing otherwise). deleteNodeInUndoGroup() deactivates
-     * the node and returns true when a group records it; the caller destroys the node otherwise.
+     * node, while an undo group that is not suspended (UndoGroupsSuspender) is open; they do nothing otherwise.
+     * deleteNodeInUndoGroup() deactivates the node and returns true when a group records it; the caller destroys
+     * the node otherwise.
      **/
     void recordKnobForUndoGroup(const KnobIPtr& knob);
     // What the Python API changed in a knob (recordKnobSetByProjectScript()), as bits
@@ -309,6 +355,26 @@ public:
     void recordInputsForUndoGroup(const NodePtr& node);
     void recordNodeCreatedForUndoGroup(const NodePtr& node);
     bool deleteNodeInUndoGroup(const NodePtr& node, bool autoReconnect);
+
+    /**
+     * @brief While an object of this class lives (on the main thread), the undo groups open in each app when it was
+     * made record nothing: the graph edits that the *Later() functions of the Python API (Effect.destroyLater(), ...)
+     * queued to the main thread are not those of the script that has a group open when they are made, and a queued
+     * deletion destroys the node, as outside a group (#2527). A callback that the queued edit runs can still make its
+     * own undo step: a group it begins is a new outermost one (#2550). When the object goes, a group that the
+     * callback left open is ended (its edits are its undo step), and the suspended groups record again.
+     **/
+    class UndoGroupsSuspender
+    {
+    public:
+        UndoGroupsSuspender();
+        ~UndoGroupsSuspender();
+        UndoGroupsSuspender(const UndoGroupsSuspender&) = delete;
+        UndoGroupsSuspender& operator=(const UndoGroupsSuspender&) = delete;
+
+    private:
+        std::vector<AppInstanceWPtr> _apps; // the apps whose groups it suspended
+    };
 
 protected:
 
@@ -358,9 +424,22 @@ public:
     }
 
     /**
-     * @brief Checks for a new version of Natron
+     * @brief Checks for a new version of Natron, waiting a few seconds at most for the answer
      **/
     void checkForNewVersion() const;
+
+    /**
+     * @brief Checks for a new version of Natron with the update feed at url, and offers it if it is newer than the
+     * running build: false if it got no answer (the file, or an error) within timeoutMs, after which it stops waiting
+     **/
+    bool checkForNewVersion(const QString& url, int timeoutMs) const;
+
+    /**
+     * @brief Reads the update feeds at urls, waiting timeoutMs at most in all: the newest of them that is newer than
+     * running, invalid if none is (or none answered). Shows no dialog.
+     **/
+    VersionFeed findNewVersion(const QStringList& urls, int timeoutMs, const VersionFeed& running) const;
+
     virtual void onMaxPanelsOpenedChanged(int /*maxPanels*/)
     {
     }
@@ -605,10 +684,6 @@ public Q_SLOTS:
 
     void clearAllLastRenderedImages();
 
-    void newVersionCheckDownloaded();
-
-    void newVersionCheckError();
-
     void onBackgroundRenderProcessFinished();
 
     void onQueuedRenderFinished(int retCode);
@@ -627,6 +702,16 @@ protected:
     }
 
 private:
+
+    // the update check: reads the feed at url into *feed (invalid if not understood), waiting timeoutMs at most;
+    // false without an answer
+    bool downloadVersionFeed(const QString& url, int timeoutMs, VersionFeed* feed) const;
+    // the "New version" dialog about update, if it is valid
+    void showNewVersionDialog(const VersionFeed& update) const;
+
+    // UndoGroupsSuspender: sets aside the open undo group (no group is open then), and puts it back
+    void suspendUndoGroup();
+    void resumeUndoGroup();
 
     /// finishedProcess: the process of a render run in a separate process, else NULL
     void startNextQueuedRender(OutputEffectInstance* finishedWriter, const ProcessHandler* finishedProcess = NULL);

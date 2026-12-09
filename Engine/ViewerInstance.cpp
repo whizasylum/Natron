@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
+ * (C) 2018-2027 The Natron developers
  * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
  *
  * Natron is free software: you can redistribute it and/or modify
@@ -340,6 +340,7 @@ public:
 
 
             viewerInput->getEffectInstance()->setParallelRenderArgsTLS(time, view, isRenderUserInteraction, isSequential, nodeHash,  abortInfo, treeRoot, 1, NodeFrameRequestPtr(), _openGLLease.get(), textureIndex, timeline, isAnalysis, false, NodesList(), viewerInput->getCurrentRenderThreadSafety(), viewerInput->getCurrentOpenGLRenderSupport(), doNanHandling, draftMode, stats);
+            viewerInput->getEffectInstance()->getParallelRenderArgsTLS()->alphaToColor = getAlphaToColor();
         }
     }
 
@@ -681,24 +682,6 @@ checkTreeCanRender(Node* node)
     bool ret = checkTreeCanRender_internal(node, marked);
 
     return ret;
-}
-
-static unsigned char*
-getTexPixel(int x,
-            int y,
-            const TextureRect& bounds,
-            std::size_t pixelDepth,
-            unsigned char* bufStart)
-{
-    if ( ( x < bounds.x1 ) || ( x >= bounds.x2 ) || ( y < bounds.y1 ) || ( y >= bounds.y2 ) ) {
-        return NULL;
-    } else {
-        int compDataSize = pixelDepth * 4;
-
-        return (unsigned char*)(bufStart)
-               + (qint64)( y - bounds.y1 ) * compDataSize * bounds.width()
-               + (qint64)( x - bounds.x1 ) * compDataSize;
-    }
 }
 
 unsigned char*

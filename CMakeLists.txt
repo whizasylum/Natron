@@ -1,7 +1,6 @@
 # ***** BEGIN LICENSE BLOCK *****
 # This file is part of Natron <https://natrongithub.github.io/>,
-# (C) 2018-2023 The Natron developers
-# (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
+# (C) 2018-2027 The Natron developers
 #
 # Natron is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -106,7 +105,8 @@ if(NATRON_INSTALL_LAYOUT STREQUAL "PORTABLE" AND APPLE)
     set(_bindir "Natron.app/Contents/MacOS")
     set(_resourcesdir "Natron.app/Contents/Resources")
     set(_pyplugsdir "Natron.app/Contents/Plugins/PyPlugs")
-    set(_docdir "")
+    # the licence texts ship inside the signed bundle, with the other resources
+    set(_docdir "Natron.app/Contents/Resources")
     # tools/jenkins/build-OSX-installer.sh runs Tests from Natron.app/Contents/MacOS (and removes
     # it before signing), and its relative rpaths only resolve from there.
     set(_testsdir "Natron.app/Contents/MacOS")
@@ -146,7 +146,7 @@ set(NATRON_INSTALL_BINDIR "${_bindir}" CACHE STRING "install directory of Natron
 set(NATRON_INSTALL_RESOURCESDIR "${_resourcesdir}" CACHE STRING "install directory of the resources (stylesheets, fonts, pixmaps); empty: none")
 set(NATRON_INSTALL_PYPLUGSDIR "${_pyplugsdir}" CACHE STRING "install directory of the bundled PyPlugs; empty: none")
 set(NATRON_INSTALL_OCIODIR "${_ociodir}" CACHE STRING "install directory of the OpenColorIO configs; empty: none (macOS: they are in Natron.app)")
-set(NATRON_INSTALL_DOCDIR "${_docdir}" CACHE STRING "install directory of LICENSE.txt; empty: none")
+set(NATRON_INSTALL_DOCDIR "${_docdir}" CACHE STRING "install directory of LICENSE.txt and LICENSE-GPL-3.0.txt; empty: none")
 set(NATRON_INSTALL_TESTSDIR "${_testsdir}" CACHE STRING "install directory of Tests (cmake --install <build> --component Tests)")
 # The defaults above depend on NATRON_INSTALL_LAYOUT: when it changes, reset the ones the user didn't set.
 if(DEFINED _NATRON_INSTALL_LAYOUT_USED AND NOT _NATRON_INSTALL_LAYOUT_USED STREQUAL NATRON_INSTALL_LAYOUT)
@@ -172,35 +172,12 @@ set(NATRON_BUILD_CONFIG "" CACHE STRING
 set_property(CACHE NATRON_BUILD_CONFIG PROPERTY STRINGS "" SNAPSHOT ALPHA BETA RC STABLE CUSTOM)
 set(NATRON_BUILD_NUMBER "0" CACHE STRING
     "build number of an ALPHA, BETA or RC release (e.g. 2 for RC2)")
+set(NATRON_BUILD_DATE "" CACHE STRING
+    "UTC date of a SNAPSHOT build, YYYYMMDD, that the update check compares with the weekly builds' (empty: unknown)")
 set(NATRON_CUSTOM_BUILD_USER_NAME "" CACHE STRING
     "for a CUSTOM build, the name shown instead of the version (\"Natron for <name>\")")
 
-# Build options: OpenMP, assertions, fast math, sanitizers, coverage.
-# OpenMP is on by default with GCC (except on macOS) and with MSYS2's clang, but not with clang on
-# Linux or FreeBSD.
-if(NOT APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    set(_natron_openmp_default ON)
-elseif(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-    # win32-clang-g++: MSYS2's clang environments (CLANGARM64, #1494) have LLVM's libomp
-    # (llvm-openmp), as the GCC environments have libgomp.
-    set(_natron_openmp_default ON)
-else()
-    set(_natron_openmp_default OFF)
-endif()
-# An explicit -DNATRON_USE_OPENMP=ON fails if OpenMP is missing; the default only warns. Whether it
-# was explicit is known only when the option isn't in the cache yet: later, it is there anyway (in a
-# build directory configured before this entry existed, the option counts as explicit: to go back
-# to the default, cmake -U NATRON_USE_OPENMP, which also re-records whether it is explicit).
-if(NOT DEFINED CACHE{NATRON_USE_OPENMP} OR NOT DEFINED CACHE{_NATRON_OPENMP_EXPLICIT})
-    if(DEFINED NATRON_USE_OPENMP)
-        set(_NATRON_OPENMP_EXPLICIT ON CACHE INTERNAL "NATRON_USE_OPENMP was given when it entered the cache")
-    else()
-        set(_NATRON_OPENMP_EXPLICIT OFF CACHE INTERNAL "NATRON_USE_OPENMP was given when it entered the cache")
-    endif()
-endif()
-option(NATRON_USE_OPENMP
-    "use OpenMP in the bundled openMVG (tracker; the bundled Ceres uses C++ threads); with Apple clang, needs libomp (MacPorts: found automatically, else set OpenMP_ROOT)"
-    ${_natron_openmp_default})
+# Build options: assertions, fast math, sanitizers, coverage.
 option(NATRON_NO_ASSERTIONS
     "define NDEBUG, QT_NO_DEBUG, QT_NO_DEBUG_OUTPUT and QT_NO_WARNING_OUTPUT in every configuration, as the installers do"
     OFF)
@@ -423,23 +400,6 @@ if(NATRON_COVERAGE)
     add_link_options(--coverage)
 endif()
 
-if(NATRON_USE_OPENMP)
-    # With Apple clang, FindOpenMP needs omp.h and libomp, which MacPorts installs
-    # in non-standard subdirectories (sudo port install libomp).
-    if(APPLE AND NOT DEFINED OpenMP_ROOT AND NOT DEFINED ENV{OpenMP_ROOT}
-       AND EXISTS "/opt/local/lib/libomp/libomp.dylib")
-        set(OpenMP_ROOT "/opt/local/include/libomp;/opt/local/lib/libomp")
-    endif()
-    find_package(OpenMP COMPONENTS CXX)
-    if(NOT OpenMP_CXX_FOUND AND _NATRON_OPENMP_EXPLICIT)
-        message(FATAL_ERROR "NATRON_USE_OPENMP is ON but OpenMP was not found. "
-            "Install libomp (or your compiler's OpenMP runtime) and set OpenMP_ROOT to its prefix, or configure with -DNATRON_USE_OPENMP=OFF.")
-    elseif(NOT OpenMP_CXX_FOUND)
-        message(WARNING "OpenMP was not found: building openMVG without it (NATRON_USE_OPENMP=OFF)")
-        set(NATRON_USE_OPENMP OFF CACHE BOOL "" FORCE)
-    endif()
-endif()
-
 # Bundled third-party code (libs/*) is
 # compiled without warnings: they are not ours to fix, and they hid Natron's
 # own warnings. Use as a PRIVATE target option or a per-source COMPILE_OPTIONS.
@@ -581,6 +541,10 @@ if(NOT _natron_build_config STREQUAL "")
     message(STATUS "Natron release flavour: ${_natron_build_config}, build number ${NATRON_BUILD_NUMBER}")
 endif()
 add_compile_definitions(NATRON_BUILD_NUMBER=${NATRON_BUILD_NUMBER})
+# only Engine/AppInstance.cpp reads it (Engine/CMakeLists.txt): a new date rebuilds that file only
+if(NOT NATRON_BUILD_DATE STREQUAL "" AND NOT NATRON_BUILD_DATE MATCHES "^[1-9][0-9][0-9][0-9][01][0-9][0-3][0-9]$")
+    message(FATAL_ERROR "NATRON_BUILD_DATE must be empty or a date, YYYYMMDD, not '${NATRON_BUILD_DATE}'")
+endif()
 if(_natron_build_config STREQUAL "CUSTOM")
     # Only for a CUSTOM build: Global/Macros.h stringizes the
     # token, so it must be the bare name. Quotes, or an empty token, would end up in the
@@ -601,6 +565,9 @@ add_subdirectory(Gui)
 
 if(NATRON_BUILD_TESTS)
     add_subdirectory(Tests)
+    # tools/normalize: the C++ SIGNAL()/SLOT() normalizer, the reference that its normalize_tool
+    # test checks normalize.py (the CI and pre-commit check) against; not installed
+    add_subdirectory(tools/normalize)
 endif()
 
 add_subdirectory(App)

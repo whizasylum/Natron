@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
+ * (C) 2018-2027 The Natron developers
  * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
  *
  * Natron is free software: you can redistribute it and/or modify
@@ -746,7 +746,9 @@ public:
 
     bool isBboxClickAnywhereEnabled() const;
 
-    void makeStroke(bool prepareForLater, const RotoPoint& p);
+    // Makes the stroke of the selected tool (strokeBeingPaint): false if its nodes can't be made, with an error dialog
+    // when painting (not prepareForLater)
+    bool makeStroke(bool prepareForLater, const RotoPoint& p);
 
     void checkViewersAreDirectlyConnected();
 

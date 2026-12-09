@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2026 The Natron developers
+ * (C) 2018-2027 The Natron developers
  *
  * Natron is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -329,8 +329,10 @@ render(OfxImageEffectHandle effect,
          (gParamSuite->paramGetValueAtTime(waitForParam, time, &waitForValue) != kOfxStatOK) ) {
         return kOfxStatFailed;
     }
+    // the CPU render writes its output, which the host reads (#2571); the OpenGL render draws nothing
+    const OfxStatus written = openGLRender ? kOfxStatOK : natronTestFillOutput(gPropSuite, gEffectSuite, effect, inArgs, 0.f);
     if (time != fetchTime) {
-        return kOfxStatOK;
+        return written;
     }
     const std::string waitFor = (waitForValue && *waitForValue) ? waitForValue : kind.defaultWaitFor;
     if (waitFor != "-") {
@@ -343,7 +345,7 @@ render(OfxImageEffectHandle effect,
     fetch(effect, kind, time + kFetchOffset, openGLRender);
     running.resume();
 
-    return kOfxStatOK;
+    return written;
 }
 
 OfxStatus

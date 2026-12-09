@@ -1,7 +1,6 @@
 # ***** BEGIN LICENSE BLOCK *****
 # This file is part of Natron <https://natrongithub.github.io/>,
-# (C) 2018-2023 The Natron developers
-# (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
+# (C) 2018-2027 The Natron developers
 #
 # Natron is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -57,6 +56,7 @@ set(Tests_SOURCES
     Markdown_Test.cpp
     MaskChannel_Test.cpp
     MemoryInfo_Test.cpp
+    MemoryPressure_Test.cpp
     MissingPlugins_Test.cpp
     MultiInputLinks_Test.cpp
     NaNGuards_FastMath.cpp
@@ -117,12 +117,14 @@ set(Tests_SOURCES
     OfxSuiteStatus_Test.cpp
     OfxSyncPrivateData_Test.cpp
     OfxTestPlugin_Test.cpp
+    OfxTransformEdges_Test.cpp
     OfxViewParams_Test.cpp
     OpenGLRender_Test.cpp
     OpenGLRenderFailed_Test.cpp
     OpenGLRenderers_Test.cpp
     OperationCost_Test.cpp
     ParamRandom_Test.cpp
+    PlaneToColor_Test.cpp
     PluginGrouping_Test.cpp
     PrecompLoad_Test.cpp
     ProcessHandler_Test.cpp
@@ -137,6 +139,8 @@ set(Tests_SOURCES
     PythonUndoGroup_Test.cpp
     QHttpServer_Test.cpp
     ProjectFileFormat_Test.cpp
+    ProjectFormatLoad_Test.cpp
+    ProjectObsoleteParams_Test.cpp
     ProjectPythonRoundTrip_Test.cpp
     PythonExpressionScope_Test.cpp
     ReadNodeInputs_Test.cpp
@@ -158,9 +162,11 @@ set(Tests_SOURCES
     StrUtilsFormat_Test.cpp
     Timer_Test.cpp
     LibMVTrackRegion_Test.cpp
+    RobustSampling_Test.cpp
     Tracker_Test.cpp
     TrackerHeadless_Test.cpp
     TransformDownscaleFiltering_Test.cpp
+    UpdateCheck_Test.cpp
     ViewerCache_Test.cpp
     ViewerTexture_Test.cpp
     WriteNodeReadBack_Test.cpp
@@ -182,10 +188,9 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         COMPILE_OPTIONS "-ffast-math"
         COMPILE_DEFINITIONS NATRON_TESTS_FAST_MATH_TU)
 endif()
-# openMVG and mv first, for the order of the SYSTEM include directories (see Engine/CMakeLists.txt)
+# mv first, for the order of the SYSTEM include directories (see Engine/CMakeLists.txt)
 target_link_libraries(Tests
     PRIVATE
-        openMVG
         mv
         NatronEngine
         qhttpserver
@@ -595,6 +600,12 @@ if(TEST gui.pyplug_export_version)
     set_property(TEST gui.pyplug_export_version APPEND PROPERTY ENVIRONMENT
         "NATRON_PLUGIN_PATH=${CMAKE_CURRENT_SOURCE_DIR}/data/pyplugs;PYTHONDONTWRITEBYTECODE=1")
 endif()
+# splitting a pane with an OpenGL view in it gives no OpenGL error: an incomplete framebuffer (Qt's warning),
+# and in a Debug build glCheckError() and the glad debug callback (#2591)
+if(TEST gui.panes_split_close)
+    set_property(TEST gui.panes_split_close PROPERTY FAIL_REGULAR_EXPRESSION
+        "Framebuffer incomplete" "GL_ERROR" "ERROR [0-9]+(\\([^)]*\\))? in gl")
+endif()
 
 # Headless tests (Tests/gui/headless_*.py, see gui/natronheadless.py): "NatronRenderer -t script.py" runs each
 # script, which exits with 0 (pass), 77 (skipped, e.g. without a plug-in that the test needs) or 1 (fail). The
@@ -646,6 +657,10 @@ set_property(TEST headless.append_natron_path APPEND PROPERTY ENVIRONMENT
 set_property(TEST headless.deep_nodes APPEND PROPERTY ENVIRONMENT
     "NATRON_TEST_DEEP_DATA=${CMAKE_CURRENT_SOURCE_DIR}/data/deep"
     "PYTHONDONTWRITEBYTECODE=1")
+# Shadertoy (openfx-misc) is described only to a host that renders with OpenGL: with a software renderer only (Mesa's
+# llvmpipe on the Linux CI runners), Natron renders with it only when allowed, otherwise the test skips (#2526)
+set_property(TEST headless.destroy_gl_node_during_render APPEND PROPERTY ENVIRONMENT
+    "NATRON_OPENGL_ALLOW_SOFTWARE_RENDERER=1")
 # natron-python, which does not run Natron's Python initialization: a PySide call with an argument of
 # the wrong type raises TypeError (#2127)
 add_test(NAME natron_python.wrong_argument_type

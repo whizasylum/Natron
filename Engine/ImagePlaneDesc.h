@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
+ * (C) 2018-2027 The Natron developers
  * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
  *
  * Natron is free software: you can redistribute it and/or modify
@@ -100,6 +100,10 @@ public:
     bool isColorPlane() const;
 
     static bool isColorPlane(const std::string& layerID);
+
+    // Is its only channel A (the Alpha of the color plane, or the A of another layer)? A one-channel plane that isn't
+    // alpha (depth.Z, a mask layer) converts to color as a grey image (Image::convertToFormat()).
+    bool isAlphaOnly() const;
 
     /**
      * @brief Returns the number of channels in this plane.

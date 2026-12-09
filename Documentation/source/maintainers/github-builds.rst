@@ -54,6 +54,9 @@ Overview
    * - *Project Python round trip* (``project_python_roundtrip.yml``)
      - Sunday 13:37 UTC; by hand
      - the Python project format against the ``.ntp``, on the packages
+   * - *Release version feed* (``release_feed.yml``)
+     - a stable pre-release is turned into a release; by hand
+     - ``LATEST_VERSION.txt``, an asset of that release (`The update feeds`_)
    * - *Build pacman repo* (``build_pacman_repo.yml``)
      - by hand; ``v*`` tags
      - the Windows package repository (``tools/MINGW-packages``)
@@ -116,7 +119,10 @@ through its pull request. In addition:
   Docs builds the documentation (``.readthedocs.yaml``, see
   :ref:`maint-building-manual`).
 - A new push to a pull request cancels its previous run (``concurrency``);
-  runs for pushes to a branch or a tag are never cancelled.
+  runs for pushes to a branch or a tag are never cancelled once they run.
+  The group also holds the event type: a group keeps only its newest
+  waiting run, so a push to a branch would otherwise replace the weekly or
+  a manual run that waits for the previous push run to finish.
 - The workflow runs with read-only ``permissions`` (``contents: read``).
 
 Build configurations
@@ -463,10 +469,13 @@ are the same in every workflow:
   ``msystem`` (UCRT64) publishes only x86_64, and arm64 keeps its older
   assets, whose ``-commit.txt`` gives their run.
 
-Each workflow publishes one run at a time (a ``concurrency`` group per
-workflow). ``gh release upload --clobber`` deletes an asset and then uploads
-its replacement, so a publish that fails or is cancelled can leave an asset
-missing until the next run, and a download during a publish may fail.
+Each workflow publishes one run at a time (the publish job's ``concurrency``
+group, one per workflow). The runs themselves are grouped per workflow, event
+and ref, so a weekly run and a manual run can build at the same time; the
+second to finish waits for the first to publish. ``gh release upload
+--clobber`` deletes an asset and then uploads its replacement, so a publish
+that fails or is cancelled can leave an asset missing until the next run, and
+a download during a publish may fail.
 
 A ``macos_arm64.yml`` run with the ``dmg`` input (a DMG built elsewhere,
 e.g. in a ``tools/tart`` VM) builds nothing and never publishes to
@@ -496,6 +505,43 @@ stable names. Each package job publishes to both releases through
 natron-weekly, where it marks the build as complete (on natron_testing it goes
 up with the package). ``publish_weekly_test.sh`` tests it with a fake ``gh``,
 in ``ci.yml``.
+
+The update feeds
+~~~~~~~~~~~~~~~~
+
+Natron's update check at launch reads two files, written by
+``.github/workflows/version_feed.sh`` (the version of ``Global/Macros.h``,
+the development status, the build number, the date and the commit). When a
+file is missing (a 404), the check offers nothing.
+
+- ``LATEST_VERSION.txt``, the latest stable release. ``release_feed.yml``
+  uploads it to a stable release when its pre-release is turned into a
+  release (see `Releases`_), with the build number 0 of the release builds.
+  GitHub runs that workflow from the tag, so only the releases tagged after
+  it was added get the file. Natron reads
+  ``releases/latest/download/LATEST_VERSION.txt``, which redirects to the
+  asset of the release that GitHub marks as the latest, so the pre-releases
+  never change it. Natron 2.5 and older read
+  ``https://natrongithub.github.io/LATEST_VERSION.txt``: the deployment
+  workflow of the site,
+  `jekyll.yml <https://github.com/NatronGitHub/natrongithub.github.io/blob/main/.github/workflows/jekyll.yml>`_,
+  downloads the file from that URL before it builds the site, and deploys
+  the site without it while the URL is a 404.
+- ``LATEST_WEEKLY-<os>-<arch>.txt``, the latest weekly build of one
+  platform, with the platform names of the dated packages
+  (``Linux-x86_64``, ``Linux-aarch64``, ``macOS-arm64``, ``macOS-x86_64``,
+  ``Windows-x86_64``, ``Windows-arm64``). Only snapshot builds read it, the
+  file of their own platform. Each package job's ``publish_weekly.sh``
+  replaces the file of its platform on natron-weekly after the package,
+  under that stable name, which the 30-day pruning never deletes (it only
+  deletes the dated names). A platform whose package failed keeps the feed
+  of its last published package. natron-weekly must stay a pre-release
+  (``publish_weekly.sh`` marks it as one again otherwise), so that
+  ``releases/latest`` is the latest stable release.
+
+A snapshot build compares its build date (``NATRON_BUILD_DATE``, which
+``build-natron.sh`` sets from the date of the build) and its commit with
+those of the weekly build, and is offered the newer of the two files.
 
 Windows
 -------
@@ -554,19 +600,20 @@ CLANGARM64 on ``windows-11-arm``, with the package repository pinned by
 ``windows_pacman_repo_version.txt``. Windows has two separate downloads,
 made from the same portable tree: the installer, ``<name>-Setup.exe``
 (Inno Setup: ``Natron.iss``, compiled with ``/DNatronSource=<tree>``, so the
-files are compressed in it), and the portable zip, which users unzip and run
-in place (its files at its root, so that *Extract All* makes one folder named
-after the zip; no Setup.exe in it). The ``win-installer`` job makes both,
-checks that the zip holds only the portable tree and that its paths stay
-under ``MAX_PATH`` when extracted into a Downloads folder, checks that every
-plug-in loads (``verify_plugin_loads.cpp``), runs the bundle without MSYS2,
-installs, upgrades, runs and uninstalls Natron with the Setup.exe, and
+files are compressed in it, and ``/DNatronLicense=<file>``, the licence page
+written by ``build-Windows-installer.sh``), and the portable zip, which users
+unzip and run in place (its files at its root, so that *Extract All* makes one
+folder named after the zip; no Setup.exe in it). The ``win-installer`` job
+makes both, checks that the zip holds only the portable tree and that its paths
+stay under ``MAX_PATH`` when extracted into a Downloads folder, checks that
+every plug-in loads (``verify_plugin_loads.cpp``), runs the bundle without
+MSYS2, installs, upgrades, runs and uninstalls Natron with the Setup.exe, and
 compares the tree's file list and DLLs with the 2.6.0-alpha1 package (the
 ``compare-<installer>`` artifact). Its artifacts are the zip itself (so
 downloading it gives a zip that holds the portable zip) and the Setup.exe
-(``<name>-Setup``). The build runs in a short workspace path (``D:/nbw``; ``C:/nbw`` on
-``windows-11-arm``, which has no ``D:`` drive), because of Windows'
-260-character ``MAX_PATH``.
+(``<name>-Setup``). The build runs in a short workspace path (``D:/nbw``;
+``C:/nbw`` on ``windows-11-arm``, which has no ``D:`` drive), because of
+Windows' 260-character ``MAX_PATH``.
 
 The ``natron-tests`` job then runs Natron-Tests on Natron as users get it:
 on a fresh runner that never had MSYS2 (``windows-latest``, or
@@ -676,7 +723,7 @@ and runners:
    needing it, so publishing doesn't wait for a job queued for want of a
    runner; its late result, if any, is ignored. The run itself stays open
    until that job runs or GitHub drops it (up to 24 hours), which only delays
-   a manual run on the same ref (``concurrency``).
+   the next run of the same event on the same ref (``concurrency``).
 4. **release**: on pre-release tags only, if ``macos15`` passed, the DMG and
    the test results are attached to the GitHub pre-release.
 5. **natron_testing**: on RB-2.6, weekly and by hand, if ``macos15`` passed,
@@ -913,6 +960,17 @@ Natron's GitHub releases are made from tags:
   with the plug-in branch heads of that moment). If a test fails, withdraw
   the DMGs from the release until it is fixed (see "Test a DMG on a bare
   macOS 14" in ``tools/tart/README.md``).
+- **To publish a stable release**, once its packages are attached and
+  tested, turn its pre-release into the latest release::
+
+      gh release edit v2.6.0 -R NatronGitHub/Natron --prerelease=false --latest
+
+  That runs ``release_feed.yml``, which uploads ``LATEST_VERSION.txt`` to
+  it (`The update feeds`_); check that the asset is there. Then deploy the
+  site once by hand, so that it serves the new file to Natron 2.5 and
+  older::
+
+      gh workflow run jekyll.yml -R NatronGitHub/natrongithub.github.io
 
 How to
 ------

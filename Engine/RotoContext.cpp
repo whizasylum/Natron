@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
+ * (C) 2018-2027 The Natron developers
  * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
  *
  * Natron is free software: you can redistribute it and/or modify
@@ -317,10 +317,110 @@ RotoContext::addLayer()
 void
 RotoContext::addLayer(const RotoLayerPtr & layer)
 {
+    // the render threads read the layers (getMaskRegionOfDefinition())
+    QMutexLocker l(&_imp->rotoContextMutex);
     std::list<RotoLayerPtr>::iterator it = std::find(_imp->layers.begin(), _imp->layers.end(), layer);
 
     if ( it == _imp->layers.end() ) {
         _imp->layers.push_back(layer);
+    }
+}
+
+RotoItemPtr
+RotoContext::makeItemCopy(const RotoItemPtr& item,
+                          const std::string& name,
+                          const RotoLayerPtr& parent)
+{
+    const RotoContextPtr context = item ? item->getContext() : RotoContextPtr();
+
+    if (!context) {
+        return RotoItemPtr();
+    }
+    // made without a parent: the nodes connect to the items below the copy in its layer (findPreviousInHierarchy()),
+    // which it is not in yet
+    RotoItemPtr copy;
+    if ( const BezierPtr bezier = std::dynamic_pointer_cast<Bezier>(item) ) {
+        const BezierPtr b( new Bezier( context, name, RotoLayerPtr(), bezier->isOpenBezier() ) );
+        b->createNodes();
+        copy = b;
+    } else if ( const RotoStrokeItemPtr stroke = std::dynamic_pointer_cast<RotoStrokeItem>(item) ) {
+        const RotoStrokeItemPtr s( new RotoStrokeItem( stroke->getBrushType(), context, name, RotoLayerPtr() ) );
+        s->createNodes();
+        copy = s;
+    } else if ( std::dynamic_pointer_cast<RotoLayer>(item) ) {
+        copy.reset( new RotoLayer( context, name, RotoLayerPtr() ) );
+    } else {
+        return RotoItemPtr();
+    }
+    copy->clone( item.get() );
+    // clone() gives the copy the name, the label and the parent of item
+    if ( name != item->getScriptName() ) {
+        copy->setScriptName(name);
+        copy->setLabel(name);
+    }
+    if (parent) {
+        copy->setParentLayer(parent);
+    }
+
+    return copy;
+}
+
+bool
+RotoContext::isOnlyItemNamed(const RotoItem* item,
+                             const std::string& name) const
+{
+    bool found = false;
+    QMutexLocker l(&_imp->rotoContextMutex);
+
+    // _imp->layers has every layer, those in other layers too
+    for (const RotoLayerPtr& layer : _imp->layers) {
+        if (layer->getScriptName() == name) {
+            if (layer.get() != item) {
+                return false;
+            }
+            found = true;
+        }
+        for (const RotoItemPtr& child : layer->getItems()) {
+            if ( !std::dynamic_pointer_cast<RotoLayer>(child) && (child->getScriptName() == name) ) {
+                if (child.get() != item) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+    }
+
+    return found;
+}
+
+std::string
+RotoContext::getItemCopyName(const RotoItemPtr& item,
+                             std::set<std::string>* given) const
+{
+    // the name as RotoItem::setScriptName() makes it (a space would become '_')
+    std::string name = item->getScriptName() + "_copy";
+
+    for (int i = 1; getItemByName(name) || ( given && given->count(name) ); ++i) {
+        std::stringstream ss;
+        ss << item->getScriptName() << "_copy_" << i;
+        name = ss.str();
+    }
+    if (given) {
+        given->insert(name);
+    }
+
+    return name;
+}
+
+void
+RotoContext::setItemCopyNames(const RotoItemPtr& copy,
+                              std::set<std::string>* given) const
+{
+    copy->setScriptName( getItemCopyName(copy, given) );
+    if ( const RotoLayerPtr isLayer = std::dynamic_pointer_cast<RotoLayer>(copy) ) {
+        for (const RotoItemPtr& item : isLayer->getItems_mt_safe()) {
+            setItemCopyNames(item, given);
+        }
     }
 }
 
@@ -703,12 +803,23 @@ RotoContext::addItem(const RotoLayerPtr& layer,
             layer->insertItem(item, indexInLayer);
         }
 
+        // the layer and the layers in it (removeItemRecursively() removes them all, e.g. on the undo of a paste)
+        std::list<RotoLayerPtr> addedLayers;
+        if ( RotoLayerPtr isLayer = std::dynamic_pointer_cast<RotoLayer>(item) ) {
+            addedLayers.push_back(isLayer);
+        }
+        for (std::list<RotoLayerPtr>::iterator it = addedLayers.begin(); it != addedLayers.end(); ++it) {
+            const RotoItems children = (*it)->getItems_mt_safe();
+            for (RotoItems::const_iterator c = children.begin(); c != children.end(); ++c) {
+                if ( RotoLayerPtr isLayer = std::dynamic_pointer_cast<RotoLayer>(*c) ) {
+                    addedLayers.push_back(isLayer);
+                }
+            }
+        }
         QMutexLocker l(&_imp->rotoContextMutex);
-        RotoLayerPtr isLayer = std::dynamic_pointer_cast<RotoLayer>(item);
-        if (isLayer) {
-            std::list<RotoLayerPtr>::iterator foundLayer = std::find(_imp->layers.begin(), _imp->layers.end(), isLayer);
-            if ( foundLayer == _imp->layers.end() ) {
-                _imp->layers.push_back(isLayer);
+        for (const RotoLayerPtr& added : addedLayers) {
+            if ( std::find(_imp->layers.begin(), _imp->layers.end(), added) == _imp->layers.end() ) {
+                _imp->layers.push_back(added);
             }
         }
         _imp->lastInsertedItem = item;
@@ -1453,6 +1564,100 @@ RotoContext::routeSelectedItemKnobChange(const KnobIPtr& itemKnob,
     }
 }
 
+bool
+RotoContext::isSelectionLink(const KnobIPtr& knob,
+                             const KnobIPtr& master)
+{
+    if ( !knob || !master || knob->getHolder() ) {
+        return false; // the parameters of the items have no holder
+    }
+    const EffectInstance* effect = dynamic_cast<const EffectInstance*>( master->getHolder() );
+    const NodePtr node = effect ? effect->getNode() : NodePtr();
+    const RotoContextPtr context = node ? node->getRotoContext() : RotoContextPtr();
+
+    return context && (context->getNodeKnobFollowedBy(knob) == master);
+}
+
+void
+RotoItemKnobStates::record(const KnobIPtr& nodeKnob)
+{
+    const EffectInstance* effect = nodeKnob ? dynamic_cast<const EffectInstance*>( nodeKnob->getHolder() ) : NULL;
+    const NodePtr node = effect ? effect->getNode() : NodePtr();
+    const RotoContextPtr context = node ? node->getRotoContext() : RotoContextPtr();
+
+    if (!context) {
+        return;
+    }
+    for (const auto& r : _records) {
+        if (r.first.lock() == nodeKnob) {
+            return;
+        }
+    }
+    std::list<Record> records;
+    for (std::list<RotoDrawableItemWPtr>::const_iterator it = context->_imp->panelItems.begin(); it != context->_imp->panelItems.end(); ++it) {
+        const RotoDrawableItemPtr item = it->lock();
+        const KnobIPtr k = item ? itemKnobNamed(*item, *nodeKnob) : KnobIPtr();
+        if (!k) {
+            continue;
+        }
+        // a parameter that follows the node's (the selection's link), or that the user or a script linked to
+        // another one, is not given the node's value by an edit (see linkItemKnob())
+        bool linked = false;
+        for (int i = 0; i < k->getDimension() && !linked; ++i) {
+            linked = bool( k->getMaster(i).second );
+        }
+        if (linked) {
+            continue;
+        }
+        Record r;
+        r.itemKnob = k;
+        r.copy = createKnobCopy(k);
+        if (r.copy) {
+            records.push_back(r);
+        }
+    }
+    _records.push_back( std::make_pair(KnobIWPtr(nodeKnob), records) );
+}
+
+void
+RotoItemKnobStates::append(const RotoItemKnobStates& other)
+{
+    for (const auto& o : other._records) {
+        const KnobIPtr nodeKnob = o.first.lock();
+        bool recorded = false;
+        for (const auto& r : _records) {
+            recorded = recorded || (r.first.lock() == nodeKnob);
+        }
+        if (nodeKnob && !recorded) {
+            _records.push_back(o);
+        }
+    }
+}
+
+void
+RotoItemKnobStates::restore() const
+{
+    for (const auto& r : _records) {
+        const KnobIPtr nodeKnob = r.first.lock();
+        if (!nodeKnob) {
+            continue;
+        }
+        for (const Record& record : r.second) {
+            const KnobIPtr k = record.itemKnob.lock();
+            if (!k) {
+                continue;
+            }
+            // only the selection's link to nodeKnob: the edit made it (linkPanelItemsTo())
+            for (int i = 0; i < k->getDimension(); ++i) {
+                if (k->getMaster(i).second == nodeKnob) {
+                    k->unSlave(i, false);
+                }
+            }
+            k->cloneAndUpdateGui( record.copy.get() );
+        }
+    }
+}
+
 // The node's parameter was edited (properties panel, viewer handles, shape list, script on the node): every selected
 // item gets the edit, also those that kept their own value (see selectInternal() and routeSelectedItemKnobChange()).
 void
@@ -1803,12 +2008,15 @@ RotoContext::deselectInternal(RotoItemPtr b)
         const ChangingLinks changingLinks(&_imp->changingLinks);
         const std::list<KnobIPtr>& drawableKnobs = isDrawable->getKnobs();
         for (std::list<KnobIPtr>::const_iterator it = drawableKnobs.begin(); it != drawableKnobs.end(); ++it) {
-            if ( !getNodeKnobFollowedBy(*it) ) {
+            const KnobIPtr nodeKnob = getNodeKnobFollowedBy(*it);
+            if (!nodeKnob) {
                 continue;
             }
-            //Slave internal knobs of the bezier
+            // only the selection's link: a link to another parameter, made by the user or a script, stays
             for (int i = 0; i < (*it)->getDimension(); ++i) {
-                (*it)->unSlave(i, isBezier ? !bezierDirty : !strokeDirty);
+                if ( (*it)->getMaster(i).second == nodeKnob ) {
+                    (*it)->unSlave(i, isBezier ? !bezierDirty : !strokeDirty);
+                }
             }
 
             QObject::disconnect( (*it)->getSignalSlotHandler().get(), SIGNAL(valueChanged(ViewSpec,int,int)),
@@ -3879,6 +4087,20 @@ RotoContext::allocateAndRenderSingleDotStroke(int brushSizePixel,
     RotoContextPrivate::renderDot(wrapper.ctx, 0, p, internalDotRadius, externalDotRadius, pressure, true, opacityStops, alpha);
 
     return true;
+}
+
+void
+RotoContext::renderBrushDab(double radius,
+                            double hardness,
+                            double opacity,
+                            const Point& center,
+                            const RectI& bounds,
+                            std::vector<float>* alpha)
+{
+    BrushDab dab;
+
+    dab.setShape(radius, hardness);
+    dab.draw(center, opacity, false, bounds, alpha);
 }
 
 namespace {

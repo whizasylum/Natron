@@ -163,14 +163,14 @@ echo "-----------------------------------------------------------------------"
 # INSTALL_MACOS.md ("macOS packaging tools").
 if [ "${PKGOS:-}" = "OSX" ]; then
     macos_missing=""
-    for macos_tool in dmgbuild oiiotool identify; do
+    for macos_tool in dmgbuild oiiotool sips; do
         command -v "$macos_tool" >/dev/null 2>&1 || macos_missing="$macos_missing $macos_tool"
     done
     if [ -n "$macos_missing" ]; then
         echo "Error: missing required macOS packaging tool(s):$macos_missing"
         echo "  dmgbuild -> sudo port install py311-dmgbuild && sudo ln -sfn dmgbuild-3.11 /opt/local/bin/dmgbuild  (or: python3 -m pip install dmgbuild; writes the DMG .DS_Store layout without Finder/TCC)"
         echo "  oiiotool -> sudo port install openimageio    (DMG background processing)"
-        echo "  identify -> sudo port install ImageMagick    (DMG background dimensions)"
+        echo "  sips     -> part of macOS                    (DMG background dimensions)"
         echo "See INSTALL_MACOS.md, section 'macOS packaging tools'."
         exit 1
     fi
@@ -206,8 +206,8 @@ $TIMEOUT 1 true && echo "$TIMEOUT works"
 #check that SED works
 echo "Testing $GSED"
 echo "$GSED does not work" | $GSED -e "s/does not work/works/"
-# check that curl works
-$CURL --silent --head http://www.google.com > /dev/null && echo "$CURL works"
+# check that curl works (no retries: this only prints a message, it should not wait)
+curl --silent --head --max-time 20 http://www.google.com > /dev/null && echo "curl works"
 
 if [ -n "${GIT_BRANCH:+x}" ]; then
     GIT_BRANCH=$(echo "$GIT_BRANCH" | sed 's#origin/##')

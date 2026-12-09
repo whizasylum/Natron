@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
+ * (C) 2018-2027 The Natron developers
  * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
  *
  * Natron is free software: you can redistribute it and/or modify
@@ -30,6 +30,7 @@
 
 #include <functional>
 #include <list>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -450,10 +451,17 @@ public:
     void decreaseNCacheFilesOpened();
 
     /**
-     * @brief Called by the caches to check that there's enough free memory on the computer to perform the allocation.
-     * WARNING: This function may remove some entries from the caches.
+     * @brief Replaces the source of the memory pressure monitor, which trims the node cache when the system is short of
+     * memory (the tests use a fake source), and returns the previous one (none before the caches are created).
      **/
-    void checkCacheFreeMemoryIsGoodEnough();
+    std::unique_ptr<MemoryPressureSource> setMemoryPressureSource(std::unique_ptr<MemoryPressureSource> source);
+
+    // trims the node cache to keepFraction of its size, the least recently used images first (see
+    // Cache::trimInMemoryPortion())
+    void trimNodeCache(double keepFraction);
+
+    // removes the cap of trimNodeCache(): the node cache may grow again
+    void allowNodeCacheGrowth();
 
     void onCheckerboardSettingsChanged() { Q_EMIT checkerboardSettingsChanged(); }
 
@@ -689,8 +697,6 @@ public:
     QString getMd4cVersion() const;
 
     QString getCeresVersion() const;
-
-    QString getOpenMVGVersion() const;
 
     QString getQHTTPServerVersion() const;
 

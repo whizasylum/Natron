@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
+ * (C) 2018-2027 The Natron developers
  * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
  *
  * Natron is free software: you can redistribute it and/or modify
@@ -49,7 +49,9 @@
 #include <QFileInfo>
 #include <QEventLoop>
 #include <QSettings>
+#include <QSysInfo>
 #include <QThread>
+#include <QTimer>
 #include <QNetworkReply>
 
 // ofxhPropertySuite.h:565:37: warning: 'this' pointer cannot be null in well-defined C++ code; comparison may be assumed to always evaluate to true [-Wtautological-undefined-compare]
@@ -90,7 +92,16 @@ CLANG_DIAG_ON(unknown-pragmas)
 #include "Engine/Settings.h"
 #include "Engine/WriteNode.h"
 
+#include "Global/GitVersion.h" // GIT_COMMIT
+
 NATRON_NAMESPACE_ENTER
+
+NATRON_NAMESPACE_ANONYMOUS_ENTER
+
+// the longest wait of the update check at launch (checkForNewVersion())
+constexpr int updateCheckTimeoutMs = 5000;
+
+NATRON_NAMESPACE_ANONYMOUS_EXIT
 
 FlagSetter::FlagSetter(bool initialValue,
                        bool* p)
@@ -207,6 +218,16 @@ public:
     // the undo group open in Python (beginUndoGroup()), its nesting level, and its command (only in the GUI)
     int undoGroupDepth;
     std::shared_ptr<PythonUndoGroupCommand> undoGroup;
+    // the steps of the groups that callbacks began and ended while the group was set aside, to push after its own
+    PythonUndoGroupCommands undoGroupLater;
+    // the groups set aside by the UndoGroupsSuspender objects alive, innermost last
+    struct SuspendedUndoGroup
+    {
+        int depth;
+        std::shared_ptr<PythonUndoGroupCommand> group;
+        PythonUndoGroupCommands later;
+    };
+    std::vector<SuspendedUndoGroup> suspendedUndoGroups;
 
     AppInstancePrivate(int appID,
                        AppInstance* app)
@@ -233,6 +254,8 @@ public:
         , projectBeingLoaded()
         , undoGroupDepth(0)
         , undoGroup()
+        , undoGroupLater()
+        , suspendedUndoGroups()
     {
     }
 
@@ -595,81 +618,177 @@ AppInstance::computeHashAfterNodeTreeCreation(const NodePtr& node)
 void
 AppInstance::checkForNewVersion() const
 {
-    FileDownloader* downloader = new FileDownloader( QUrl( QString::fromUtf8(NATRON_LATEST_VERSION_URL) ), false );
-    QObject::connect( downloader, SIGNAL(downloaded()), this, SLOT(newVersionCheckDownloaded()) );
-    QObject::connect( downloader, SIGNAL(error()), this, SLOT(newVersionCheckError()) );
-
-    ///make the call blocking
-    AppManager::NestedEventLoopRAII nestedLoop; // natron.quit() waits for the end of this loop
-    QEventLoop loop;
-
-    connect( downloader->getReply(), SIGNAL(finished()), &loop, SLOT(quit()) );
-    loop.exec();
-}
-
-//return -1 if a < b, 0 if a == b and 1 if a > b
-//Returns -2 if not understood
-static
-int
-compareDevStatus(const QString& a,
-                 const QString& b)
-{
-    if ( ( a == QString::fromUtf8(NATRON_DEVELOPMENT_DEVEL) ) || ( a == QString::fromUtf8(NATRON_DEVELOPMENT_SNAPSHOT) ) ) {
-        //Do not try updates when update available is a dev build
-        return -1;
-    } else if ( ( b == QString::fromUtf8(NATRON_DEVELOPMENT_DEVEL) ) || ( b == QString::fromUtf8(NATRON_DEVELOPMENT_SNAPSHOT) ) ) {
-        //This is a dev build, do not try updates
-        return -1;
-    } else if ( a == QString::fromUtf8(NATRON_DEVELOPMENT_ALPHA) ) {
-        if ( b == QString::fromUtf8(NATRON_DEVELOPMENT_ALPHA) ) {
-            return 0;
-        } else {
-            return -1;
-        }
-    } else if ( a == QString::fromUtf8(NATRON_DEVELOPMENT_BETA) ) {
-        if ( b == QString::fromUtf8(NATRON_DEVELOPMENT_ALPHA) ) {
-            return 1;
-        } else if ( b == QString::fromUtf8(NATRON_DEVELOPMENT_BETA) ) {
-            return 0;
-        } else {
-            return -1;
-        }
-    } else if ( a == QString::fromUtf8(NATRON_DEVELOPMENT_RELEASE_CANDIDATE) ) {
-        if ( b == QString::fromUtf8(NATRON_DEVELOPMENT_ALPHA) ) {
-            return 1;
-        } else if ( b == QString::fromUtf8(NATRON_DEVELOPMENT_BETA) ) {
-            return 1;
-        } else if ( b == QString::fromUtf8(NATRON_DEVELOPMENT_RELEASE_CANDIDATE) ) {
-            return 0;
-        } else {
-            return -1;
-        }
-    } else if ( a == QString::fromUtf8(NATRON_DEVELOPMENT_RELEASE_STABLE) ) {
-        if ( b == QString::fromUtf8(NATRON_DEVELOPMENT_RELEASE_STABLE) ) {
-            return 0;
-        } else {
-            return 1;
-        }
+    // the latest stable release; a snapshot is also told about a newer weekly build of its platform
+    QStringList urls( QString::fromUtf8(NATRON_LATEST_VERSION_URL) );
+    const QString weeklyUrl = VersionFeed::weeklyFeedUrl( VersionFeed::weeklyPlatform() );
+    if ( ( QString::fromUtf8(NATRON_DEVELOPMENT_STATUS) == QString::fromUtf8(NATRON_DEVELOPMENT_SNAPSHOT) ) &&
+         !weeklyUrl.isEmpty() ) {
+        urls.push_back(weeklyUrl);
     }
-    assert(false);
-
-    return -2;
+    showNewVersionDialog( findNewVersion(urls, updateCheckTimeoutMs, VersionFeed::runningBuild()) );
 }
 
 void
-AppInstance::newVersionCheckDownloaded()
+AppInstance::showNewVersionDialog(const VersionFeed& update) const
 {
-    FileDownloader* downloader = qobject_cast<FileDownloader*>( sender() );
+    if ( !update.isValid() ) {
+        return;
+    }
 
-    assert(downloader);
+    const bool snapshot = update.devStatus == QString::fromUtf8(NATRON_DEVELOPMENT_SNAPSHOT);
+    QString latest = update.devStatus;
+    if (snapshot && update.buildDate > 0) {
+        latest += QChar::fromLatin1(' ') + QString::number(update.buildDate);
+    }
+    // the weekly builds are on natron_testing under stable names (and dated on natron-weekly)
+    const QString site = snapshot ? QString::fromUtf8("github.com/NatronGitHub/Natron/releases/tag/natron_testing") :
+                         QString::fromUtf8("natrongithub.github.io");
+    const QString url = snapshot ? QString::fromUtf8("https://") + site :
+                        QString::fromUtf8("https://natrongithub.github.io/#download");
+    const QString link = QString::fromUtf8("<a href=\"%1\">%2</a>").arg(url, site);
+    const QString popen = QString::fromUtf8("<p>");
+    const QString pclose = QString::fromUtf8("</p>");
+    QString text =  popen
+                   + tr("Updates for %1 are now available for download.")
+                   .arg( QString::fromUtf8(NATRON_APPLICATION_NAME) )
+                   + pclose
+                   + popen
+                   + tr("You are currently using %1 version %2 - %3.")
+                   .arg( QString::fromUtf8(NATRON_APPLICATION_NAME) )
+                   .arg( QString::fromUtf8(NATRON_VERSION_STRING) )
+                   .arg( QString::fromUtf8(NATRON_DEVELOPMENT_STATUS) )
+                   + pclose
+                   + popen
+                   + tr("The latest version of %1 is version %4 - %5.")
+                   .arg( QString::fromUtf8(NATRON_APPLICATION_NAME) )
+                   .arg(update.softwareVersion)
+                   .arg(latest)
+                   + pclose
+                   + popen
+                   + tr("You can download it from %1.")
+                   .arg(link)
+                   + pclose;
+    Dialogs::informationDialog( tr("New version").toStdString(), text.toStdString(), true );
+}
 
+VersionFeed
+AppInstance::findNewVersion(const QStringList& urls,
+                            int timeoutMs,
+                            const VersionFeed& running) const
+{
+    VersionFeed newest;
+    QElapsedTimer elapsed;
+    elapsed.start();
+    for (const QString& url : urls) {
+        // one wait of timeoutMs at most in all: without network, the launch waits once
+        const qint64 left = timeoutMs - elapsed.elapsed();
+        if (left <= 0) {
+            break;
+        }
+        VersionFeed feed;
+        downloadVersionFeed(url, static_cast<int>(left), &feed);
+        if ( feed.isNewerThan(running) && ( !newest.isValid() || feed.isNewerThan(newest) ) ) {
+            newest = feed;
+        }
+    }
+
+    return newest;
+}
+
+bool
+AppInstance::checkForNewVersion(const QString& url,
+                                int timeoutMs) const
+{
+    VersionFeed feed;
+    const bool answered = downloadVersionFeed(url, timeoutMs, &feed);
+    if ( feed.isNewerThan( VersionFeed::runningBuild() ) ) {
+        showNewVersionDialog(feed);
+    }
+
+    return answered;
+}
+
+bool
+AppInstance::downloadVersionFeed(const QString& url,
+                                 int timeoutMs,
+                                 VersionFeed* feed) const
+{
+    // deleted at the end of the check, with its reply
+    std::unique_ptr<FileDownloader> downloader = std::make_unique<FileDownloader>(QUrl(url), false);
+    QNetworkReply* reply = downloader->getReply();
+
+    // read while the downloader lives; disconnected below (its context is this app)
+    FileDownloader* const d = downloader.get();
+    QObject::connect(d, &FileDownloader::downloaded, this, [d, feed]() {
+        *feed = VersionFeed::parse( d->downloadedData() );
+    });
+
+    if ( !reply->isFinished() ) {
+        // make the call blocking, for timeoutMs at most: without an answer (no network, a server or a firewall that
+        // does not answer), the launch goes on
+        AppManager::NestedEventLoopRAII nestedLoop; // natron.quit() waits for the end of this loop
+        QEventLoop loop;
+        QTimer timeout;
+        timeout.setSingleShot(true);
+        QObject::connect( &timeout, SIGNAL(timeout()), &loop, SLOT(quit()) );
+        // (an error is followed by finished(); quitting on the error, before the reply finished, would abort it)
+        QObject::connect( reply, SIGNAL(finished()), &loop, SLOT(quit()) );
+        timeout.start(timeoutMs);
+        loop.exec();
+    }
+
+    const bool answered = reply->isFinished();
+    // no slot of this app is called once the check ended: abort() emits the signals of the reply
+    QObject::disconnect(downloader.get(), nullptr, this, nullptr);
+    if (!answered) {
+        reply->abort();
+    }
+
+    return answered;
+}
+
+NATRON_NAMESPACE_ANONYMOUS_ENTER
+
+// the order of the release statuses of a version: 0 for the others (Devel, Snapshot, unknown)
+int
+releaseStatusRank(const QString& status)
+{
+    if ( status == QString::fromUtf8(NATRON_DEVELOPMENT_ALPHA) ) {
+        return 1;
+    } else if ( status == QString::fromUtf8(NATRON_DEVELOPMENT_BETA) ) {
+        return 2;
+    } else if ( status == QString::fromUtf8(NATRON_DEVELOPMENT_RELEASE_CANDIDATE) ) {
+        return 3;
+    } else if ( status == QString::fromUtf8(NATRON_DEVELOPMENT_RELEASE_STABLE) ) {
+        return 4;
+    }
+
+    return 0;
+}
+
+NATRON_NAMESPACE_ANONYMOUS_EXIT
+
+VersionFeed
+VersionFeed::parse(const QByteArray& bytes)
+{
     QString extractedFileVersionStr, extractedSoftwareVersionStr, extractedDevStatusStr, extractedBuildNumberStr;
+    QString extractedBuildDateStr, extractedCommitStr;
     QString fileVersionTag( QString::fromUtf8("File version: ") );
     QString softwareVersionTag( QString::fromUtf8("Software version: ") );
     QString devStatusTag( QString::fromUtf8("Development status: ") );
     QString buildNumberTag( QString::fromUtf8("Build number: ") );
-    QString data( QString::fromUtf8( downloader->downloadedData() ) );
+    QString buildDateTag( QString::fromUtf8("Build date: ") );
+    QString commitTag( QString::fromUtf8("Git commit: ") );
+    QString data( QString::fromUtf8(bytes) );
     QTextStream ts(&data);
+    // the value after the tag, up to the first space
+    auto extract = [](const QString& line, const QString& tag, QString* value) {
+        int i = tag.size();
+        while ( i < line.size() && !line.at(i).isSpace() ) {
+            value->push_back( line.at(i) );
+            ++i;
+        }
+    };
 
     while ( !ts.atEnd() ) {
         QString line = ts.readLine();
@@ -678,107 +797,153 @@ AppInstance::newVersionCheckDownloaded()
         }
 
         if ( line.startsWith(fileVersionTag) ) {
-            int i = fileVersionTag.size();
-            while ( i < line.size() && !line.at(i).isSpace() ) {
-                extractedFileVersionStr.push_back( line.at(i) );
-                ++i;
-            }
+            extract(line, fileVersionTag, &extractedFileVersionStr);
         } else if ( line.startsWith(softwareVersionTag) ) {
-            int i = softwareVersionTag.size();
-            while ( i < line.size() && !line.at(i).isSpace() ) {
-                extractedSoftwareVersionStr.push_back( line.at(i) );
-                ++i;
-            }
+            extract(line, softwareVersionTag, &extractedSoftwareVersionStr);
         } else if ( line.startsWith(devStatusTag) ) {
-            int i = devStatusTag.size();
-            while ( i < line.size() && !line.at(i).isSpace() ) {
-                extractedDevStatusStr.push_back( line.at(i) );
-                ++i;
-            }
+            extract(line, devStatusTag, &extractedDevStatusStr);
         } else if ( line.startsWith(buildNumberTag) ) {
-            int i = buildNumberTag.size();
-            while ( i < line.size() && !line.at(i).isSpace() ) {
-                extractedBuildNumberStr.push_back( line.at(i) );
-                ++i;
-            }
+            extract(line, buildNumberTag, &extractedBuildNumberStr);
+        } else if ( line.startsWith(buildDateTag) ) {
+            extract(line, buildDateTag, &extractedBuildDateStr);
+        } else if ( line.startsWith(commitTag) ) {
+            extract(line, commitTag, &extractedCommitStr);
         }
     }
 
-    downloader->deleteLater();
-
-
+    VersionFeed feed;
     if ( extractedFileVersionStr.isEmpty() || (extractedFileVersionStr.toInt() < NATRON_LAST_VERSION_FILE_VERSION) ) {
         //The file cannot be decoded here
-        return;
+        return feed;
     }
-
 
     QStringList versionDigits = extractedSoftwareVersionStr.split( QChar::fromLatin1('.') );
 
     ///we only understand 3 digits formed version numbers
     if (versionDigits.size() != 3) {
-        return;
+        return feed;
     }
 
-
-    int buildNumber = extractedBuildNumberStr.toInt();
-    int major = versionDigits[0].toInt();
-    int minor = versionDigits[1].toInt();
-    int revision = versionDigits[2].toInt();
-    const QString currentDevStatus = QString::fromUtf8(NATRON_DEVELOPMENT_STATUS);
-    int devStatCompare = compareDevStatus(extractedDevStatusStr, currentDevStatus);
-    int versionEncoded = NATRON_VERSION_ENCODE(major, minor, revision);
-    bool hasUpdate = false;
-
-    if ( (versionEncoded > NATRON_VERSION_ENCODED) ||
-         ( ( versionEncoded == NATRON_VERSION_ENCODED) &&
-           ( ( devStatCompare > 0) || ( ( devStatCompare == 0) && ( buildNumber > NATRON_BUILD_NUMBER) ) ) ) ) {
-        if (devStatCompare == 0) {
-            if ( ( buildNumber > NATRON_BUILD_NUMBER) && ( versionEncoded == NATRON_VERSION_ENCODED) ) {
-                hasUpdate = true;
-            } else if (versionEncoded > NATRON_VERSION_ENCODED) {
-                hasUpdate = true;
-            }
-        } else {
-            hasUpdate = true;
+    int digits[3];
+    for (int i = 0; i < 3; ++i) {
+        bool ok = false;
+        digits[i] = versionDigits[i].toInt(&ok);
+        if ( !ok || (digits[i] < 0) ) {
+            return feed;
         }
     }
-    if (hasUpdate) {
-        const QString popen = QString::fromUtf8("<p>");
-        const QString pclose = QString::fromUtf8("</p>");
-        QString text =  popen
-               + tr("Updates for %1 are now available for download.")
-               .arg( QString::fromUtf8(NATRON_APPLICATION_NAME) )
-               + pclose
-               + popen
-               + tr("You are currently using %1 version %2 - %3.")
-               .arg( QString::fromUtf8(NATRON_APPLICATION_NAME) )
-               .arg( QString::fromUtf8(NATRON_VERSION_STRING) )
-               .arg( QString::fromUtf8(NATRON_DEVELOPMENT_STATUS) )
-               + pclose
-               + popen
-               + tr("The latest version of %1 is version %4 - %5.")
-               .arg( QString::fromUtf8(NATRON_APPLICATION_NAME) )
-               .arg(extractedSoftwareVersionStr)
-               .arg(extractedDevStatusStr)
-               + pclose
-               + popen
-               + tr("You can download it from %1.")
-               .arg( QString::fromUtf8("<a href=\"https://natrongithub.github.io/#download\">"
-                                       "natrongithub.github.io</a>") )
-               + pclose;
-        Dialogs::informationDialog( tr("New version").toStdString(), text.toStdString(), true );
+    // the dialog shows the status: only the known ones
+    if ( (releaseStatusRank(extractedDevStatusStr) == 0) &&
+         ( extractedDevStatusStr != QString::fromUtf8(NATRON_DEVELOPMENT_SNAPSHOT) ) ) {
+        return feed;
     }
-} // AppInstance::newVersionCheckDownloaded
 
-void
-AppInstance::newVersionCheckError()
+    feed.softwareVersion = extractedSoftwareVersionStr;
+    feed.versionEncoded = NATRON_VERSION_ENCODE(digits[0], digits[1], digits[2]);
+    feed.devStatus = extractedDevStatusStr;
+    feed.buildNumber = extractedBuildNumberStr.toInt();
+    feed.buildDate = extractedBuildDateStr.toInt(); // 0 if missing or not a number
+    feed.commit = extractedCommitStr;
+
+    return feed;
+}
+
+VersionFeed
+VersionFeed::runningBuild()
 {
-    ///Nothing to do,
-    FileDownloader* downloader = qobject_cast<FileDownloader*>( sender() );
+    VersionFeed feed;
+    feed.softwareVersion = QString::fromUtf8(NATRON_VERSION_STRING);
+    feed.versionEncoded = NATRON_VERSION_ENCODED;
+    feed.devStatus = QString::fromUtf8(NATRON_DEVELOPMENT_STATUS);
+    feed.buildNumber = NATRON_BUILD_NUMBER;
+#ifdef NATRON_BUILD_DATE
+    feed.buildDate = NATRON_BUILD_DATE; // CMake's NATRON_BUILD_DATE (YYYYMMDD), set by the snapshot builds
+#endif
+    feed.commit = QString::fromUtf8(GIT_COMMIT);
 
-    assert(downloader);
-    downloader->deleteLater();
+    return feed;
+}
+
+QString
+VersionFeed::weeklyPlatform(const QString& os,
+                            const QString& cpu)
+{
+    if ( ( os != QString::fromUtf8("Linux") ) && ( os != QString::fromUtf8("macOS") ) &&
+         ( os != QString::fromUtf8("Windows") ) ) {
+        return QString();
+    }
+    if ( cpu == QString::fromUtf8("x86_64") ) {
+        return os + QString::fromUtf8("-x86_64");
+    } else if ( cpu == QString::fromUtf8("arm64") ) {
+        // the Linux packages name it as uname -m does
+        return os + ( os == QString::fromUtf8("Linux") ? QString::fromUtf8("-aarch64") : QString::fromUtf8("-arm64") );
+    }
+
+    return QString();
+}
+
+QString
+VersionFeed::weeklyPlatform()
+{
+#if defined(Q_OS_MACOS)
+    const QString os = QString::fromUtf8("macOS");
+#elif defined(Q_OS_WIN)
+    const QString os = QString::fromUtf8("Windows");
+#elif defined(Q_OS_LINUX)
+    const QString os = QString::fromUtf8("Linux");
+#else
+    const QString os; // no weekly package
+#endif
+
+    return weeklyPlatform( os, QSysInfo::buildCpuArchitecture() );
+}
+
+QString
+VersionFeed::weeklyFeedUrl(const QString& platform)
+{
+    if ( platform.isEmpty() ) {
+        return QString();
+    }
+
+    return QString::fromUtf8(NATRON_WEEKLY_FEEDS_URL "LATEST_WEEKLY-") + platform + QString::fromUtf8(".txt");
+}
+
+bool
+VersionFeed::isNewerThan(const VersionFeed& other) const
+{
+    if ( !isValid() || !other.isValid() ) {
+        return false;
+    }
+    if (versionEncoded != other.versionEncoded) {
+        return versionEncoded > other.versionEncoded;
+    }
+    const QString snapshotStatus = QString::fromUtf8(NATRON_DEVELOPMENT_SNAPSHOT);
+    const bool snapshot = devStatus == snapshotStatus;
+    const bool otherSnapshot = other.devStatus == snapshotStatus;
+    if (snapshot || otherSnapshot) {
+        // a snapshot, and a snapshot or a release of the same version: the later one
+        if ( !commit.isEmpty() && (commit == other.commit) ) {
+            return false;
+        }
+        if ( (buildDate > 0) && (other.buildDate > 0) ) {
+            return buildDate > other.buildDate;
+        }
+
+        // without both dates, only a release is newer than a snapshot of its version
+        return !snapshot && otherSnapshot && releaseStatusRank(devStatus) > 0;
+    }
+    const int rank = releaseStatusRank(devStatus);
+    const int otherRank = releaseStatusRank(other.devStatus);
+    if ( (rank == 0) || (otherRank == 0) ) {
+        // Devel, or not understood
+        return false;
+    }
+    if (rank != otherRank) {
+        return rank > otherRank;
+    }
+
+    // RC 2 after RC 1 (a release and its feed have the build number 0)
+    return buildNumber > other.buildNumber;
 }
 
 void
@@ -2987,9 +3152,26 @@ AppInstance::endUndoGroup()
     }
     std::shared_ptr<PythonUndoGroupCommand> command = _imp->undoGroup;
     _imp->undoGroup.reset();
+    PythonUndoGroupCommands steps;
+    steps.swap(_imp->undoGroupLater);
     if ( command && !command->isEmpty() ) {
-        command->finish();
-        pushUndoGroupCommand(command);
+        command->finish(steps);
+        steps.push_front(command);
+    }
+    // In a callback of a queued edit, while a group is set aside (UndoGroupsSuspender): the steps go after the step of
+    // that group, when it ends, so that undo reverts the callback's edits first and the snapshots compose (#2568)
+    for (auto it = _imp->suspendedUndoGroups.rbegin(); it != _imp->suspendedUndoGroups.rend(); ++it) {
+        if (it->depth > 0) {
+            it->later.splice(it->later.end(), steps);
+
+            return true;
+        }
+    }
+    for (const std::shared_ptr<PythonUndoGroupCommand>& step : steps) {
+        // (a later step that this one took all the records of, e.g. a callback set a parameter that the script set)
+        if ( !step->isEmpty() ) {
+            pushUndoGroupCommand(step);
+        }
     }
 
     return true;
@@ -2999,10 +3181,24 @@ void
 AppInstance::closeUndoGroups(const std::string& reason,
                              bool keepEdits)
 {
-    if ( !isMainThread() || (_imp->undoGroupDepth <= 0) ) {
+    if ( !isMainThread() ) {
         return;
     }
-    std::cerr << "Warning: " << reason << ": " << _imp->undoGroupDepth
+    int depth = _imp->undoGroupDepth;
+    if (!keepEdits) {
+        // the project is closed under a queued edit: the groups that it suspended are dropped too
+        for (AppInstancePrivate::SuspendedUndoGroup& suspended : _imp->suspendedUndoGroups) {
+            depth += suspended.depth;
+            suspended.depth = 0;
+            suspended.group.reset();
+            suspended.later.clear();
+        }
+        _imp->undoGroupLater.clear();
+    }
+    if (depth <= 0) {
+        return;
+    }
+    std::cerr << "Warning: " << reason << ": " << depth
               << " undo group(s) of the Python API were not ended (App.endUndoGroup())" << std::endl;
     if (keepEdits) {
         _imp->undoGroupDepth = 1;
@@ -3014,17 +3210,83 @@ AppInstance::closeUndoGroups(const std::string& reason,
     }
 }
 
+void
+AppInstance::suspendUndoGroup()
+{
+    AppInstancePrivate::SuspendedUndoGroup suspended;
+
+    suspended.depth = _imp->undoGroupDepth;
+    suspended.group = _imp->undoGroup;
+    suspended.later.swap(_imp->undoGroupLater);
+    _imp->suspendedUndoGroups.push_back(suspended);
+    _imp->undoGroupDepth = 0;
+    _imp->undoGroup.reset();
+}
+
+void
+AppInstance::resumeUndoGroup()
+{
+    assert( !_imp->suspendedUndoGroups.empty() );
+    if ( _imp->suspendedUndoGroups.empty() ) {
+        return;
+    }
+    // a group that a callback of the queued edit began and did not end is its own undo step
+    closeUndoGroups("end of a queued edit of the Python API", true);
+    AppInstancePrivate::SuspendedUndoGroup& suspended = _imp->suspendedUndoGroups.back();
+    _imp->undoGroupDepth = suspended.depth;
+    _imp->undoGroup = suspended.group;
+    _imp->undoGroupLater.swap(suspended.later);
+    _imp->suspendedUndoGroups.pop_back();
+}
+
+AppInstance::UndoGroupsSuspender::UndoGroupsSuspender()
+{
+    assert( isMainThread() );
+    for (const AppInstancePtr& app : appPTR->getAppInstances()) {
+        app->suspendUndoGroup();
+        _apps.push_back(app);
+    }
+}
+
+AppInstance::UndoGroupsSuspender::~UndoGroupsSuspender()
+{
+    assert( isMainThread() );
+    // (an app freed meanwhile has nothing to put back)
+    for (auto it = _apps.rbegin(); it != _apps.rend(); ++it) {
+        if ( AppInstancePtr app = it->lock() ) {
+            app->resumeUndoGroup();
+        }
+    }
+}
+
+// The undo group that records the Python edits now, if any
+static PythonUndoGroupCommand*
+recordingUndoGroup(const std::shared_ptr<PythonUndoGroupCommand>& undoGroup)
+{
+    return ( undoGroup && isMainThread() ) ? undoGroup.get() : nullptr;
+}
+
 int
 AppInstance::getUndoGroupDepth() const
 {
-    return _imp->undoGroupDepth;
+    // (the undo group state is main-thread only: a render callback that sets a parameter reads 0)
+    if ( !isMainThread() ) {
+        return 0;
+    }
+    // the suspended groups too: App.undo() and App.redo() wait until the script's group ends
+    int depth = _imp->undoGroupDepth;
+    for (const AppInstancePrivate::SuspendedUndoGroup& suspended : _imp->suspendedUndoGroups) {
+        depth += suspended.depth;
+    }
+
+    return depth;
 }
 
 void
 AppInstance::recordKnobForUndoGroup(const KnobIPtr& knob)
 {
-    if ( _imp->undoGroup && isMainThread() ) {
-        _imp->undoGroup->recordKnob(knob);
+    if ( PythonUndoGroupCommand* group = recordingUndoGroup(_imp->undoGroup) ) {
+        group->recordKnob(knob, _imp->undoGroupLater);
     }
 }
 
@@ -3041,16 +3303,16 @@ AppInstance::recordKnobSetByProjectScript(const KnobIPtr& knob,
 void
 AppInstance::recordInputsForUndoGroup(const NodePtr& node)
 {
-    if ( _imp->undoGroup && isMainThread() ) {
-        _imp->undoGroup->recordInputs(node);
+    if ( PythonUndoGroupCommand* group = recordingUndoGroup(_imp->undoGroup) ) {
+        group->recordInputs(node, _imp->undoGroupLater);
     }
 }
 
 void
 AppInstance::recordNodeCreatedForUndoGroup(const NodePtr& node)
 {
-    if ( _imp->undoGroup && isMainThread() ) {
-        _imp->undoGroup->recordNodeCreated(node);
+    if ( PythonUndoGroupCommand* group = recordingUndoGroup(_imp->undoGroup) ) {
+        group->recordNodeCreated(node);
     }
 }
 
@@ -3058,10 +3320,11 @@ bool
 AppInstance::deleteNodeInUndoGroup(const NodePtr& node,
                                    bool autoReconnect)
 {
-    if ( !_imp->undoGroup || !isMainThread() ) {
+    PythonUndoGroupCommand* group = recordingUndoGroup(_imp->undoGroup);
+    if (!group) {
         return false;
     }
-    _imp->undoGroup->deleteNode(node, autoReconnect);
+    group->deleteNode(node, autoReconnect, _imp->undoGroupLater);
 
     return true;
 }

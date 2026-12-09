@@ -1,10 +1,10 @@
 # Natron
 
-[![GPL2 License](http://img.shields.io/:license-gpl2-blue.svg?)](https://github.com/NatronGitHub/Natron/blob/master/LICENSE.txt) [![Contributor Covenant](https://img.shields.io/badge/Contributor%20Covenant-v1.4%20adopted-ff69b4.svg)](CODE_OF_CONDUCT.md) [![CI](https://github.com/NatronGitHub/Natron/actions/workflows/ci.yml/badge.svg?branch=RB-2.6)](https://github.com/NatronGitHub/Natron/actions/workflows/ci.yml) [![Documentation Status](https://readthedocs.org/projects/natron/badge/?version=rb-2.6)](https://natron.readthedocs.io/en/rb-2.6/) [![Packaging status](https://repology.org/badge/tiny-repos/natron.svg)](https://repology.org/project/natron/badges) [![OpenHub](https://www.openhub.net/p/natron/widgets/project_thin_badge?format=gif&ref=Thin+badge)](https://www.openhub.net/p/Natron)
+[![License: GPL 2.0 or later](https://img.shields.io/badge/license-GPL--2.0--or--later-blue.svg)](https://github.com/NatronGitHub/Natron/blob/master/LICENSE.txt) [![Contributor Covenant](https://img.shields.io/badge/Contributor%20Covenant-v1.4%20adopted-ff69b4.svg)](CODE_OF_CONDUCT.md) [![CI](https://github.com/NatronGitHub/Natron/actions/workflows/ci.yml/badge.svg?branch=RB-2.6)](https://github.com/NatronGitHub/Natron/actions/workflows/ci.yml) [![Documentation Status](https://readthedocs.org/projects/natron/badge/?version=rb-2.6)](https://natron.readthedocs.io/en/rb-2.6/) [![Packaging status](https://repology.org/badge/tiny-repos/natron.svg)](https://repology.org/project/natron/badges) [![OpenHub](https://www.openhub.net/p/natron/widgets/project_thin_badge?format=gif&ref=Thin+badge)](https://www.openhub.net/p/Natron)
 
 ---
 
-Natron is a free, open-source (GPLv2 license) video compositor, similar in functionality to Adobe After Effects, Foundry's Nuke, or Blackmagic Fusion. It is portable and cross-platform (GNU/Linux, macOS, and Microsoft Windows).
+Natron is a free, open-source video compositor, similar in functionality to Adobe After Effects, Foundry's Nuke, or Blackmagic Fusion. Its source code is licensed under the GNU GPL 2.0 or later. The binary packages distributed by the Natron developers also contain components under the GPL 3.0, the LGPL 3.0 and the Apache 2.0 licence, so they are distributed under the GPL 3.0 as a whole. It is portable and cross-platform (GNU/Linux, macOS, and Microsoft Windows).
 
 - Website: https://natrongithub.github.io
 - Source code: https://github.com/NatronGitHub/Natron
@@ -132,7 +132,7 @@ Additionally, each stable release supported has a branch on its own. For example
 
 Feel free to report bugs, discuss tasks, or pick up work there. If you want to make changes, please fork, edit, and [send us a pull request](https://github.com/NatronGitHub/Natron/pull/new/RB-2.6), preferably on the ["RB-2.6"](https://github.com/NatronGitHub/Natron/tree/RB-2.6) branch.
 
-There's a `.git-hooks` directory in the root. This contains a `pre-commit` hook that verifies code styling before accepting changes. You can add this to your local repository's `.git/hooks/` directory by doing the following:
+There's a `.git-hooks` directory in the root. This contains a `pre-commit` hook that verifies code styling, and that the `SIGNAL()`/`SLOT()` strings are normalized (`tools/normalize`), before accepting changes. You can add this to your local repository's `.git/hooks/` directory by doing the following:
 
 ```shell
 cd Natron
@@ -140,4 +140,4 @@ mkdir .git/hooks
 ln -s ../../.git-hooks/pre-commit .git/hooks/pre-commit
 ```
 
-Pull requests that don't match the project code style are still likely to be accepted after manually formatting and amending your changeset. The formatting tool (`astyle`) is completely automated; please try to use it.
+Pull requests that don't match the project code style are still likely to be accepted after manually formatting and amending your changeset. The formatting tool (`astyle`) is completely automated; please try to use it: `.git-hooks/pre-commit --fix path/to/File.cpp` formats a file the way the hook checks it.

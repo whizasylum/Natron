@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
+ * (C) 2018-2027 The Natron developers
  * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
  *
  * Natron is free software: you can redistribute it and/or modify
@@ -138,6 +138,7 @@ public:
     KnobChoicePtr colorSpace32f;
     KnobDoublePtr frameRate;
     KnobChoicePtr gpuSupport;
+    KnobBoolPtr natron25AlphaToColor; //< alpha-only images converted to color as Natron 2.5 did (getAlphaToColor())
     KnobIntPtr frameRange;
     KnobBoolPtr lockFrameRange;
     KnobStringPtr natronVersion;
@@ -187,6 +188,11 @@ public:
 
     bool findFormat(int index, Format* format) const;
     bool findFormat(const std::string& formatSpec, Format* format) const;
+    /**
+     * @brief The index in the formats of the project format menu of the format of index savedIndex in that menu before
+     * Natron 2.2, which added formats to the built-in ones; -1 if there is none
+     **/
+    int formatIndexFromBefore22(int savedIndex) const;
     /**
      * @brief Auto fills the project directory parameter given the project file path
      **/

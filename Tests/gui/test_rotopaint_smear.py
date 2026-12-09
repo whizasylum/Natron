@@ -8,8 +8,9 @@ from natrontest import *
 ROTOPAINT = "fr.inria.built-in.RotoPaint"
 CONSTANT = "net.sf.openfx.ConstantPlugin"
 RECTANGLE = "net.sf.openfx.Rectangle"
-# the background and the strokes are made of openfx-misc nodes (RotoDrawableItem::createNodes())
-for plugin in (CONSTANT, RECTANGLE, "net.sf.openfx.MergePlugin", "net.sf.openfx.RotoPlugin"):
+# the background and the strokes are made of openfx-misc nodes (RotoDrawableItem::createNodes()); X selects the Blur
+# tool first, whose stroke needs CImgBlur (#2457)
+for plugin in (CONSTANT, RECTANGLE, "net.sf.openfx.MergePlugin", "net.sf.openfx.RotoPlugin", "net.sf.cimg.CImgBlur"):
     require_plugin(plugin)
 
 viewer = viewer_node(app)
@@ -35,7 +36,7 @@ BRIGHT = srgb8(0.9)
 def effect_tool():
     """The tool of the effect tool button of the viewer toolbar (its current action), if that button is down."""
     QtWidgets = qt_modules()[2]
-    for w in QtWidgets.QApplication.allWidgets():
+    for w in all_widgets():
         if w.metaObject().className() == "Natron::ViewerToolButton" and w.isVisible():
             if "Smear Tool" in [a.text() for a in w.actions()]:
                 return w.defaultAction().text() if w.isDown() else None

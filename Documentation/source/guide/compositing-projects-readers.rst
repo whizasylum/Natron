@@ -322,8 +322,10 @@ Layers and alpha
 When a file contains several layers (EXR, TIFF, PSD, XCF, SVG, PDF, ...), the
 **Output Layer** parameter of the Read node selects the layer that goes to the
 main color channels. All the layers are also available downstream, for example
-with a :ref:`Shuffle <net.sf.openfx.ShufflePlugin>` node. See
-:doc:`compositing-channels`.
+with a :ref:`Shuffle <net.sf.openfx.ShufflePlugin>` node, or with the layer
+menus of the nodes. See :doc:`compositing-channels`, and
+:ref:`channels-layer-conversion` for what a node gets from a layer with
+fewer than four channels, such as a depth pass.
 
 To write several layers in one file, check **All Planes** in WriteOIIO and
 write to OpenEXR.
@@ -453,9 +455,9 @@ scripts) do not have them:
   H.264 and H.265 videos does not depend on the license.
 - **ReadOIIO**, camera raw files: the demosaicing algorithms AHD-Mod, AFD, VCD,
   Mixed and LMMSE come from the GPL2 demosaic pack of LibRaw, and AMaZE from
-  the GPL3 pack. The Natron build scripts only enable the GPL2 pack, so AMaZE
-  is usually not available either. When an algorithm is not available, the
-  **Demosaic** parameter falls back to AHD.
+  the GPL3 pack. The packages distributed by the Natron developers include both
+  packs. When an algorithm is not available, the **Demosaic** parameter falls
+  back to AHD.
 
 - **WriteOIIO**, HEIF files: the H.264 (AVC) encoder of libheif is x264, and
   its usual H.265/HEVC encoder is x265, both under the GPL. Builds made under a

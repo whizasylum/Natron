@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2026 The Natron developers
+ * (C) 2018-2027 The Natron developers
  *
  * Natron is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -515,7 +515,7 @@ TEST_F(OfxViewParamsTest, LoadKeepsTheIndexOfAMissingView)
 
     // unknown names; a name in another case
     chooseCenter();
-    saveAndLoad( [this](QString& text) {
+    saveAndLoad( [](QString& text) {
         replaceIn( text, "<ChoiceLabel>Center</ChoiceLabel>", "<ChoiceLabel>NoSuchView</ChoiceLabel>" );
         replaceIn( text, "<item>Center</item>", "<item>NoSuchView</item>" );
         replaceIn( text, "<ChoiceLabel>Right</ChoiceLabel>", "<ChoiceLabel>left</ChoiceLabel>" );

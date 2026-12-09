@@ -1,7 +1,8 @@
 #!/bin/bash
 # ***** BEGIN LICENSE BLOCK *****
 # This file is part of Natron <http://www.natron.fr/>,
-# Copyright (C) 2013-2018 INRIA and Alexandre Gauthier
+# Copyright (C) 2018-2027 The Natron developers
+# Copyright (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
 #
 # Natron is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -370,8 +371,11 @@ function fetch_checked() {
     # wget is the system one: don't let it load the SDK's libraries (on Rocky Linux 9, the
     # system gnutls failed with the older nettle the SDK used to build)
     # --timeout/--tries: a hanging site must not stall the build (wget's defaults are a 900 s
-    # read timeout and 20 tries) before the next source is tried
-    if $setcertdir env -u LD_LIBRARY_PATH wget -q --timeout=60 --tries=3 "$url" -O "$dest" && [ -s "$dest" ] && sha256_ok "$dest" "$sha256"; then
+    # read timeout and 20 tries) before the next source is tried. --retry-on-host-error and
+    # --retry-connrefused (wget 1.20+; Rocky Linux 9 has 1.21) also retry a failed DNS lookup
+    # or a refused connection, which wget otherwise treats as fatal. --waitretry=10 caps a
+    # linear back-off (1 s, 2 s, ...), so 10 tries wait about 45 s in total, like the curls.
+    if $setcertdir env -u LD_LIBRARY_PATH wget -q --timeout=60 --tries=10 --waitretry=10 --retry-on-host-error --retry-connrefused "$url" -O "$dest" && [ -s "$dest" ] && sha256_ok "$dest" "$sha256"; then
         return 0
     fi
     echo "*** downloading $url failed!"
@@ -805,7 +809,7 @@ build googletest # (static, for Natron's Tests program only: nothing to bundle)
 
 if dobuild; then
     # make sure all libs are user-writable and executable
-    for subdir in . ffmpeg-gpl2 ffmpeg-lgpl libraw-gpl2 libraw-lgpl; do
+    for subdir in . ffmpeg-gpl2 ffmpeg-lgpl libraw-gpl3 libraw-lgpl; do
         if compgen -G "$SDK_HOME/$subdir/lib*/lib*.so*" > /dev/null; then
             chmod 755 "$SDK_HOME"/$subdir/lib*/lib*.so*
         fi
@@ -825,7 +829,7 @@ if dobuild; then
 
     echo
     echo "Check for broken libraries and binaries... (everything is OK if nothing is printed)"
-    for subdir in . ffmpeg-gpl2 ffmpeg-lgpl libraw-gpl2 libraw-lgpl qt5; do
+    for subdir in . ffmpeg-gpl2 ffmpeg-lgpl libraw-gpl3 libraw-lgpl qt5; do
         [ -d "$SDK_HOME/$subdir/lib" ] && LD_LIBRARY_PATH="$SDK_HOME/$subdir/lib:${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" find "$SDK_HOME/$subdir/lib" -name '*.so' -exec bash -c 'ldd {} 2>&1 | fgrep "not found" &>/dev/null' \; -print
         [ -d "$SDK_HOME/$subdir/bin" ] && LD_LIBRARY_PATH="$SDK_HOME/$subdir/lib:${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" find "$SDK_HOME/$subdir/bin" -maxdepth 1 -exec bash -c 'ldd {} 2>&1 | fgrep "not found" &>/dev/null' \; -print
     done
@@ -849,7 +853,7 @@ COPY --from=intermediate $SDK_HOME $SDK_HOME
 ARG SDK=$SDK_HOME
 ARG QTDIR=\$SDK/${SDK_DEFAULT_QT}
 ARG FFMPEG=\$SDK/ffmpeg-gpl2
-ARG LIBRAW=\$SDK/libraw-gpl2
+ARG LIBRAW=\$SDK/libraw-gpl3
 ARG OSMESA=\$SDK/osmesa
 $SDKPREP
 $DOCKER_ENV

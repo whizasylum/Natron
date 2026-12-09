@@ -39,28 +39,19 @@ def create(plugin_id, name):
 
 def dope_sheet_rows(label):
     """The texts of the rows under the row of the node labelled label in the dope sheet (node and parameter rows)."""
-    views = [w for w in QtWidgets.QApplication.allWidgets() if w.metaObject().className() == "Natron::HierarchyView"]
+    views = [w for w in all_widgets() if w.metaObject().className() == "Natron::HierarchyView"]
     check(views, "no dope sheet")
     found = []
-
-    def find(item):
-        if item.text(0) == label:
-            found.append(item)
-        for i in range(item.childCount()):
-            find(item.child(i))
-
     for view in views:
-        for i in range(view.topLevelItemCount()):
-            find(view.topLevelItem(i))
+        found += [index for text, index in tree_rows(view) if text == label]
     check(len(found) == 1, "%d rows for %s in the dope sheet" % (len(found), label))
-    item = found[0]
-    return [item.child(i).text(0) for i in range(item.childCount())]
+    return tree_children(found[0])
 
 
 def reopen_settings_panel(node):
     """Closes the settings panel of node and opens it again: the node is added to the dope sheet again."""
     open_settings_panel(node)
-    panels = [w for w in QtWidgets.QApplication.allWidgets()
+    panels = [w for w in all_widgets()
               if w.metaObject().className() in ("Natron::NodeSettingsPanel", "Natron::DockablePanel")
               and w.objectName() == node.getScriptName()]
     check(panels, "no settings panel for %s" % node.getScriptName())
@@ -173,26 +164,15 @@ for i in range(1, 20):
             dope_sheet_tab = True
 check(dope_sheet_tab, "no Dope Sheet tab")
 wait_idle()
-views = [w for w in QtWidgets.QApplication.allWidgets() if w.metaObject().className() == "Natron::DopeSheetView"]
+views = [w for w in all_widgets() if w.metaObject().className() == "Natron::DopeSheetView"]
 check(len(views) == 1 and views[0].isVisible(), "no visible dope sheet view")
 views[0].setObjectName("natronTestDopeSheetView")
 NatronGuiTest.sendKey("natronTestDopeSheetView", "F")  # frame the clips
 wait_idle()
-hierarchy = [w for w in QtWidgets.QApplication.allWidgets() if w.metaObject().className() == "Natron::HierarchyView"][0]
-rows = []
-
-
-def find_row(item):
-    if item.text(0) == "dragTimeOffset":
-        rows.append(item)
-    for k in range(item.childCount()):
-        find_row(item.child(k))
-
-
-for k in range(hierarchy.topLevelItemCount()):
-    find_row(hierarchy.topLevelItem(k))
+hierarchy = [w for w in all_widgets() if w.metaObject().className() == "Natron::HierarchyView"][0]
+rows = [index for text, index in tree_rows(hierarchy) if text == "dragTimeOffset"]
 check(len(rows) == 1, "%d rows for dragTimeOffset" % len(rows))
-y = hierarchy.visualItemRect(rows[0]).center().y()
+y = hierarchy.visualRect(rows[0]).center().y()
 x = views[0].width() // 2
 offset_param = drag_offset.getParam("timeOffset")
 before = offset_param.getValue()

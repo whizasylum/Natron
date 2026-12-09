@@ -1,6 +1,6 @@
 /* ***** BEGIN LICENSE BLOCK *****
  * This file is part of Natron <https://natrongithub.github.io/>,
- * (C) 2018-2023 The Natron developers
+ * (C) 2018-2027 The Natron developers
  * (C) 2013-2018 INRIA and Alexandre Gauthier-Foichat
  *
  * Natron is free software: you can redistribute it and/or modify
@@ -164,6 +164,7 @@ EffectInstance::convertPlanesFormatsIfNeeded(const AppInstancePtr& app,
                                              const ImagePlaneDesc& targetComponents,
                                              ImageBitDepthEnum targetDepth,
                                              bool useAlpha0ForRGBToRGBAConversion,
+                                             AlphaToColorEnum alphaToColor,
                                              ImagePremultiplicationEnum outputPremult,
                                              int channelForAlpha)
 {
@@ -196,12 +197,12 @@ EffectInstance::convertPlanesFormatsIfNeeded(const AppInstancePtr& app,
             inputImage->convertToFormatAlpha0( clippedRoi,
                                                app->getDefaultColorSpaceForBitDepth( inputImage->getBitDepth() ),
                                                app->getDefaultColorSpaceForBitDepth(targetDepth),
-                                               channelForAlpha, false, unPremultIfNeeded, tmp.get() );
+                                               channelForAlpha, false, unPremultIfNeeded, alphaToColor, tmp.get() );
         } else {
             inputImage->convertToFormat( clippedRoi,
                                          app->getDefaultColorSpaceForBitDepth( inputImage->getBitDepth() ),
                                          app->getDefaultColorSpaceForBitDepth(targetDepth),
-                                         channelForAlpha, false, unPremultIfNeeded, tmp.get() );
+                                         channelForAlpha, false, unPremultIfNeeded, alphaToColor, tmp.get() );
         }
 
         return tmp;
@@ -695,6 +696,7 @@ EffectInstance::renderRoI(const RenderRoIArgs & args,
         frameArgs->view = args.view;
         frameArgs->isSequentialRender = false;
         frameArgs->isRenderResponseToUserInteraction = true;
+        frameArgs->alphaToColor = getApp()->getProject()->getAlphaToColor();
         ownFrameArgs = std::make_unique<Implementation::ScopedFrameArgs>(tls, frameArgs);
     } else {
         //The hash must not have changed if we did a pre-pass.
@@ -843,6 +845,8 @@ EffectInstance::renderRoI(const RenderRoIArgs & args,
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     ////////////////////////////// Handle pass-through for planes //////////////////////////////////////////////////////////
     std::list<ImagePlaneDesc> requestedComponents;
+    // the planes of args.components that this node produces (the others pass through), as they were asked
+    std::list<ImagePlaneDesc> askedOfThisNode;
     {
         {
 
@@ -860,6 +864,7 @@ EffectInstance::renderRoI(const RenderRoIArgs & args,
                 std::list<ImagePlaneDesc>::const_iterator foundInOutputComps = ImagePlaneDesc::findEquivalentLayer(*it, outputComponents.begin(), outputComponents.end());
                 if (foundInOutputComps != outputComponents.end()) {
                     requestedComponents.push_back(*foundInOutputComps);
+                    askedOfThisNode.push_back(*it);
                 } else {
                     std::list<ImagePlaneDesc>::iterator foundEquivalent = ImagePlaneDesc::findEquivalentLayer(*it, passThroughPlanes.begin(), passThroughPlanes.end());
 
@@ -1019,45 +1024,33 @@ EffectInstance::renderRoI(const RenderRoIArgs & args,
                     } else {
                         // We fetched potentially different components, so convert them to the format requested.
                         // Only the planes of the identity input are converted, each to the plane that was asked
-                        // for it: outputPlanes may already hold planes that pass through this node (fetched
-                        // above), and it is sorted by plane, not in the order of args.components.
-                        std::list<ImagePlaneDesc> askedOfThisNode;
-                        for (std::list<ImagePlaneDesc>::const_iterator it = args.components.begin(); it != args.components.end(); ++it) {
-                            if ( ImagePlaneDesc::findEquivalentLayer( *it, outputComponents.begin(), outputComponents.end() ) != outputComponents.end() ) {
-                                askedOfThisNode.push_back(*it);
-                            }
-                        }
+                        // for it, and stored under that plane: outputPlanes may already hold planes that pass
+                        // through this node (fetched above), and it is sorted by plane, not in the order of
+                        // args.components.
+                        assert( !askedOfThisNode.empty() ); // else we returned when requestedComponents was empty
                         AppInstancePtr app = getApp();
                         bool useAlpha0ForRGBToRGBAConversion = args.caller ? args.caller->getNode()->usesAlpha0ToConvertFromRGBToRGBA() : false;
-                        std::list<ImagePlaneDesc>::const_iterator compIt = askedOfThisNode.begin();
+                        const AlphaToColorEnum alphaToColor = getAlphaToColorOfRender();
 
                         for (std::map<ImagePlaneDesc, ImagePtr>::iterator it = identityPlanes.begin(); it != identityPlanes.end(); ++it) {
-                            if ( askedOfThisNode.empty() ) {
-                                outputPlanes->insert(*it);
-                                continue;
-                            }
-                            // the plane asked that is the one fetched if there is one, else the next one asked
+                            // the plane asked that is the one fetched if there is one
                             std::list<ImagePlaneDesc>::const_iterator target = ImagePlaneDesc::findEquivalentLayer( it->first, askedOfThisNode.begin(), askedOfThisNode.end() );
                             if ( target == askedOfThisNode.end() ) {
-                                target = compIt;
-                                if ( target == askedOfThisNode.end() ) {
-                                    --target;
+                                if (identityPlanes.size() != 1) {
+                                    // a plane nobody asked for (the other plane of a motion or disparity pair):
+                                    // it must not overwrite the plane asked
+                                    continue;
                                 }
+                                // the node is not multi-planar and fetched one other layer (its layer selector)
+                                // for the one plane asked
+                                target = askedOfThisNode.begin();
                             }
-                            if ( compIt != askedOfThisNode.end() ) {
-                                ++compIt;
-                            }
-                            ImagePremultiplicationEnum premult;
-                            const ImagePlaneDesc & outComp = outputComponents.front();
-                            if ( outComp.isColorPlane() ) {
-                                premult = thisEffectOutputPremult;
-                            } else {
-                                premult = eImagePremultiplicationOpaque;
-                            }
+                            // the premultiplication of the image converted
+                            const ImagePremultiplicationEnum premult = it->first.isColorPlane() ? thisEffectOutputPremult : eImagePremultiplicationOpaque;
 
-                            ImagePtr tmp = convertPlanesFormatsIfNeeded(app, it->second, args.roi, *target, inputArgs->bitdepth, useAlpha0ForRGBToRGBAConversion, premult, -1);
+                            ImagePtr tmp = convertPlanesFormatsIfNeeded(app, it->second, args.roi, *target, inputArgs->bitdepth, useAlpha0ForRGBToRGBAConversion, alphaToColor, premult, -1);
                             assert(tmp);
-                            (*outputPlanes)[it->first] = tmp;
+                            (*outputPlanes)[*target] = tmp;
                         }
                     }
                 } else {
@@ -2338,6 +2331,8 @@ EffectInstance::renderRoI(const RenderRoIArgs & args,
     ////////////////// Make sure all planes rendered have the requested  format ///////////////////////////
 
     bool useAlpha0ForRGBToRGBAConversion = args.caller ? args.caller->getNode()->usesAlpha0ToConvertFromRGBToRGBA() : false;
+    // the conversion of an alpha-only plane to color (Project::getAlphaToColor())
+    const AlphaToColorEnum alphaToColor = getAlphaToColorOfRender();
 
     // If the caller is not multiplanar, for the color plane we remap it to the components metadata obtained from the metadata pass, otherwise we stick to returning
     //bool callerIsMultiplanar = args.caller ? args.caller->isMultiPlanar() : false;
@@ -2393,7 +2388,7 @@ EffectInstance::renderRoI(const RenderRoIArgs & args,
         ///The image might need to be converted to fit the original requested format
         if (comp) {
             const RectI downscaledOriginalRoI = originalRoI.toNewMipmapLevel(originalRoIMipmapLevel, args.mipmapLevel, par, rod);
-            it->second.downscaleImage = convertPlanesFormatsIfNeeded(getApp(), it->second.downscaleImage, downscaledOriginalRoI, *comp, args.bitdepth, useAlpha0ForRGBToRGBAConversion, planesToRender->outputPremult, -1);
+            it->second.downscaleImage = convertPlanesFormatsIfNeeded(getApp(), it->second.downscaleImage, downscaledOriginalRoI, *comp, args.bitdepth, useAlpha0ForRGBToRGBAConversion, alphaToColor, planesToRender->outputPremult, -1);
             assert(it->second.downscaleImage->getComponents() == *comp && it->second.downscaleImage->getBitDepth() == args.bitdepth);
 
             outputPlanes->insert( std::make_pair(*comp, it->second.downscaleImage) );
