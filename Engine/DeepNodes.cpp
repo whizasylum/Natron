@@ -668,7 +668,7 @@ std::string
 DeepFromImage::getPluginDescription() const
 {
     return "Makes deep data from an image: each pixel whose alpha is not 0 gives one sample, at the depth read "
-           "in the depth layer of the image (layer depth, channel Z), or at the depth of the Z parameter when "
+           "in the depth layer of the image (layer depth, channel Z, which holds 1 / distance), or at the depth of the Z parameter when "
            "Specify Z is checked. With Keep zero alpha every pixel gives a sample.";
 }
 
@@ -701,7 +701,7 @@ DeepFromImage::initializeKnobs()
     setZ->setDefaultValue(false);
     setZ->setAddNewLine(false);
     setZ->setHintToolTip( tr("When checked, all the samples are at the depth Z. When unchecked, the depth of a sample "
-                             "is read in the depth layer of the image (0 if the image has none).") );
+                             "is 1 / the value of the depth layer of the image (infinitely far where it is 0, or if the image has none).") );
     page->addKnob(setZ);
     _setZ = setZ;
 
@@ -802,7 +802,10 @@ DeepFromImage::renderDeep(const DeepRenderArgs& args)
             float pixelZ = z;
             if (!setZ) {
                 const float* d = ( depthAcc && depthBounds.contains(x, y) ) ? (const float*)depthAcc->pixelAt(x, y) : NULL;
-                pixelZ = d ? d[0] : 0.f;
+                // As the reference (repro/nuke_lab/deep_lab7.py): the depth layer holds 1 / distance, the
+                // convention of the depth of a flat image. 0, or no depth layer: infinitely far.
+                const float inverse = d ? d[0] : 0.f;
+                pixelZ = (inverse != 0.f) ? 1.f / inverse : std::numeric_limits<float>::infinity();
             }
             sample[DeepImage::eFront] = sample[DeepImage::eBack] = pixelZ;
             for (int c = 0; c < 4; ++c) {
