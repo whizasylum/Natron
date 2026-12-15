@@ -1765,6 +1765,8 @@ AppManager::loadBuiltinNodePlugins(IOPluginsMap* /*readersMap*/,
     registerBuiltInPlugin<DeepFromImage>(QString::fromUtf8(""), false, false);
     registerBuiltInPlugin<DeepConstant>(QString::fromUtf8(""), false, false);
     registerBuiltInPlugin<DeepCrop>(QString::fromUtf8(""), false, false);
+    registerBuiltInPlugin<DeepHoldout>(QString::fromUtf8(""), false, false);
+    registerBuiltInPlugin<DeepColorCorrect>(QString::fromUtf8(""), false, false);
     registerBuiltInPlugin<DeepRecolor>(QString::fromUtf8(""), false, false);
     registerBuiltInPlugin<DeepTransform>(QString::fromUtf8(""), false, false);
     registerBuiltInPlugin<DeepWrite>(QString::fromUtf8(""), false, false);

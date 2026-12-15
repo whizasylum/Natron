@@ -162,12 +162,16 @@ DeepOps::flattenPixel(const float* samples,
     }
     float transparency = 1.f; // of everything in front of the current sample
     for (std::size_t i = 0; i < count && transparency > 0.f; ++i, samples += stride) {
+        const float alpha = (alphaIndex >= 0) ? samples[DeepImage::eFirstChannel + alphaIndex] : 1.f;
+        if (alpha == 0.f) {
+            // as the reference: a sample without alpha gives nothing, whatever its colour
+            continue;
+        }
         for (int c = 0; c < nOut; ++c) {
             if (channels[c] >= 0) {
                 out[c] += samples[DeepImage::eFirstChannel + channels[c]] * transparency;
             }
         }
-        const float alpha = (alphaIndex >= 0) ? samples[DeepImage::eFirstChannel + alphaIndex] : 1.f;
         transparency *= (1.f - alpha);
     }
 }
@@ -291,6 +295,10 @@ DeepOps::flattenPixelVolumetric(const float* samples,
         const float* s = samples + i * stride;
         const float front = s[DeepImage::eFront];
         const float back = s[DeepImage::eBack];
+        if ( (alphaIndex >= 0) && (s[DeepImage::eFirstChannel + alphaIndex] == 0.f) ) {
+            // gives nothing (see flattenPixel())
+            continue;
+        }
         std::vector<float>::const_iterator first = std::upper_bound(depths.begin(), depths.end(), front);
         if ( !(back > front) || (first == depths.end() ) || (*first >= back) ) {
             // without thickness, or nothing starts or ends inside it

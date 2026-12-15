@@ -34,6 +34,7 @@
 #include <memory>
 
 #include <cmath>
+#include <limits>
 
 #include "Engine/AppInstance.h"
 #include "Engine/AppManager.h"
@@ -371,9 +372,13 @@ DeepCrop::renderDeep(const DeepRenderArgs& args)
                 unsigned int kept = 0;
                 for (std::size_t s = 0; s < count; ++s, src += stride) {
                     if (useZ) {
+                        // As the reference: inside, a sample is kept when all of it is in the range (its back is
+                        // not behind the far depth); outside, when its front is out of the range. A volume that
+                        // crosses the far depth is kept by neither.
                         const float z = src[DeepImage::eFront];
-                        const bool inRange = ( !useZNear || (z >= zNear) ) && ( !useZFar || (z <= zFar) );
-                        if (inRange == keepOutsideZ) {
+                        const bool frontInRange = ( !useZNear || (z >= zNear) ) && ( !useZFar || (z <= zFar) );
+                        const bool keep = keepOutsideZ ? !frontInRange : ( frontInRange && ( !useZFar || (src[DeepImage::eBack] <= zFar) ) );
+                        if (!keep) {
                             continue;
                         }
                     }
@@ -662,9 +667,9 @@ DeepTransform::renderDeep(const DeepRenderArgs& args)
 std::string
 DeepFromImage::getPluginDescription() const
 {
-    return "Makes deep data from an image: each pixel that is not transparent black gives one sample, at the depth read "
+    return "Makes deep data from an image: each pixel whose alpha is not 0 gives one sample, at the depth read "
            "in the depth layer of the image (layer depth, channel Z), or at the depth of the Z parameter when "
-           "Specify Z is checked.";
+           "Specify Z is checked. With Keep zero alpha every pixel gives a sample.";
 }
 
 void
@@ -680,6 +685,15 @@ DeepFromImage::initializeKnobs()
                                 "the colour is multiplied by the alpha: the samples of deep data are premultiplied.") );
     page->addKnob(premult);
     _premult = premult;
+
+    KnobBoolPtr keepZeroAlpha = AppManager::createKnob<KnobBool>( this, tr("Keep zero alpha") );
+    keepZeroAlpha->setName(kDeepFromImageParamKeepZeroAlpha);
+    keepZeroAlpha->setAnimationEnabled(false);
+    keepZeroAlpha->setDefaultValue(false);
+    keepZeroAlpha->setHintToolTip( tr("When checked, the pixels whose alpha is 0 give a sample too. When unchecked they "
+                                      "give none, whatever their colour.") );
+    page->addKnob(keepZeroAlpha);
+    _keepZeroAlpha = keepZeroAlpha;
 
     KnobBoolPtr setZ = AppManager::createKnob<KnobBool>( this, tr("Specify Z") );
     setZ->setName(kDeepFromImageParamSetZ);
@@ -707,6 +721,7 @@ DeepFromImage::renderDeep(const DeepRenderArgs& args)
     const bool setZ = _setZ.lock()->getValueAtTime(args.time);
     const float z = (float)_z.lock()->getValueAtTime(args.time);
     const bool premult = _premult.lock()->getValueAtTime(args.time);
+    const bool keepZeroAlpha = _keepZeroAlpha.lock()->getValueAtTime(args.time);
     ImagePtr colour = getImageInput(0, args);
 
     if ( isAborted(args) ) {
@@ -771,7 +786,8 @@ DeepFromImage::renderDeep(const DeepRenderArgs& args)
                 rgba[1] *= rgba[3];
                 rgba[2] *= rgba[3];
             }
-            counts[i] = ( (rgba[0] != 0.f) || (rgba[1] != 0.f) || (rgba[2] != 0.f) || (rgba[3] != 0.f) ) ? 1 : 0;
+            // as the reference: a sample where the alpha is not 0 (a colour without alpha gives none)
+            counts[i] = ( keepZeroAlpha || (rgba[3] != 0.f) ) ? 1 : 0;
         }
     }
     ret->allocate(counts);
@@ -890,5 +906,753 @@ DeepMerge::renderDeep(const DeepRenderArgs& args)
     // also with one input: its own samples may have to be split, merged or dropped
     return DeepOps::merge(inputs, args.roi, options);
 }
+
+std::string
+DeepHoldout::getPluginDescription() const
+{
+    return "What the Main input gives in the picture of both inputs: its samples, hidden by the samples of the Holdout "
+           "input that are in front of them. The samples of Holdout are not in the result. A volume of Main and a "
+           "volume of Holdout that fill the same depths share them according to their densities, and a surface of "
+           "Holdout at the depth of a surface of Main does not hide it. The samples are written so that the "
+           "flattened result is that picture: use the image of the node, or merge it over the flattened holdout.\n"
+           "With Compute occluded samples each sample of Main is instead multiplied by the transparency of the "
+           "samples of Holdout that start at its depth or nearer.";
+}
+
+void
+DeepHoldout::initializeKnobs()
+{
+    KnobPagePtr page = AppManager::createKnob<KnobPage>( this, tr("Controls") );
+    KnobBoolPtr occluded = AppManager::createKnob<KnobBool>( this, tr("Compute occluded samples") );
+
+    occluded->setName(kDeepHoldoutParamOccluded);
+    occluded->setAnimationEnabled(false);
+    occluded->setDefaultValue(false);
+    occluded->setHintToolTip( tr("When checked, each sample of Main is made darker by the samples of Holdout that start "
+                                 "at its depth or nearer, and is not changed by the other samples of Main.") );
+    page->addKnob(occluded);
+    _occluded = occluded;
+}
+
+namespace {
+// A sample of the main input or of the holdout, or a part of one between two depths
+struct HoldoutPiece
+{
+    double front, back, alpha;
+    double ratio; // of the values of the sample that the piece has
+    const float* values; // the sample of the main input, NULL for a piece of the holdout
+};
+
+bool
+holdoutPieceOrder(const HoldoutPiece& a,
+                  const HoldoutPiece& b)
+{
+    if (a.front != b.front) {
+        return a.front < b.front;
+    }
+
+    return a.back < b.back;
+}
+
+// -log of the transparency, for the share of a volume in the depths that it fills with others
+double
+holdoutDensity(double alpha)
+{
+    return -std::log( std::max(1e-30, 1. - alpha) );
+}
+
+// Adds to pieces the sample cut at the depths of bounds (sorted) that are inside it.
+void
+holdoutSplit(double front,
+             double back,
+             double alpha,
+             const float* values,
+             const std::vector<double>& bounds,
+             std::vector<HoldoutPiece>* pieces)
+{
+    alpha = std::max( 0., std::min(1., alpha) );
+    HoldoutPiece piece = { front, back, alpha, 1., values };
+    if (back <= front) {
+        piece.back = front;
+        pieces->push_back(piece);
+
+        return;
+    }
+    double from = front;
+    std::vector<double>::const_iterator it = std::upper_bound(bounds.begin(), bounds.end(), front);
+    for (;; ++it) {
+        const double to = ( it == bounds.end() || (*it >= back) ) ? back : *it;
+        const double part = (to - from) / (back - front);
+        piece.front = from;
+        piece.back = to;
+        if (alpha >= 1.) {
+            piece.alpha = 1.;
+            piece.ratio = 1.;
+        } else if (alpha <= 0.) {
+            piece.alpha = 0.;
+            piece.ratio = part;
+        } else {
+            piece.alpha = -std::expm1( part * std::log1p(-alpha) );
+            piece.ratio = piece.alpha / alpha;
+        }
+        pieces->push_back(piece);
+        if (to >= back) {
+            break;
+        }
+        from = to;
+    }
+}
+} // anon
+
+DeepImageConstPtr
+DeepHoldout::renderDeep(const DeepRenderArgs& args)
+{
+    DeepImageConstPtr main = getDeepInput(0, args);
+
+    if ( isAborted(args) ) {
+        return DeepImageConstPtr();
+    }
+    if (!main) {
+        return std::make_shared<DeepImage>( args.roi, std::vector<std::string>() );
+    }
+    DeepImageConstPtr holder = getDeepInput(1, args);
+    if ( isAborted(args) ) {
+        return DeepImageConstPtr();
+    }
+    if ( !holder || (holder->getAlphaIndex() < 0) ) {
+        return main;
+    }
+    // As the reference (measured, see repro/nuke_lab/deep_lab5.py). The samples are cut at the depths where
+    // another one starts or ends. Then:
+    // - by default the result is what the main input gives in the picture of both inputs: a piece is hidden by
+    //   what is in front of it in both inputs; a volume of the main input shares the depths that it fills with a
+    //   volume of the holdout according to their densities; a surface of the holdout does not hide a surface of
+    //   the main input at the same depth. The samples are written so that, flattened, they give that picture.
+    // - with Compute occluded samples each piece of the main input is multiplied by the transparency of the
+    //   pieces of the holdout that start at its depth or nearer, and nothing else: flattened, a piece hides
+    //   the next ones by what is left of it. The holdout stops at the first opaque sample of the main input.
+    const bool occluded = _occluded.lock()->getValueAtTime(args.time);
+    const int stride = main->getStride();
+    const int nChannels = stride - DeepImage::eFirstChannel;
+    const int alphaIndex = main->getAlphaIndex();
+    const int holderAlpha = DeepImage::eFirstChannel + holder->getAlphaIndex();
+    const int holderStride = holder->getStride();
+    const std::size_t nPixels = (std::size_t)args.roi.width() * args.roi.height();
+    std::vector<unsigned int> counts(nPixels, 0);
+    std::vector<std::size_t> starts(nPixels + 1, 0);
+    std::vector<float> out;
+    std::vector<HoldoutPiece> pieces;
+    std::vector<double> bounds;
+    std::vector<double> sum(nChannels);
+    std::size_t i = 0;
+
+    for (int y = args.roi.y1; y < args.roi.y2; ++y) {
+        if ( isAborted(args) ) {
+            return DeepImageConstPtr();
+        }
+        for (int x = args.roi.x1; x < args.roi.x2; ++x, ++i) {
+            starts[i] = out.size();
+            std::size_t count, holderCount;
+            const float* src = main->getSamples(x, y, &count);
+            if (!count) {
+                continue;
+            }
+            const float* hold = holder->getSamples(x, y, &holderCount);
+            if (!holderCount) {
+                out.insert(out.end(), src, src + count * stride);
+                counts[i] = (unsigned int)count;
+                continue;
+            }
+            double opaqueAt = std::numeric_limits<double>::infinity();
+            bounds.clear();
+            for (std::size_t s = 0; s < count; ++s) {
+                const float* p = src + s * stride;
+                bounds.push_back(p[DeepImage::eFront]);
+                bounds.push_back( std::max(p[DeepImage::eFront], p[DeepImage::eBack]) );
+                if ( occluded && (alphaIndex >= 0) && (p[DeepImage::eFirstChannel + alphaIndex] >= 1.f) ) {
+                    opaqueAt = std::min(opaqueAt, (double)p[DeepImage::eFront]);
+                }
+            }
+            for (std::size_t s = 0; s < holderCount; ++s) {
+                const float* p = hold + s * holderStride;
+                if (p[DeepImage::eFront] < opaqueAt) {
+                    bounds.push_back(p[DeepImage::eFront]);
+                    bounds.push_back( std::min( opaqueAt, (double)std::max(p[DeepImage::eFront], p[DeepImage::eBack]) ) );
+                }
+            }
+            std::sort( bounds.begin(), bounds.end() );
+            bounds.erase( std::unique( bounds.begin(), bounds.end() ), bounds.end() );
+            pieces.clear();
+            for (std::size_t s = 0; s < count; ++s) {
+                const float* p = src + s * stride;
+                holdoutSplit(p[DeepImage::eFront], p[DeepImage::eBack], (alphaIndex >= 0) ? p[DeepImage::eFirstChannel + alphaIndex] : 0., p, bounds, &pieces);
+            }
+            for (std::size_t s = 0; s < holderCount; ++s) {
+                const float* p = hold + s * holderStride;
+                const double front = p[DeepImage::eFront];
+                double back = std::max(p[DeepImage::eFront], p[DeepImage::eBack]);
+                double alpha = std::max( 0., std::min( 1., (double)p[holderAlpha] ) );
+                if ( (front >= opaqueAt) || (alpha <= 0.) ) {
+                    continue;
+                }
+                if (back > opaqueAt) {
+                    // only the part in front of the opaque sample
+                    if (alpha < 1.) {
+                        alpha = -std::expm1( (opaqueAt - front) / (back - front) * std::log1p(-alpha) );
+                    }
+                    back = opaqueAt;
+                }
+                holdoutSplit(front, back, alpha, NULL, bounds, &pieces);
+            }
+            std::stable_sort(pieces.begin(), pieces.end(), holdoutPieceOrder);
+
+            double mainThrough = 1.; // what the pieces of the main input in front let through
+            double holderThrough = 1.; // the same for the holdout
+            double given = 0.; // the alpha of the picture so far
+            std::size_t g = 0;
+            while ( g < pieces.size() ) {
+                std::size_t end = g + 1;
+                while ( ( end < pieces.size() ) && (pieces[end].front == pieces[g].front) && (pieces[end].back == pieces[g].back) ) {
+                    ++end;
+                }
+                const bool surface = (pieces[g].back <= pieces[g].front);
+                double holderHere = 1.;
+                double density = 0.;
+                bool hasMain = false;
+                for (std::size_t k = g; k < end; ++k) {
+                    if (pieces[k].values) {
+                        hasMain = true;
+                    } else {
+                        holderHere *= 1. - pieces[k].alpha;
+                    }
+                    density += holdoutDensity(pieces[k].alpha);
+                }
+                if (hasMain && surface) {
+                    double holding = holderThrough;
+                    if (occluded) {
+                        // also the holdout at this depth: its surfaces, and its volumes that start here
+                        holding *= holderHere;
+                        for (std::size_t k = end; k < pieces.size() && pieces[k].front == pieces[g].front; ++k) {
+                            if (!pieces[k].values) {
+                                holding *= 1. - pieces[k].alpha;
+                            }
+                        }
+                    }
+                    for (std::size_t k = g; k < end; ++k) {
+                        if (!pieces[k].values) {
+                            continue;
+                        }
+                        double factor = holding;
+                        if (!occluded) {
+                            factor *= mainThrough;
+                            if (given >= 1. - 1e-9) {
+                                break;
+                            }
+                            factor /= 1. - given;
+                            given += pieces[k].alpha * holding * mainThrough;
+                            mainThrough *= 1. - pieces[k].alpha;
+                        }
+                        const std::size_t at = out.size();
+                        out.resize(at + stride);
+                        out[at + DeepImage::eFront] = (float)pieces[k].front;
+                        out[at + DeepImage::eBack] = (float)pieces[k].back;
+                        for (int c = 0; c < nChannels; ++c) {
+                            out[at + DeepImage::eFirstChannel + c] = (float)(pieces[k].values[DeepImage::eFirstChannel + c] * factor);
+                        }
+                        ++counts[i];
+                    }
+                } else if (hasMain) {
+                    // a volume: the pieces of the main input here make one sample, their share of these depths
+                    double together = 1.;
+                    for (std::size_t k = g; k < end; ++k) {
+                        together *= 1. - pieces[k].alpha;
+                    }
+                    std::fill(sum.begin(), sum.end(), 0.);
+                    double mainHere = 1.;
+                    for (std::size_t k = g; k < end; ++k) {
+                        if (!pieces[k].values) {
+                            continue;
+                        }
+                        mainHere *= 1. - pieces[k].alpha;
+                        // what the values of the sample become: its part in the piece, then the share of the piece
+                        double share = 1.;
+                        if (density > 0.) {
+                            const double perAlpha = (pieces[k].alpha > 1e-12) ? holdoutDensity(pieces[k].alpha) / pieces[k].alpha : 1.;
+                            share = (1. - together) / density * perAlpha;
+                        }
+                        for (int c = 0; c < nChannels; ++c) {
+                            sum[c] += pieces[k].values[DeepImage::eFirstChannel + c] * pieces[k].ratio * share;
+                        }
+                    }
+                    double factor = holderThrough;
+                    bool write = true;
+                    if (!occluded) {
+                        factor *= mainThrough;
+                        if (given >= 1. - 1e-9) {
+                            write = false;
+                        } else {
+                            const double left = 1. - given;
+                            if (alphaIndex >= 0) {
+                                given += sum[alphaIndex] * factor;
+                            }
+                            factor /= left;
+                        }
+                        mainThrough *= mainHere;
+                    }
+                    if (write) {
+                        const std::size_t at = out.size();
+                        out.resize(at + stride);
+                        out[at + DeepImage::eFront] = (float)pieces[g].front;
+                        out[at + DeepImage::eBack] = (float)pieces[g].back;
+                        for (int c = 0; c < nChannels; ++c) {
+                            out[at + DeepImage::eFirstChannel + c] = (float)(sum[c] * factor);
+                        }
+                        ++counts[i];
+                    }
+                }
+                holderThrough *= holderHere;
+                g = end;
+            }
+        }
+    }
+    starts[nPixels] = out.size();
+
+    DeepImagePtr ret = std::make_shared<DeepImage>( args.roi, main->getChannels() );
+    ret->allocate(counts);
+    i = 0;
+    for (int y = args.roi.y1; y < args.roi.y2; ++y) {
+        for (int x = args.roi.x1; x < args.roi.x2; ++x, ++i) {
+            if (counts[i]) {
+                std::size_t count;
+                float* dst = ret->getMutableSamples(x, y, &count);
+                std::copy(out.begin() + starts[i], out.begin() + starts[i + 1], dst);
+            }
+        }
+    }
+
+    return ret;
+} // DeepHoldout::renderDeep
+
+std::string
+DeepColorCorrect::getPluginDescription() const
+{
+    return "Colour correction of deep data: saturation, contrast, gamma, gain and offset, for all the values (Master) "
+           "and for the shadows, the midtones and the highlights, which are told by the luminance.\n"
+           "The correction is made on the picture, not on each sample alone: in each pixel the samples are "
+           "composited from the farthest to the nearest, the picture that each sample adds is corrected "
+           "(unpremultiplied), and the sample gets the difference with what was behind it. The samples flattened are "
+           "then the flattened input with the same correction. With Deoverlap the samples that overlap in depth are "
+           "first split and merged.\n"
+           "With Legacy each sample is corrected alone, on its premultiplied values, and the alpha is never changed: "
+           "the first version of the node.";
+}
+
+void
+DeepColorCorrect::initializeKnobs()
+{
+    KnobPagePtr page = AppManager::createKnob<KnobPage>( this, tr("Controls") );
+    static const char* const channelNames[4] = { "R", "G", "B", "A" };
+
+    for (int c = 0; c < 4; ++c) {
+        KnobBoolPtr process = AppManager::createKnob<KnobBool>( this, tr(channelNames[c]) );
+        process->setName(std::string("process") + channelNames[c]);
+        process->setAnimationEnabled(false);
+        process->setDefaultValue(c < 3);
+        process->setAddNewLine(c == 3);
+        process->setHintToolTip( tr("Corrects this channel.") );
+        page->addKnob(process);
+        _process[c] = process;
+    }
+    static const char* const groupNames[eGroupCount] = { "Master", "Shadows", "Midtones", "Highlights" };
+    static const char* const controlNames[eControlCount] = { "Saturation", "Contrast", "Gamma", "Gain", "Offset" };
+    for (int g = 0; g < eGroupCount; ++g) {
+        for (int k = 0; k < eControlCount; ++k) {
+            KnobColorPtr control = AppManager::createKnob<KnobColor>(this, tr( (std::string(groupNames[g]) + " " + controlNames[k]).c_str() ), 4);
+            control->setName(std::string(groupNames[g]) + controlNames[k]);
+            for (int c = 0; c < 4; ++c) {
+                control->setDefaultValue( (k == eOffset) ? 0. : 1., c );
+            }
+            page->addKnob(control);
+            _controls[g][k] = control;
+        }
+    }
+    KnobDoublePtr mix = AppManager::createKnob<KnobDouble>( this, tr("Mix") );
+    mix->setName(kDeepColorCorrectParamMix);
+    mix->setDefaultValue(1.);
+    mix->setMinimum(0.);
+    mix->setMaximum(1.);
+    mix->setHintToolTip( tr("0: the input, 1: the corrected samples.") );
+    page->addKnob(mix);
+    _mix = mix;
+
+    KnobBoolPtr limitZ = AppManager::createKnob<KnobBool>( this, tr("Limit Z") );
+    limitZ->setName(kDeepColorCorrectParamLimitZ);
+    limitZ->setAnimationEnabled(false);
+    limitZ->setDefaultValue(false);
+    limitZ->setHintToolTip( tr("Corrects only the samples in the range of depth of Z map.") );
+    page->addKnob(limitZ);
+    _limitZ = limitZ;
+
+    // (two parameters of two values: the Python API has no parameter of four numbers)
+    KnobDoublePtr zmapIn = AppManager::createKnob<KnobDouble>(this, tr("Z map in"), 2);
+    zmapIn->setName(kDeepColorCorrectParamZMapIn);
+    zmapIn->setDefaultValue(0., 0);
+    zmapIn->setDefaultValue(1., 1);
+    zmapIn->setHintToolTip( tr("Two depths A B: no correction for a sample whose front is nearer than A, all of it "
+                               "from B on, and a part of it in between.") );
+    page->addKnob(zmapIn);
+    _zmapIn = zmapIn;
+
+    KnobDoublePtr zmapOut = AppManager::createKnob<KnobDouble>(this, tr("Z map out"), 2);
+    zmapOut->setName(kDeepColorCorrectParamZMapOut);
+    zmapOut->setDefaultValue(1., 0);
+    zmapOut->setDefaultValue(1., 1);
+    zmapOut->setHintToolTip( tr("Two depths C D: all the correction for a sample whose front is not farther than C, "
+                                "none farther than D, and a part of it in between.") );
+    page->addKnob(zmapOut);
+    _zmapOut = zmapOut;
+
+    KnobBoolPtr deoverlap = AppManager::createKnob<KnobBool>( this, tr("Deoverlap") );
+    deoverlap->setName(kDeepColorCorrectParamDeoverlap);
+    deoverlap->setAnimationEnabled(false);
+    deoverlap->setDefaultValue(true);
+    deoverlap->setHintToolTip( tr("The samples that overlap in depth are split where another one starts or ends, and "
+                                  "the parts that fill the same depths are merged, before the correction.") );
+    page->addKnob(deoverlap);
+    _deoverlap = deoverlap;
+
+    KnobBoolPtr legacy = AppManager::createKnob<KnobBool>( this, tr("Legacy") );
+    legacy->setName(kDeepColorCorrectParamLegacy);
+    legacy->setAnimationEnabled(false);
+    legacy->setDefaultValue(false);
+    legacy->setHintToolTip( tr("The first version of the node: each sample is corrected alone, on its premultiplied "
+                               "values; the alpha is not changed and the samples are not split.") );
+    page->addKnob(legacy);
+    _legacy = legacy;
+} // DeepColorCorrect::initializeKnobs
+
+namespace {
+// The colour correction of the reference's ColorCorrect on one value of each channel (see the ColorCorrect plug-in
+// of openfx-misc, which is compared with it): the shadows, midtones and highlights corrections weighted by the
+// luminance of the input, then the master correction.
+struct DeepCCSettings
+{
+    double v[DeepColorCorrect::eGroupCount][DeepColorCorrect::eControlCount][4];
+    bool process[4];
+    bool identity[DeepColorCorrect::eGroupCount];
+};
+
+double
+deepCCLuminance(const double* c)
+{
+    return 0.2125 * c[0] + 0.7154 * c[1] + 0.0721 * c[2];
+}
+
+double
+deepCCSmooth(double x)
+{
+    x = std::max( 0., std::min(1., x) );
+
+    return x * x * (3. - 2. * x);
+}
+
+double
+deepCCContrastGamma(double v,
+                    double contrast,
+                    double gamma,
+                    double pivot)
+{
+    if ( (v == 0.) || ( (contrast == 1.) && (gamma == 1.) ) ) {
+        return v;
+    }
+    const double exponent = (gamma == 0.) ? 0. : 1. / ( (gamma > 0. && gamma < 0.001) ? 0.001 : gamma );
+    if (v > 0.) {
+        if (contrast != 1.) {
+            v = std::pow(v / pivot, contrast) * pivot;
+        }
+
+        return std::pow(v, exponent);
+    }
+
+    return v * std::pow(std::pow(pivot, 1. - contrast), exponent);
+}
+
+// One set of controls on c. 'range' is a tone range or -1 for the master alone. Measured in the reference
+// (repro/nuke_lab/cc_combo_lab.py): a range does not come before the master, it is combined with it. The saturations,
+// the gammas and the gains are multiplied, the offsets are added, and the contrast of the range (around its own
+// pivot) comes before the contrast of the master (around 0.18).
+void
+deepCCGroup(const DeepCCSettings& s,
+            int range,
+            double* c)
+{
+    // the value that the contrast does not change: each range has its own
+    static const double pivots[DeepColorCorrect::eGroupCount] = { 0.18, 0.04, 0.18, 0.65 };
+    const int m = DeepColorCorrect::eMaster;
+    const bool withRange = (range >= 0) && !s.identity[range];
+
+    if (s.identity[m] && !withRange) {
+        return;
+    }
+    const double l = deepCCLuminance(c);
+    for (int i = 0; i < 4; ++i) {
+        if (!s.process[i]) {
+            continue;
+        }
+        double sat = s.v[m][DeepColorCorrect::eSaturation][i];
+        double gamma = s.v[m][DeepColorCorrect::eGamma][i];
+        double gain = s.v[m][DeepColorCorrect::eGain][i];
+        double offset = s.v[m][DeepColorCorrect::eOffset][i];
+        double v = c[i];
+        if (withRange) {
+            sat *= s.v[range][DeepColorCorrect::eSaturation][i];
+            gamma *= s.v[range][DeepColorCorrect::eGamma][i];
+            gain *= s.v[range][DeepColorCorrect::eGain][i];
+            offset += s.v[range][DeepColorCorrect::eOffset][i];
+        }
+        if (i < 3) {
+            v = (1. - sat) * l + sat * v;
+        }
+        if (withRange) {
+            v = deepCCContrastGamma(v, s.v[range][DeepColorCorrect::eContrast][i], 1., pivots[range]);
+        }
+        v = deepCCContrastGamma(v, s.v[m][DeepColorCorrect::eContrast][i], gamma, pivots[m]);
+        c[i] = v * gain + offset;
+    }
+}
+
+// c: r, g, b (not premultiplied in the new version) and the alpha
+void
+deepCC(const DeepCCSettings& s,
+       double* c)
+{
+    if (s.identity[DeepColorCorrect::eShadows] && s.identity[DeepColorCorrect::eMidtones] && s.identity[DeepColorCorrect::eHighlights]) {
+        deepCCGroup(s, -1, c);
+
+        return;
+    }
+    const double l = deepCCLuminance(c);
+    const double shadows = 1. - deepCCSmooth(l / 0.09);
+    const double highlights = deepCCSmooth( (l - 0.5) / 0.5 );
+    const double weights[3] = { shadows, 1. - shadows - highlights, highlights };
+    double out[4] = { 0., 0., 0., 0. };
+    for (int g = 0; g < 3; ++g) {
+        if (weights[g] == 0.) {
+            continue;
+        }
+        double t[4] = { c[0], c[1], c[2], c[3] };
+        deepCCGroup(s, DeepColorCorrect::eShadows + g, t);
+        for (int i = 0; i < 4; ++i) {
+            out[i] += weights[g] * t[i];
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (s.process[i]) {
+            c[i] = out[i];
+        }
+    }
+}
+} // anon
+
+DeepImageConstPtr
+DeepColorCorrect::renderDeep(const DeepRenderArgs& args)
+{
+    DeepImageConstPtr input = getDeepInput(0, args);
+
+    if ( !input || isAborted(args) ) {
+        return input;
+    }
+    DeepCCSettings settings;
+    bool nothing = true;
+    for (int g = 0; g < eGroupCount; ++g) {
+        settings.identity[g] = true;
+        for (int k = 0; k < eControlCount; ++k) {
+            KnobColorPtr knob = _controls[g][k].lock();
+            for (int c = 0; c < 4; ++c) {
+                settings.v[g][k][c] = knob->getValueAtTime(args.time, c);
+            }
+        }
+    }
+    const bool legacy = _legacy.lock()->getValueAtTime(args.time);
+    for (int c = 0; c < 4; ++c) {
+        settings.process[c] = _process[c].lock()->getValueAtTime(args.time);
+    }
+    if (legacy) {
+        // the first version corrects the colour, never the alpha
+        settings.process[0] = settings.process[1] = settings.process[2] = true;
+        settings.process[3] = false;
+    }
+    for (int g = 0; g < eGroupCount; ++g) {
+        for (int k = 0; k < eControlCount; ++k) {
+            for (int c = 0; c < 4; ++c) {
+                if ( settings.process[c] && ( settings.v[g][k][c] != ( (k == eOffset) ? 0. : 1. ) ) && ( (k != eSaturation) || (c < 3) ) ) {
+                    settings.identity[g] = false;
+                    nothing = false;
+                }
+            }
+        }
+    }
+    const double mix = _mix.lock()->getValueAtTime(args.time);
+    if ( nothing || (mix == 0.) ) {
+        return input;
+    }
+    const bool limitZ = _limitZ.lock()->getValueAtTime(args.time);
+    double zmap[4] = { 0., 0., 0., 0. };
+    for (int i = 0; i < 4; ++i) {
+        zmap[i] = (i < 2) ? _zmapIn.lock()->getValueAtTime(args.time, i) : _zmapOut.lock()->getValueAtTime(args.time, i - 2);
+    }
+    if ( !legacy && _deoverlap.lock()->getValueAtTime(args.time) ) {
+        // split the samples that overlap and merge the parts of the same range, as a merge of one input does
+        std::vector<DeepImageConstPtr> one(1, input);
+        input = DeepOps::merge( one, args.roi, DeepMergeOptions() );
+        if ( !input || isAborted(args) ) {
+            return DeepImageConstPtr();
+        }
+    }
+    static const char* const names[3] = { "R", "G", "B" };
+    int rgb[3];
+    for (int c = 0; c < 3; ++c) {
+        rgb[c] = input->getChannelIndex(names[c]);
+    }
+    const int alphaIndex = input->getAlphaIndex();
+    const int stride = input->getStride();
+    DeepImagePtr ret = std::make_shared<DeepImage>( args.roi, input->getChannels() );
+    std::vector<unsigned int> counts( (std::size_t)args.roi.width() * args.roi.height(), 0 );
+    {
+        std::size_t i = 0;
+        for (int y = args.roi.y1; y < args.roi.y2; ++y) {
+            for (int x = args.roi.x1; x < args.roi.x2; ++x, ++i) {
+                counts[i] = (unsigned int)input->getSampleCount(x, y);
+            }
+        }
+    }
+    ret->allocate(counts);
+
+    std::vector<double> corrected; // per sample: r, g, b, a
+    for (int y = args.roi.y1; y < args.roi.y2; ++y) {
+        if ( isAborted(args) ) {
+            return DeepImageConstPtr();
+        }
+        for (int x = args.roi.x1; x < args.roi.x2; ++x) {
+            std::size_t count;
+            const float* src = input->getSamples(x, y, &count);
+            if (!count) {
+                continue;
+            }
+            float* dst = ret->getMutableSamples(x, y, &count);
+            std::copy(src, src + count * stride, dst);
+            corrected.assign(count * 4, 0.);
+            if (legacy) {
+                for (std::size_t s = 0; s < count; ++s) {
+                    const float* p = src + s * stride + DeepImage::eFirstChannel;
+                    double* c = &corrected[s * 4];
+                    for (int i = 0; i < 3; ++i) {
+                        c[i] = (rgb[i] >= 0) ? p[rgb[i]] : 0.;
+                    }
+                    c[3] = (alphaIndex >= 0) ? p[alphaIndex] : 1.;
+                    deepCC(settings, c);
+                }
+            } else {
+                // from the farthest sample: what the samples from this one on give (behind), corrected
+                double behind[4] = { 0., 0., 0., 0. };
+                double behindCorrected[4] = { 0., 0., 0., 0. };
+                for (std::size_t n = count; n > 0; --n) {
+                    const std::size_t s = n - 1;
+                    const float* p = src + s * stride + DeepImage::eFirstChannel;
+                    const double a = (alphaIndex >= 0) ? std::max( 0., std::min( 1., (double)p[alphaIndex] ) ) : 1.;
+                    double here[4];
+                    for (int i = 0; i < 3; ++i) {
+                        here[i] = ( (rgb[i] >= 0) ? p[rgb[i]] : 0. ) + (1. - a) * behind[i];
+                    }
+                    here[3] = a + (1. - a) * behind[3];
+                    double c[4] = { here[0], here[1], here[2], here[3] };
+                    if (here[3] > 0.) {
+                        for (int i = 0; i < 3; ++i) {
+                            c[i] /= here[3];
+                        }
+                    }
+                    const double alphaBefore = c[3];
+                    deepCC(settings, c);
+                    c[3] = alphaBefore; // the alpha is corrected below, for the pixel as a whole
+                    if (here[3] > 0.) {
+                        for (int i = 0; i < 3; ++i) {
+                            c[i] *= here[3];
+                        }
+                    }
+                    double* out = &corrected[s * 4];
+                    for (int i = 0; i < 3; ++i) {
+                        out[i] = c[i] - (1. - a) * behindCorrected[i];
+                        behind[i] = here[i];
+                        behindCorrected[i] = c[i];
+                    }
+                    out[3] = a;
+                    behind[3] = here[3];
+                }
+                if ( settings.process[3] && (alphaIndex >= 0) ) {
+                    // The alpha of the pixel is corrected, and shared between the samples: each transparency to the
+                    // same power. A pixel that becomes opaque: its nearest sample is.
+                    double c[4] = { behind[0], behind[1], behind[2], behind[3] };
+                    const double total = behind[3];
+                    if (total > 0.) {
+                        for (int i = 0; i < 3; ++i) {
+                            c[i] /= total;
+                        }
+                    }
+                    deepCC(settings, c);
+                    const double target = std::max( 0., std::min(1., c[3]) );
+                    if (target != total) {
+                        const bool opaque = (target >= 1.) || (total >= 1.) || (total <= 0.);
+                        const double power = opaque ? 1. : std::log1p(-target) / std::log1p(-total);
+                        for (std::size_t s = 0; s < count; ++s) {
+                            double* out = &corrected[s * 4];
+                            const double a = out[3];
+                            double newAlpha = a;
+                            if (opaque) {
+                                if ( (s == 0) && (target >= 1.) ) {
+                                    newAlpha = 1.;
+                                }
+                            } else {
+                                newAlpha = (a >= 1.) ? 1. : -std::expm1( power * std::log1p(-a) );
+                            }
+                            if (a > 0.) {
+                                for (int i = 0; i < 3; ++i) {
+                                    out[i] *= newAlpha / a;
+                                }
+                            }
+                            out[3] = newAlpha;
+                        }
+                    }
+                }
+            }
+            for (std::size_t s = 0; s < count; ++s) {
+                float* p = dst + s * stride;
+                double w = mix;
+                if (limitZ) {
+                    const double z = p[DeepImage::eFront];
+                    if ( (z < zmap[0]) || (z > zmap[3]) ) {
+                        w = 0.;
+                    } else if (z < zmap[1]) {
+                        w *= (z - zmap[0]) / (zmap[1] - zmap[0]);
+                    } else if (z > zmap[2]) {
+                        w *= (zmap[3] - z) / (zmap[3] - zmap[2]);
+                    }
+                }
+                const double* c = &corrected[s * 4];
+                for (int i = 0; i < 3; ++i) {
+                    if ( (rgb[i] >= 0) && ( settings.process[i] || (!legacy && settings.process[3]) ) ) {
+                        float& value = p[DeepImage::eFirstChannel + rgb[i]];
+                        value = (float)(value + w * (c[i] - value));
+                    }
+                }
+                if ( !legacy && settings.process[3] && (alphaIndex >= 0) ) {
+                    float& value = p[DeepImage::eFirstChannel + alphaIndex];
+                    value = (float)(value + w * (c[3] - value));
+                }
+            }
+        }
+    }
+
+    return ret;
+} // DeepColorCorrect::renderDeep
 
 NATRON_NAMESPACE_EXIT

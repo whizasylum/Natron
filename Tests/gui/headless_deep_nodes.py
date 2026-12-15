@@ -18,8 +18,8 @@
 # ***** END LICENSE BLOCK *****
 
 
-"""Headless test: the deep nodes (DeepRead, DeepMerge, DeepToImage, DeepFromImage, DeepConstant, DeepCrop, DeepRecolor,
-DeepTransform, DeepWrite) on the deep OpenEXR files of
+"""Headless test: the deep nodes (DeepRead, DeepMerge, DeepToImage, DeepFromImage, DeepConstant, DeepCrop, DeepHoldout,
+DeepColorCorrect, DeepRecolor, DeepTransform, DeepWrite) on the deep OpenEXR files of
 Tests/data/deep.
 
 Skipped without the PFM reader and writer of openfx-io (set OFX_PLUGIN_PATH), or without an OpenColorIO
@@ -43,6 +43,10 @@ deep_samples.py (in the directory of the files) computes from the samples:
     combine_plain that DeepMerge -> DeepToImage without "Volumetric composition": each sample whole
     const_in_a    DeepMerge(A, DeepConstant of 4 slices from depth 12 to 20): the samples of A are inside the slices
     crop_z, crop_z_outside, crop_znear, crop_bbox, crop_bbox_outside   DeepCrop of that merge
+    combine_three DeepMerge of A, B and the DeepConstant
+    holdout_node, holdout_node_volume, holdout_node_image_0, holdout_node_image_1   DeepHoldout: B by A, A by the
+                  DeepConstant, A by the image (and with "Compute occluded samples")
+    color_correct, color_correct_legacy   DeepColorCorrect of A, master and ranges together
     recolor, recolor_target, recolor_in_b   DeepRecolor(A, the gradient): alone, with the alpha of the image, and
                   merged with B
     transform, transform_in_a   DeepTransform of B (pixels and depths), alone and merged with A
@@ -300,6 +304,63 @@ def deep_nodes(app):
         crop.getParam("keepOutsideBBox").set(True)
         render_case(app, ds, out, "crop_bbox_outside", crop,
                     lambda x, y: (0.0, 0.0, 0.0, 0.0) if in_box(x, y) else ds.flatten(a_in_const(x, y)))
+
+        # DeepMerge of three inputs
+        three = app.createNode("fr.inria.built-in.DeepMerge")
+        three.getParam("legacy").set(True)   # the model of deep_samples.py: whole samples
+        three.connectInput(0, a)
+        three.connectInput(1, b)
+        natronheadless.check(three.connectInput(2, const), "DeepMerge has no third input")
+        render_case(app, ds, out, "combine_three", three, lambda x, y: ds.flatten(
+            ds.samples_a(x, y, 1) + ds.samples_b(x, y) + ds.constant(colour, 12.0, 20.0, 4)))
+
+        # DeepHoldout: what B, then A, give in the picture with the other one; A is inside the slices of the constant
+        holdout_node = app.createNode("fr.inria.built-in.DeepHoldout")
+        natronheadless.check(holdout_node is not None, "no DeepHoldout node")
+        holdout_node.connectInput(0, b)
+        holdout_node.connectInput(1, a)
+        render_case(app, ds, out, "holdout_node", holdout_node,
+                    lambda x, y: ds.held_out_picture(ds.samples_b(x, y), ds.samples_a(x, y, 1)))
+        natronheadless.check(sum(1 for x in range(ds.WIDTH) for y in range(ds.HEIGHT)
+                                 if max(abs(u - v) for u, v in zip(
+                                     ds.held_out_picture(ds.samples_b(x, y), ds.samples_a(x, y, 1))[:3],
+                                     ds.flatten(ds.samples_b(x, y))[:3])) > 0.01) >= 4,
+                             "the samples of A hold nothing out in B: DeepHoldout is not tested")
+        for i, node in enumerate((a, const)):
+            holdout_node.disconnectInput(i)
+            natronheadless.check(holdout_node.connectInput(i, node), "DeepHoldout cannot be connected again")
+        render_case(app, ds, out, "holdout_node_volume", holdout_node,
+                    lambda x, y: ds.held_out_picture(ds.samples_a(x, y, 1), ds.constant(colour, 12.0, 20.0, 4)))
+        # the gradient is opaque, at 15: the samples of A that start nearer are whole, the others give nothing
+        holdout_node.disconnectInput(1)
+        natronheadless.check(holdout_node.connectInput(1, from_image), "DeepHoldout cannot be connected to DeepFromImage")
+        for occluded in (False, True):
+            holdout_node.getParam("computeOccludedSamples").set(occluded)
+            render_case(app, ds, out, "holdout_node_image_%d" % occluded, holdout_node,
+                        lambda x, y: ds.flatten([s for s in ds.samples_a(x, y, 1) if s[0] < 15]))
+
+        # DeepColorCorrect: every range and the master, each sample alone (Legacy) and on the picture
+        correct = app.createNode("fr.inria.built-in.DeepColorCorrect")
+        natronheadless.check(correct is not None, "no DeepColorCorrect node")
+        correct.connectInput(0, a)
+        settings = {"master": {"gain": 1.2, "contrast": 1.1}, "shadows": {"gamma": 0.7, "offset": 0.02},
+                    "midtones": {"saturation": 0.5}, "highlights": {"contrast": 1.3}}
+        for group_name, controls in settings.items():
+            for control, value in controls.items():
+                correct.getParam(group_name.capitalize() + control.capitalize()).set(value, value, value, value)
+        render_case(app, ds, out, "color_correct", correct,
+                    lambda x, y: ds.color_correct_picture(ds.samples_a(x, y, 1), settings))
+        correct.getParam("legacy").set(True)
+        render_case(app, ds, out, "color_correct_legacy", correct,
+                    lambda x, y: ds.flatten(ds.color_correct_legacy(ds.samples_a(x, y, 1), settings)))
+        # the values of A are in the three ranges
+        ranges = [0, 0, 0]
+        for x in range(ds.WIDTH):
+            for y in range(ds.HEIGHT):
+                for _front, _back, rgba in ds.samples_a(x, y, 1):
+                    lum = 0.2125 * rgba[0] + 0.7154 * rgba[1] + 0.0721 * rgba[2]
+                    ranges[0 if lum < 0.09 else (2 if lum > 0.5 else 1)] += 1
+        natronheadless.check(ranges[0] > 4 and ranges[1] > 4, "the samples of A are not in the shadows and the midtones: %r" % ranges)
 
         # DeepRecolor: the samples of A with the colour of the gradient
         recolor = app.createNode("fr.inria.built-in.DeepRecolor")

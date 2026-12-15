@@ -103,8 +103,72 @@ def constant(rgba, front, back, count):
 
 
 def crop_z(samples, near, far, keep_outside=False):
-    """DeepCrop: the samples whose front is in [near, far], or the others."""
-    return [s for s in samples if (near <= s[0] <= far) != keep_outside]
+    """DeepCrop: the samples that are whole in [near, far], or the ones whose front is out of it."""
+    if keep_outside:
+        return [s for s in samples if not near <= s[0] <= far]
+    return [s for s in samples if near <= s[0] and s[1] <= far]
+
+
+def held_out_picture(main, holders):
+    """DeepHoldout, flattened: what the samples of main give in the picture of main and holders together (the
+    holders are there, with no colour). r, g, b only: the alpha is not the one of the node."""
+    black = [(front, back, (0.0, 0.0, 0.0, rgba[3])) for front, back, rgba in holders]
+    return flatten(list(main) + black)[:3] + (0.0,)
+
+
+CC_IDENTITY = {"saturation": 1.0, "contrast": 1.0, "gamma": 1.0, "gain": 1.0, "offset": 0.0}
+CC_PIVOT = {"master": 0.18, "shadows": 0.04, "midtones": 0.18, "highlights": 0.65}
+
+
+def _cc_smooth(x):
+    x = max(0.0, min(1.0, x))
+    return x * x * (3.0 - 2.0 * x)
+
+
+def _cc_contrast_gamma(v, contrast, gamma, pivot):
+    if v == 0.0 or (contrast == 1.0 and gamma == 1.0):
+        return v
+    if v > 0.0:
+        if contrast != 1.0:
+            v = (v / pivot) ** contrast * pivot
+        return v ** (1.0 / gamma)
+    return v * (pivot ** (1.0 - contrast)) ** (1.0 / gamma)
+
+
+def color_correct(rgb, settings):
+    """DeepColorCorrect on one colour. settings: {"master" | "shadows" | "midtones" | "highlights": {"saturation" |
+    "contrast" | "gamma" | "gain" | "offset": value}}. The three ranges are weighted by the luminance; each one is
+    combined with the master: saturations, gammas and gains multiplied, offsets added, the contrast of the range
+    (around its pivot) then the one of the master (around 0.18)."""
+    master = dict(CC_IDENTITY, **settings.get("master", {}))
+    lum = 0.2125 * rgb[0] + 0.7154 * rgb[1] + 0.0721 * rgb[2]
+    shadows = 1.0 - _cc_smooth(lum / 0.09)
+    highlights = _cc_smooth((lum - 0.5) / 0.5)
+    out = [0.0, 0.0, 0.0]
+    for name, weight in (("shadows", shadows), ("midtones", 1.0 - shadows - highlights), ("highlights", highlights)):
+        if weight == 0.0:
+            continue
+        r = dict(CC_IDENTITY, **settings.get(name, {}))
+        sat = master["saturation"] * r["saturation"]
+        for c in range(3):
+            v = (1.0 - sat) * lum + sat * rgb[c]
+            v = _cc_contrast_gamma(v, r["contrast"], 1.0, CC_PIVOT[name])
+            v = _cc_contrast_gamma(v, master["contrast"], master["gamma"] * r["gamma"], CC_PIVOT["master"])
+            out[c] += weight * (v * master["gain"] * r["gain"] + master["offset"] + r["offset"])
+    return tuple(out)
+
+
+def color_correct_legacy(samples, settings):
+    """DeepColorCorrect with Legacy: each sample alone, on its premultiplied values; the alpha is kept."""
+    return [(front, back, color_correct(rgba[:3], settings) + (rgba[3],)) for front, back, rgba in samples]
+
+
+def color_correct_picture(samples, settings):
+    """DeepColorCorrect, flattened: the flattened samples, corrected unpremultiplied."""
+    r, g, b, a = flatten(samples)
+    if a <= 0.0:
+        return (r, g, b, a)
+    return tuple(v * a for v in color_correct((r / a, g / a, b / a), settings)) + (a,)
 
 
 def recolor(samples, pixel, target_alpha=False):

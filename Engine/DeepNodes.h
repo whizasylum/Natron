@@ -78,6 +78,18 @@ NATRON_NAMESPACE_ENTER
 #define kDeepFromImageParamSetZ "setZ"
 #define kDeepFromImageParamZ "z"
 #define kDeepFromImageParamPremult "premult"
+#define kDeepFromImageParamKeepZeroAlpha "keepZeroAlpha"
+#define PLUGINID_NATRON_DEEPHOLDOUT (NATRON_ORGANIZATION_DOMAIN_TOPLEVEL "." NATRON_ORGANIZATION_DOMAIN_SUB ".built-in.DeepHoldout")
+#define kDeepHoldoutParamOccluded "computeOccludedSamples"
+#define PLUGINID_NATRON_DEEPCOLORCORRECT (NATRON_ORGANIZATION_DOMAIN_TOPLEVEL "." NATRON_ORGANIZATION_DOMAIN_SUB ".built-in.DeepColorCorrect")
+#define kDeepColorCorrectParamMix "mix"
+#define kDeepColorCorrectParamLimitZ "limitZ"
+#define kDeepColorCorrectParamZMapIn "zmapIn"
+#define kDeepColorCorrectParamZMapOut "zmapOut"
+#define kDeepColorCorrectParamDeoverlap "deoverlap"
+#define kDeepColorCorrectParamLegacy "legacy"
+/// The inputs of DeepMerge: B, A, A2 ... (Nuke's node takes any number)
+#define kDeepMergeMaxInputs 10
 
 /**
  * @brief Flattens deep data to an image. Every deep effect does it for its own image (DeepEffect::render()):
@@ -168,7 +180,7 @@ public:
     virtual std::string getPluginDescription() const OVERRIDE FINAL WARN_UNUSED_RETURN;
     virtual int getNInputs() const OVERRIDE FINAL WARN_UNUSED_RETURN
     {
-        return 2;
+        return kDeepMergeMaxInputs;
     }
 
     virtual bool isInputOptional(int inputNb) const OVERRIDE FINAL WARN_UNUSED_RETURN
@@ -178,7 +190,11 @@ public:
 
     virtual std::string getInputLabel(int inputNb) const OVERRIDE FINAL WARN_UNUSED_RETURN
     {
-        return inputNb == 0 ? "B" : "A";
+        if (inputNb == 0) {
+            return "B";
+        }
+
+        return inputNb == 1 ? std::string("A") : "A" + std::to_string(inputNb);
     }
 
 private:
@@ -247,8 +263,120 @@ private:
     virtual void initializeKnobs() OVERRIDE FINAL;
     virtual DeepImageConstPtr renderDeep(const DeepRenderArgs& args) OVERRIDE FINAL;
 
-    KnobBoolWPtr _setZ, _premult;
+    KnobBoolWPtr _setZ, _premult, _keepZeroAlpha;
     KnobDoubleWPtr _z;
+};
+
+/**
+ * @brief The samples of the first input that are left once the samples of the second one are put in front of
+ * them: flattened, the part of the first input in the picture of both.
+ **/
+class DeepHoldout
+    : public DeepEffect
+{
+public:
+
+    static EffectInstance* BuildEffect(NodePtr n)
+    {
+        return new DeepHoldout(n);
+    }
+
+    DeepHoldout(NodePtr n)
+        : DeepEffect(n)
+    {
+    }
+
+    virtual std::string getPluginID() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return PLUGINID_NATRON_DEEPHOLDOUT;
+    }
+
+    virtual std::string getPluginLabel() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return "DeepHoldout";
+    }
+
+    virtual std::string getPluginDescription() const OVERRIDE FINAL WARN_UNUSED_RETURN;
+    virtual int getNInputs() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return 2;
+    }
+
+    virtual bool isInputOptional(int inputNb) const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return inputNb != 0;
+    }
+
+    virtual std::string getInputLabel(int inputNb) const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return inputNb == 0 ? "Main" : "Holdout";
+    }
+
+private:
+
+    virtual void initializeKnobs() OVERRIDE FINAL;
+    virtual DeepImageConstPtr renderDeep(const DeepRenderArgs& args) OVERRIDE FINAL;
+
+    KnobBoolWPtr _occluded;
+};
+
+/**
+ * @brief Colour correction of the samples: saturation, contrast, gamma, gain and offset, for the whole range of
+ * values and for the shadows, the midtones and the highlights.
+ **/
+class DeepColorCorrect
+    : public DeepEffect
+{
+public:
+
+    enum { eMaster = 0, eShadows, eMidtones, eHighlights, eGroupCount };
+    enum { eSaturation = 0, eContrast, eGamma, eGain, eOffset, eControlCount };
+
+    static EffectInstance* BuildEffect(NodePtr n)
+    {
+        return new DeepColorCorrect(n);
+    }
+
+    DeepColorCorrect(NodePtr n)
+        : DeepEffect(n)
+    {
+    }
+
+    virtual std::string getPluginID() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return PLUGINID_NATRON_DEEPCOLORCORRECT;
+    }
+
+    virtual std::string getPluginLabel() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return "DeepColorCorrect";
+    }
+
+    virtual std::string getPluginDescription() const OVERRIDE FINAL WARN_UNUSED_RETURN;
+    virtual int getNInputs() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return 1;
+    }
+
+    virtual bool isInputOptional(int /*inputNb*/) const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return false;
+    }
+
+    virtual std::string getInputLabel(int /*inputNb*/) const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return "Deep";
+    }
+
+private:
+
+    virtual void initializeKnobs() OVERRIDE FINAL;
+    virtual DeepImageConstPtr renderDeep(const DeepRenderArgs& args) OVERRIDE FINAL;
+
+    KnobColorWPtr _controls[eGroupCount][eControlCount];
+    KnobBoolWPtr _process[4];
+    KnobDoubleWPtr _mix, _zmapIn, _zmapOut;
+    KnobBoolWPtr _limitZ, _deoverlap, _legacy;
 };
 
 /**
