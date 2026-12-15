@@ -2394,4 +2394,418 @@ DeepExpression::renderDeep(const DeepRenderArgs& args)
     return ret;
 } // DeepExpression::renderDeep
 
+std::string
+DeepReformat::getPluginDescription() const
+{
+    return "Changes the size of deep data, to the project format, to a box or by a scale, and can flip it, flop it "
+           "and turn it by 90 degrees. The samples are not filtered: each pixel of the result has the samples of one "
+           "pixel of the input, so a smaller picture leaves pixels out and a larger one repeats them.\n"
+           "A scale gives the size of the new format (the size of the input multiplied by it, in whole pixels); the "
+           "picture is then fitted to it as Resize says.\n"
+           "Resize says what is made to fit: nothing (the picture keeps its size), the width, the height, the "
+           "whole picture (fit), the whole format (fill), or both sizes (distort). With Center the centre of the "
+           "input format goes to the centre of the new one. What goes out of the new format is removed, unless "
+           "Preserve bounding box is checked.";
+}
+
+void
+DeepReformat::initializeKnobs()
+{
+    KnobPagePtr page = AppManager::createKnob<KnobPage>( this, tr("Controls") );
+    KnobChoicePtr type = AppManager::createKnob<KnobChoice>( this, tr("Type") );
+
+    type->setName("reformatType");
+    type->setAnimationEnabled(false);
+    {
+        std::vector<ChoiceOption> choices;
+        choices.push_back( ChoiceOption("toFormat", "to format", tr("To the format of the project.").toStdString() ) );
+        choices.push_back( ChoiceOption("toBox", "to box", tr("To a box of Width x Height pixels.").toStdString() ) );
+        choices.push_back( ChoiceOption("scale", "scale", tr("The size of the input multiplied by Scale.").toStdString() ) );
+        type->populateChoices(choices);
+    }
+    type->setDefaultValue(0);
+    type->setIsMetadataSlave(true); // the format of the result
+    page->addKnob(type);
+    _type = type;
+
+    KnobIntPtr boxWidth = AppManager::createKnob<KnobInt>( this, tr("Width") );
+    boxWidth->setName("boxWidth");
+    boxWidth->setAnimationEnabled(false);
+    boxWidth->setDefaultValue(200);
+    boxWidth->setMinimum(1);
+    boxWidth->setAddNewLine(false);
+    boxWidth->setHintToolTip( tr("The width of the box.") );
+    boxWidth->setIsMetadataSlave(true); // the format of the result
+    page->addKnob(boxWidth);
+    _boxWidth = boxWidth;
+
+    KnobIntPtr boxHeight = AppManager::createKnob<KnobInt>( this, tr("Height") );
+    boxHeight->setName("boxHeight");
+    boxHeight->setAnimationEnabled(false);
+    boxHeight->setDefaultValue(200);
+    boxHeight->setMinimum(1);
+    boxHeight->setAddNewLine(false);
+    boxHeight->setHintToolTip( tr("The height of the box.") );
+    boxHeight->setIsMetadataSlave(true); // the format of the result
+    page->addKnob(boxHeight);
+    _boxHeight = boxHeight;
+
+    KnobBoolPtr boxFixed = AppManager::createKnob<KnobBool>( this, tr("Force this shape") );
+    boxFixed->setName("boxFixed");
+    boxFixed->setAnimationEnabled(false);
+    boxFixed->setDefaultValue(false);
+    boxFixed->setHintToolTip( tr("When checked, the new format is the box. When unchecked, it is the size of the "
+                                 "resized input: the box only says how large it can be.") );
+    boxFixed->setIsMetadataSlave(true); // the format of the result
+    page->addKnob(boxFixed);
+    _boxFixed = boxFixed;
+
+    KnobDoublePtr scale = AppManager::createKnob<KnobDouble>(this, tr("Scale"), 2);
+    scale->setName("scale");
+    scale->setAnimationEnabled(false);
+    scale->setDefaultValue(1., 0);
+    scale->setDefaultValue(1., 1);
+    scale->setHintToolTip( tr("When Type is scale: the width and the height of the new format are those of the input multiplied by these.") );
+    scale->setIsMetadataSlave(true); // the format of the result
+    page->addKnob(scale);
+    _scale = scale;
+
+    KnobChoicePtr resize = AppManager::createKnob<KnobChoice>( this, tr("Resize") );
+    resize->setName("resize");
+    resize->setAnimationEnabled(false);
+    {
+        std::vector<ChoiceOption> choices;
+        choices.push_back( ChoiceOption("none", "", tr("The picture keeps its size.").toStdString() ) );
+        choices.push_back( ChoiceOption("width", "", tr("The width of the picture becomes the width of the format.").toStdString() ) );
+        choices.push_back( ChoiceOption("height", "", tr("The height of the picture becomes the height of the format.").toStdString() ) );
+        choices.push_back( ChoiceOption("fit", "", tr("The largest size that shows the whole picture.").toStdString() ) );
+        choices.push_back( ChoiceOption("fill", "", tr("The smallest size that fills the format.").toStdString() ) );
+        choices.push_back( ChoiceOption("distort", "", tr("The width and the height of the format: the picture is stretched.").toStdString() ) );
+        resize->populateChoices(choices);
+    }
+    resize->setDefaultValue(1);
+    resize->setHintToolTip( tr("What is made to fit the new format.") );
+    resize->setIsMetadataSlave(true); // the format of the result
+    page->addKnob(resize);
+    _resize = resize;
+
+    static const struct
+    {
+        const char* name;
+        const char* label;
+        bool value;
+        const char* hint;
+        KnobBoolWPtr DeepReformat::* member;
+    }
+    flags[] = {
+        { "center", "Center", true, "The centre of the format of the input goes to the centre of the new format. When "
+          "unchecked, the bottom left corner stays where it is.", &DeepReformat::_center },
+        { "flip", "Flip", false, "Top and bottom are exchanged.", &DeepReformat::_flip },
+        { "flop", "Flop", false, "Left and right are exchanged.", &DeepReformat::_flop },
+        { "turn", "Turn", false, "The picture is turned by 90 degrees.", &DeepReformat::_turn },
+        { "blackOutside", "Black outside", false, "One more pixel all around the picture.", &DeepReformat::_blackOutside },
+        { "preserveBBox", "Preserve bounding box", false, "Keeps the pixels that go out of the new format.", &DeepReformat::_preserveBBox },
+    };
+    for (std::size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); ++i) {
+        KnobBoolPtr flag = AppManager::createKnob<KnobBool>( this, tr(flags[i].label) );
+        flag->setName(flags[i].name);
+        flag->setAnimationEnabled(false);
+        flag->setDefaultValue(flags[i].value);
+        flag->setAddNewLine( (i == 0) || (i == 3) || (i == 5) );
+        flag->setHintToolTip( tr(flags[i].hint) );
+        flag->setIsMetadataSlave(true);
+        page->addKnob(flag);
+        this->*(flags[i].member) = flag;
+    }
+} // DeepReformat::initializeKnobs
+
+// As the reference (measured on samples that tell where they come from: repro/nuke_lab/deep_lab8.py). The corner of a
+// pixel of the input (its integer coordinates) is moved by the transform that scales, flips and turns around the
+// centre of the input format and puts that centre at the centre of the new format. A pixel of the result then has
+// the samples of the pixel of the input whose corner is the nearest at or before it; before the first one, the first
+// one. That is why a flip loses a row: the row 0 goes to the row 'height', out of the format.
+void
+DeepReformat::getGeometry(double time,
+                          Geometry* g) const
+{
+    RectI inFormat;
+    EffectInstancePtr input = getInput(0);
+
+    if (input) {
+        inFormat = input->getOutputFormat();
+    }
+    Format project;
+    getApp()->getProject()->getProjectDefaultFormat(&project);
+    if ( inFormat.isNull() ) {
+        inFormat = project;
+    }
+    const int type = _type.lock()->getValueAtTime(time);
+    const int resize = _resize.lock()->getValueAtTime(time);
+    const bool turn = _turn.lock()->getValueAtTime(time);
+    // the size of the input as the result shows it
+    const double shownW = turn ? inFormat.height() : inFormat.width();
+    const double shownH = turn ? inFormat.width() : inFormat.height();
+    double sx = 1., sy = 1.; // along the axes of the result
+    int outW, outH;
+    // The box that the picture is fitted to. A scale only makes a box: the size of the input multiplied by it, in
+    // whole pixels. The picture is then fitted to that box as Resize says, like to any other box (measured: a
+    // scale of 0.5 and 1 with Resize on width halves the picture both ways, in a format of half the width).
+    double boxW, boxH;
+    bool fixed = true;
+    if (type == 2) {
+        boxW = std::floor(shownW * std::fabs( _scale.lock()->getValueAtTime(time, 0) ) + 0.5);
+        boxH = std::floor(shownH * std::fabs( _scale.lock()->getValueAtTime(time, 1) ) + 0.5);
+    } else if (type == 0) {
+        boxW = project.width();
+        boxH = project.height();
+    } else {
+        boxW = _boxWidth.lock()->getValueAtTime(time);
+        boxH = _boxHeight.lock()->getValueAtTime(time);
+        fixed = _boxFixed.lock()->getValueAtTime(time);
+    }
+    boxW = std::max(1., boxW);
+    boxH = std::max(1., boxH);
+    const double fitW = (shownW > 0.) ? boxW / shownW : 1.;
+    const double fitH = (shownH > 0.) ? boxH / shownH : 1.;
+    switch (resize) {
+    case 0:
+        break;
+    case 1:
+        sx = sy = fitW;
+        break;
+    case 2:
+        sx = sy = fitH;
+        break;
+    case 3:
+        sx = sy = std::min(fitW, fitH);
+        break;
+    case 4:
+        sx = sy = std::max(fitW, fitH);
+        break;
+    default:
+        sx = fitW;
+        sy = fitH;
+        break;
+    }
+    if (fixed) {
+        outW = (int)boxW;
+        outH = (int)boxH;
+    } else {
+        outW = (int)std::floor(shownW * sx + 0.5);
+        outH = (int)std::floor(shownH * sy + 0.5);
+    }
+    outW = std::max(1, outW);
+    outH = std::max(1, outH);
+    g->inFormat = inFormat;
+    g->outFormat.x1 = g->outFormat.y1 = 0;
+    g->outFormat.x2 = outW;
+    g->outFormat.y2 = outH;
+    g->blackOutside = _blackOutside.lock()->getValueAtTime(time);
+    g->preserveBBox = _preserveBBox.lock()->getValueAtTime(time);
+    const bool center = _center.lock()->getValueAtTime(time);
+    const double flop = _flop.lock()->getValueAtTime(time) ? -1. : 1.; // of the x of the input
+    const double flip = _flip.lock()->getValueAtTime(time) ? -1. : 1.; // of the y of the input
+    const double inCx = (inFormat.x1 + inFormat.x2) / 2.;
+    const double inCy = (inFormat.y1 + inFormat.y2) / 2.;
+    if (!turn) {
+        g->x.fromY = false;
+        g->x.step = sx * flop;
+        g->y.fromY = true;
+        g->y.step = sy * flip;
+    } else {
+        // (x, y) -> (-y, x)
+        g->x.fromY = true;
+        g->x.step = -sx * flip;
+        g->y.fromY = false;
+        g->y.step = sy * flop;
+    }
+    g->x.offset = center ? outW / 2. - g->x.step * (g->x.fromY ? inCy : inCx) : 0.;
+    g->y.offset = center ? outH / 2. - g->y.step * (g->y.fromY ? inCy : inCx) : 0.;
+} // DeepReformat::getGeometry
+
+namespace {
+// One axis: for the pixels lo <= j < hi of the input, their positions (added one step at a time, as the reference
+// seems to do: it decides where a position that is a whole number goes), the range of the result [*outLo, *outHi)
+// and for each pixel of it the pixel of the input.
+void
+deepReformatAxis(const DeepReformat::Axis& axis,
+                 int lo,
+                 int hi,
+                 bool blackOutside,
+                 int* outLo,
+                 int* outHi,
+                 std::vector<int>* source)
+{
+    source->clear();
+    *outLo = *outHi = 0;
+    if ( (hi <= lo) || (axis.step == 0.) ) {
+        return;
+    }
+    std::vector<std::pair<double, int> > positions;
+    positions.reserve(hi - lo);
+    double p = axis.step * lo + axis.offset;
+    for (int j = lo; j < hi; ++j, p += axis.step) {
+        positions.push_back( std::make_pair(p, j) );
+    }
+    if (axis.step < 0.) {
+        std::reverse( positions.begin(), positions.end() );
+    }
+    *outLo = (int)std::floor(positions.front().first) - (blackOutside ? 1 : 0);
+    *outHi = (int)std::floor(positions.back().first) + 1 + (blackOutside ? 1 : 0);
+    source->resize(*outHi - *outLo);
+    std::size_t k = 0;
+    for (int i = *outLo; i < *outHi; ++i) {
+        while ( ( k + 1 < positions.size() ) && (positions[k + 1].first <= i) ) {
+            ++k;
+        }
+        (*source)[i - *outLo] = positions[k].second;
+    }
+}
+} // anon
+
+StatusEnum
+DeepReformat::getRegionOfDefinition(U64 hash,
+                                    double time,
+                                    const RenderScale & scale,
+                                    ViewIdx view,
+                                    RectD* rod)
+{
+    const StatusEnum stat = DeepEffect::getRegionOfDefinition(hash, time, scale, view, rod);
+
+    if (stat == eStatusFailed) {
+        return stat;
+    }
+    Geometry g;
+    getGeometry(time, &g);
+    const int inX1 = (int)std::floor(rod->x1), inX2 = (int)std::ceil(rod->x2);
+    const int inY1 = (int)std::floor(rod->y1), inY2 = (int)std::ceil(rod->y2);
+    std::vector<int> source;
+    int x1, x2, y1, y2;
+    deepReformatAxis(g.x, g.x.fromY ? inY1 : inX1, g.x.fromY ? inY2 : inX2, g.blackOutside, &x1, &x2, &source);
+    deepReformatAxis(g.y, g.y.fromY ? inY1 : inX1, g.y.fromY ? inY2 : inX2, g.blackOutside, &y1, &y2, &source);
+    if (!g.preserveBBox) {
+        x1 = std::max(x1, g.outFormat.x1);
+        x2 = std::min(x2, g.outFormat.x2);
+        y1 = std::max(y1, g.outFormat.y1);
+        y2 = std::min(y2, g.outFormat.y2);
+    }
+    if ( (x2 <= x1) || (y2 <= y1) ) {
+        // nothing left: one pixel without samples
+        x1 = y1 = 0;
+        x2 = y2 = 1;
+    }
+    rod->x1 = x1;
+    rod->x2 = x2;
+    rod->y1 = y1;
+    rod->y2 = y2;
+
+    return stat;
+}
+
+StatusEnum
+DeepReformat::getPreferredMetadata(NodeMetadata& metadata)
+{
+    const StatusEnum stat = DeepEffect::getPreferredMetadata(metadata);
+
+    if (stat == eStatusFailed) {
+        return stat;
+    }
+    Geometry g;
+    getGeometry(getCurrentTime(), &g);
+    Format format;
+    format.set(g.outFormat);
+    format.setPixelAspectRatio(1.);
+    metadata.setOutputFormat(format);
+
+    return stat;
+}
+
+DeepImageConstPtr
+DeepReformat::renderDeep(const DeepRenderArgs& args)
+{
+    EffectInstancePtr inputEffect = getInput(0);
+
+    if (!inputEffect) {
+        return DeepImageConstPtr();
+    }
+    Geometry g;
+    getGeometry(args.time, &g);
+    RectD inputRod;
+    bool isProjectFormat;
+    if (inputEffect->getRegionOfDefinition_public(inputEffect->getRenderHash(), args.time, RenderScale(), args.view, &inputRod, &isProjectFormat) == eStatusFailed) {
+        throw std::runtime_error( tr("%1: the region of the input cannot be known.").arg( QString::fromUtf8( getNode()->getLabel().c_str() ) ).toStdString() );
+    }
+    const int inX1 = (int)std::floor(inputRod.x1), inX2 = (int)std::ceil(inputRod.x2);
+    const int inY1 = (int)std::floor(inputRod.y1), inY2 = (int)std::ceil(inputRod.y2);
+    std::vector<int> sourceX, sourceY;
+    RectI box;
+    deepReformatAxis(g.x, g.x.fromY ? inY1 : inX1, g.x.fromY ? inY2 : inX2, g.blackOutside, &box.x1, &box.x2, &sourceX);
+    deepReformatAxis(g.y, g.y.fromY ? inY1 : inX1, g.y.fromY ? inY2 : inX2, g.blackOutside, &box.y1, &box.y2, &sourceY);
+    RectI region = box;
+    if (!g.preserveBBox) {
+        region.x1 = std::max(region.x1, g.outFormat.x1);
+        region.x2 = std::min(region.x2, g.outFormat.x2);
+        region.y1 = std::max(region.y1, g.outFormat.y1);
+        region.y2 = std::min(region.y2, g.outFormat.y2);
+    }
+    region.x1 = std::max(region.x1, args.roi.x1);
+    region.x2 = std::min(region.x2, args.roi.x2);
+    region.y1 = std::max(region.y1, args.roi.y1);
+    region.y2 = std::min(region.y2, args.roi.y2);
+    static const char* const names[4] = { "R", "G", "B", "A" };
+    if ( (region.x2 <= region.x1) || (region.y2 <= region.y1) ) {
+        return std::make_shared<DeepImage>( args.roi, std::vector<std::string>(names, names + 4) );
+    }
+    // the pixels of the input that the region shows
+    DeepRenderArgs inputArgs = args;
+    {
+        int a1 = sourceX[region.x1 - box.x1], a2 = a1, b1 = sourceY[region.y1 - box.y1], b2 = b1;
+        for (int x = region.x1; x < region.x2; ++x) {
+            a1 = std::min(a1, sourceX[x - box.x1]);
+            a2 = std::max(a2, sourceX[x - box.x1]);
+        }
+        for (int y = region.y1; y < region.y2; ++y) {
+            b1 = std::min(b1, sourceY[y - box.y1]);
+            b2 = std::max(b2, sourceY[y - box.y1]);
+        }
+        // sourceX holds pixels of the y of the input when the picture is turned
+        inputArgs.roi.x1 = g.x.fromY ? b1 : a1;
+        inputArgs.roi.x2 = (g.x.fromY ? b2 : a2) + 1;
+        inputArgs.roi.y1 = g.x.fromY ? a1 : b1;
+        inputArgs.roi.y2 = (g.x.fromY ? a2 : b2) + 1;
+    }
+    DeepImageConstPtr input = getDeepInput(0, inputArgs);
+    if ( !input || isAborted(args) ) {
+        return DeepImageConstPtr();
+    }
+    DeepImagePtr ret = std::make_shared<DeepImage>( args.roi, input->getChannels() );
+    const int stride = ret->getStride();
+    std::vector<unsigned int> counts( (std::size_t)args.roi.width() * args.roi.height(), 0 );
+    for (int y = region.y1; y < region.y2; ++y) {
+        for (int x = region.x1; x < region.x2; ++x) {
+            const int a = sourceX[x - box.x1], b = sourceY[y - box.y1];
+            counts[(std::size_t)(y - args.roi.y1) * args.roi.width() + (x - args.roi.x1)] =
+                (unsigned int)input->getSampleCount(g.x.fromY ? b : a, g.x.fromY ? a : b);
+        }
+    }
+    ret->allocate(counts);
+    for (int y = region.y1; y < region.y2; ++y) {
+        if ( isAborted(args) ) {
+            return DeepImageConstPtr();
+        }
+        for (int x = region.x1; x < region.x2; ++x) {
+            const int a = sourceX[x - box.x1], b = sourceY[y - box.y1];
+            std::size_t count;
+            const float* src = input->getSamples(g.x.fromY ? b : a, g.x.fromY ? a : b, &count);
+            if (!count) {
+                continue;
+            }
+            float* dst = ret->getMutableSamples(x, y, &count);
+            std::copy(src, src + count * stride, dst);
+        }
+    }
+
+    return ret;
+} // DeepReformat::renderDeep
+
 NATRON_NAMESPACE_EXIT

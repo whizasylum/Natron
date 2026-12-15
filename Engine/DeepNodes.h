@@ -90,6 +90,7 @@ NATRON_NAMESPACE_ENTER
 #define kDeepColorCorrectParamLegacy "legacy"
 /// The inputs of DeepMerge: B, A, A2 ... (Nuke's node takes any number)
 #define kDeepMergeMaxInputs 10
+#define PLUGINID_NATRON_DEEPREFORMAT (NATRON_ORGANIZATION_DOMAIN_TOPLEVEL "." NATRON_ORGANIZATION_DOMAIN_SUB ".built-in.DeepReformat")
 #define PLUGINID_NATRON_DEEPEXPRESSION (NATRON_ORGANIZATION_DOMAIN_TOPLEVEL "." NATRON_ORGANIZATION_DOMAIN_SUB ".built-in.DeepExpression")
 
 /**
@@ -727,6 +728,77 @@ private:
     virtual DeepImageConstPtr renderDeep(const DeepRenderArgs& args) OVERRIDE FINAL;
     KnobStringWPtr _tempNames[eTempCount], _tempExprs[eTempCount];
     KnobStringWPtr _exprs[eTargetCount]; // r, g, b, a, front, back
+};
+
+/**
+ * @brief Changes the size of deep data: the pixels are moved whole, the samples are not filtered.
+ **/
+class DeepReformat
+    : public DeepEffect
+{
+public:
+    /// One axis of the output: where each pixel of an axis of the input goes
+    struct Axis
+    {
+        bool fromY; // the axis of the input that this axis of the output shows
+        double step, offset; // position of the input pixel j: step * j + offset
+    };
+
+    struct Geometry
+    {
+        Axis x, y;
+        RectI inFormat, outFormat;
+        bool blackOutside, preserveBBox;
+    };
+
+    static EffectInstance* BuildEffect(NodePtr n)
+    {
+        return new DeepReformat(n);
+    }
+
+    DeepReformat(NodePtr n)
+        : DeepEffect(n)
+    {
+    }
+
+    virtual std::string getPluginID() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return PLUGINID_NATRON_DEEPREFORMAT;
+    }
+
+    virtual std::string getPluginLabel() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return "DeepReformat";
+    }
+
+    virtual std::string getPluginDescription() const OVERRIDE FINAL WARN_UNUSED_RETURN;
+    virtual int getNInputs() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return 1;
+    }
+
+    virtual bool isInputOptional(int /*inputNb*/) const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return false;
+    }
+
+    virtual std::string getInputLabel(int /*inputNb*/) const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return "Deep";
+    }
+
+    virtual StatusEnum getRegionOfDefinition(U64 hash, double time, const RenderScale & scale, ViewIdx view, RectD* rod) OVERRIDE FINAL WARN_UNUSED_RETURN;
+    virtual StatusEnum getPreferredMetadata(NodeMetadata& metadata) OVERRIDE FINAL;
+
+private:
+
+    virtual void initializeKnobs() OVERRIDE FINAL;
+    virtual DeepImageConstPtr renderDeep(const DeepRenderArgs& args) OVERRIDE FINAL;
+    void getGeometry(double time, Geometry* geometry) const;
+    KnobChoiceWPtr _type, _resize;
+    KnobIntWPtr _boxWidth, _boxHeight;
+    KnobDoubleWPtr _scale;
+    KnobBoolWPtr _boxFixed, _center, _flip, _flop, _turn, _blackOutside, _preserveBBox;
 };
 
 /**

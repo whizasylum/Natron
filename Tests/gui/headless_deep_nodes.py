@@ -19,7 +19,7 @@
 
 
 """Headless test: the deep nodes (DeepRead, DeepMerge, DeepToImage, DeepFromImage, DeepConstant, DeepCrop, DeepHoldout,
-DeepColorCorrect, DeepExpression, DeepRecolor, DeepTransform, DeepWrite) on the deep OpenEXR files of
+DeepColorCorrect, DeepExpression, DeepReformat, DeepRecolor, DeepTransform, DeepWrite) on the deep OpenEXR files of
 Tests/data/deep.
 
 Skipped without the PFM reader and writer of openfx-io (set OFX_PLUGIN_PATH), or without an OpenColorIO
@@ -49,6 +49,7 @@ deep_samples.py (in the directory of the files) computes from the samples:
     color_correct, color_correct_legacy   DeepColorCorrect of A, master and ranges together
     expression, expression_in_b   DeepExpression of A (colour, alpha and depths), alone and merged with B; an
                   expression that cannot be read makes the render fail
+    reformat_flip, reformat_half_double   DeepReformat of A: flipped, and halved then doubled
     recolor, recolor_target, recolor_in_b   DeepRecolor(A, the gradient): alone, with the alpha of the image, and
                   merged with B
     transform, transform_in_a   DeepTransform of B (pixels and depths), alone and merged with A
@@ -393,6 +394,33 @@ def deep_nodes(app):
         expression.getParam("exprR").set("nothing * 2")
         render_fails(app, out, "expression_unknown_name", expression, "a name that is not known")
         expression.getParam("exprR").set("g")
+
+        # DeepReformat: whole pixels are moved. A flip sends the row y to the row HEIGHT - y (the corner of the pixel
+        # is what is moved): the row 0 goes out of the format.
+        reformat = app.createNode("fr.inria.built-in.DeepReformat")
+        natronheadless.check(reformat is not None, "no DeepReformat node")
+        reformat.connectInput(0, a)
+        natronheadless.set_option(reformat, "reformatType", "scale")
+        reformat.getParam("flip").set(True)
+        render_case(app, ds, out, "reformat_flip", reformat,
+                    lambda x, y: ds.flatten(ds.samples_a(x, ds.HEIGHT - y, 1)) if y >= 1 else (0.0, 0.0, 0.0, 0.0))
+        # half the size, then twice the size: a pixel in two is left out, then each one is repeated. The data of A
+        # is in [2, 14) x [1, 9): halved, the row 0 of the result has no pixel of the input at or before it and takes
+        # the first one (the row 1 of A).
+        reformat.getParam("flip").set(False)
+        reformat.getParam("scale").set(0.5, 0.5)
+        double = app.createNode("fr.inria.built-in.DeepReformat")
+        double.connectInput(0, reformat)
+        natronheadless.set_option(double, "reformatType", "scale")
+        double.getParam("scale").set(2, 2)
+
+        def half_double(x, y):
+            if not (2 <= x < 13 and 0 <= y < 9):
+                return (0.0, 0.0, 0.0, 0.0)
+            row = y // 2
+            return ds.flatten(ds.samples_a(2 * (x // 2), 1 if row == 0 else 2 * row, 1))
+
+        render_case(app, ds, out, "reformat_half_double", double, half_double)
 
         # DeepRecolor: the samples of A with the colour of the gradient
         recolor = app.createNode("fr.inria.built-in.DeepRecolor")
