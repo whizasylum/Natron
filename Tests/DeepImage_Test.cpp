@@ -28,6 +28,7 @@
 
 #include "Global/Macros.h"
 
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -466,4 +467,81 @@ TEST(DeepImage, FlattenVolumetric)
     EXPECT_NEAR(1.f - 0.25f * 0.25f, volumetric[1], 1e-6);
     // the alpha does not depend on the way: the transparencies multiply
     EXPECT_NEAR(plain[1], volumetric[1], 1e-6);
+}
+
+namespace {
+typedef std::vector<float> V;
+
+/// The depth of a pixel of samples given as (front, back, alpha): 1 / depth.Z, front, back
+void
+expectDepth(const char* what,
+            const std::vector<float>& triples,
+            bool volumetric,
+            double depth,
+            double front,
+            double back)
+{
+    RectI bounds;
+
+    bounds.set(0, 0, 1, 1);
+    DeepImage img( bounds, rgbaChannels() );
+    std::vector<unsigned int> counts( 1, (unsigned int)(triples.size() / 3) );
+    img.allocate(counts);
+    std::size_t n;
+    float* s = img.getMutableSamples(0, 0, &n);
+    for (std::size_t i = 0; i < n; ++i, s += img.getStride()) {
+        s[DeepImage::eFront] = triples[i * 3];
+        s[DeepImage::eBack] = triples[i * 3 + 1];
+        s[DeepImage::eFirstChannel] = s[DeepImage::eFirstChannel + 3] = triples[i * 3 + 2];
+    }
+    img.sortSamples();
+    const float* sorted = img.getSamples(0, 0, &n);
+    std::vector<float> scratch;
+    float z, f, b;
+    DeepOps::flattenPixelDepth(sorted, n, img.getStride(), img.getAlphaIndex(), volumetric, &z, &f, &b, scratch);
+    if (depth == 0.) {
+        EXPECT_EQ(0.f, z) << what;
+    } else {
+        EXPECT_NEAR(1. / depth, z, 2e-6) << what;
+    }
+    EXPECT_EQ( (float)front, f ) << what;
+    EXPECT_EQ( (float)back, b ) << what;
+}
+} // namespace
+
+// The depth of the flattened pixel: the values of the reference compositor (repro/nuke_lab/deep_lab9.py)
+TEST(DeepImage, FlattenDepthMeasured)
+{
+    const double inf = std::numeric_limits<double>::infinity();
+
+    expectDepth("one opaque at 4", V{4, 4, 1.f}, true, 4., 4., 4.);
+    expectDepth("one a=.1 at 4", V{4, 4, 0.1f}, true, 4., 4., 4.);
+    expectDepth("one a=0 at 4", V{4, 4, 0.f}, true, 0., inf, inf);
+    expectDepth("nothing", std::vector<float>(), true, 0., inf, inf);
+    // each sample is weighted by its own alpha, not by what is seen of it
+    expectDepth("a=.5 at 2, opaque at 8", V{2, 2, 0.5f,   8, 8, 1.f}, true, 6., 2., 8.);
+    expectDepth("a=.1 at 2, opaque at 8", V{2, 2, 0.1f,   8, 8, 1.f}, true, 7.45455, 2., 8.);
+    expectDepth("a=.5 at 2, a=.5 at 8", V{2, 2, 0.5f,   8, 8, 0.5f}, true, 5., 2., 8.);
+    expectDepth("a=.25 at 2, a=.5 at 4, opaque at 8", V{2, 2, 0.25f,   4, 4, 0.5f,   8, 8, 1.f}, true, 6., 2., 8.);
+    expectDepth("a=.5 at 0.5, opaque at 100", V{0.5f, 0.5f, 0.5f,   100, 100, 1.f}, true, 66.83334, 0.5, 100.);
+    // nothing behind an opaque sample, and a sample of alpha 0 is not there
+    expectDepth("opaque at 2, opaque at 8", V{2, 2, 1.f,   8, 8, 1.f}, true, 2., 2., 2.);
+    expectDepth("a=0 at 2, opaque at 8", V{2, 2, 0.f,   8, 8, 1.f}, true, 8., 8., 8.);
+    expectDepth("opaque at 0", V{0, 0, 1.f}, true, 0., 0., 0.);
+    expectDepth("a=.5 at -2", V{-2, -2, 0.5f}, true, -2., -2., -2.);
+    // a volume is at its middle
+    expectDepth("volume 2..6 opaque", V{2, 6, 1.f}, true, 4., 2., 6.);
+    expectDepth("volume 2..6 a=.5, opaque at 8", V{2, 6, 0.5f,   8, 8, 1.f}, true, 6.66667, 2., 8.);
+    expectDepth("volume 2..6 a=.5, not volumetric", V{2, 6, 0.5f}, false, 4., 2., 6.);
+    // split where another sample is: the part behind an opaque sample is not seen
+    expectDepth("volume 2..6 a=.5, opaque at 4 inside", V{2, 6, 0.5f,   4, 4, 1.f}, true, 3.77346, 2., 4.);
+    expectDepth("opaque volume 2..6, opaque at 4", V{2, 6, 1.f,   4, 4, 1.f}, true, 3., 2., 4.);
+    expectDepth("volume 2..6 a=.5, point a=.5 at 4", V{2, 6, 0.5f,   4, 4, 0.5f}, true, 4., 2., 6.);
+    // the parts that fill the same range are one sample: 5.6509 if each one were weighted by its alpha
+    expectDepth("volumes 2..10 a=.5 and 4..6 a=.25", V{2, 10, 0.5f,   4, 6, 0.25f}, true, 5.68240, 2., 10.);
+    expectDepth("volumes 2..6 a=.5 and 4..8 a=.5", V{2, 6, 0.5f,   4, 8, 0.5f}, true, 5., 2., 8.);
+    expectDepth("two volumes 2..6 a=.5", V{2, 6, 0.5f,   2, 6, 0.5f}, true, 4., 2., 6.);
+    // the samples without thickness at the same depth are not: 6.4615 if they were one sample
+    expectDepth("points a=.5 at 4, a=.25 at 4, opaque at 8", V{4, 4, 0.5f,   4, 4, 0.25f,   8, 8, 1.f}, true, 6.28571, 4., 8.);
+    expectDepth("a=.999 at 2, opaque at 8", V{2, 2, 0.999f,   8, 8, 1.f}, true, 5.00150, 2., 8.);
 }

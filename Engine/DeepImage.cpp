@@ -262,6 +262,124 @@ mergeSameDepth(float* a,
 }
 } // namespace
 
+namespace {
+struct DepthSum
+{
+    double alpha, depth, front, back;
+
+    DepthSum()
+        : alpha(0.)
+        , depth(0.)
+        , front( std::numeric_limits<double>::infinity() )
+        , back( -std::numeric_limits<double>::infinity() )
+    {
+    }
+
+    void add(double a,
+             double f,
+             double b)
+    {
+        alpha += a;
+        depth += a * (f + b) / 2.;
+        front = std::min(front, f);
+        back = std::max(back, b);
+    }
+};
+}
+
+void
+DeepOps::flattenPixelDepth(const float* samples,
+                           std::size_t count,
+                           int stride,
+                           int alphaIndex,
+                           bool volumetric,
+                           float* zInverse,
+                           float* front,
+                           float* back,
+                           std::vector<float>& scratch)
+{
+    DepthSum sum;
+
+    if ( !volumetric || !hasOverlap(samples, count, stride) ) {
+        const float* s = samples;
+        for (std::size_t i = 0; i < count; ++i, s += stride) {
+            const double a = (alphaIndex >= 0) ? s[DeepImage::eFirstChannel + alphaIndex] : 1.;
+            if ( !(a > 0.) ) {
+                continue;
+            }
+            sum.add(std::min(a, 1.), s[DeepImage::eFront], s[DeepImage::eBack]);
+            if (a >= 1.) {
+                break;
+            }
+        }
+    } else {
+        // the depths where a sample starts or ends
+        scratch.clear();
+        const float* s = samples;
+        for (std::size_t i = 0; i < count; ++i, s += stride) {
+            scratch.push_back(s[DeepImage::eFront]);
+            scratch.push_back(s[DeepImage::eBack]);
+        }
+        std::sort( scratch.begin(), scratch.end() );
+        scratch.erase( std::unique( scratch.begin(), scratch.end() ), scratch.end() );
+        bool opaque = false;
+        for (std::size_t k = 0; k < scratch.size() && !opaque; ++k) {
+            const double z0 = scratch[k];
+            // the samples without thickness that are there, each one alone
+            s = samples;
+            for (std::size_t i = 0; i < count && !opaque; ++i, s += stride) {
+                if ( (s[DeepImage::eFront] != z0) || (s[DeepImage::eBack] != z0) ) {
+                    continue;
+                }
+                const double a = (alphaIndex >= 0) ? s[DeepImage::eFirstChannel + alphaIndex] : 1.;
+                if (a > 0.) {
+                    sum.add(std::min(a, 1.), z0, z0);
+                    opaque = (a >= 1.);
+                }
+            }
+            if ( opaque || ( k + 1 == scratch.size() ) ) {
+                break;
+            }
+            // the parts of the volumes between this depth and the next one, as one sample
+            const double z1 = scratch[k + 1];
+            double through = 1.;
+            s = samples;
+            for (std::size_t i = 0; i < count; ++i, s += stride) {
+                const double f = s[DeepImage::eFront], b = s[DeepImage::eBack];
+                if ( !(f < b) || (f > z0) || (b < z1) ) {
+                    continue;
+                }
+                const double a = (alphaIndex >= 0) ? s[DeepImage::eFirstChannel + alphaIndex] : 1.;
+                if ( !(a > 0.) ) {
+                    continue;
+                }
+                if (a >= 1.) {
+                    through = 0.;
+                } else {
+                    const double share = (z1 - z0) / (b - f);
+                    // (1 - a)^share; the whole sample if its thickness is not a number to divide by
+                    through *= (share == share) ? std::exp(std::log1p(-a) * share) : (1. - a);
+                }
+            }
+            if (through < 1.) {
+                sum.add(1. - through, z0, z1);
+                opaque = (through <= 0.);
+            }
+        }
+    }
+    const float inf = std::numeric_limits<float>::infinity();
+    if ( !(sum.alpha > 0.) ) {
+        *zInverse = 0.f;
+        *front = *back = inf;
+
+        return;
+    }
+    const double depth = sum.depth / sum.alpha;
+    *zInverse = ( (depth != 0.) && (depth == depth) ) ? (float)(1. / depth) : 0.f;
+    *front = (float)sum.front;
+    *back = (float)sum.back;
+} // DeepOps::flattenPixelDepth
+
 void
 DeepOps::flattenPixelVolumetric(const float* samples,
                                 std::size_t count,

@@ -57,7 +57,30 @@ DeepToImage::getPluginDescription() const
 {
     return "Flattens deep data to an image: in each pixel the samples are composited from the nearest to the farthest, "
            "each one over the ones behind it. Any deep node gives this image to the viewer and to the nodes that read an "
-           "image: this node is where the deep part of a graph ends, and has the option of the composition.";
+           "image: this node is where the deep part of a graph ends, and has the option of the composition.\n"
+           "Its image also has the layer depth (Z: 1 / the depth, 0 where there is nothing) and the layer deep (front "
+           "and back: the nearest and the farthest depths of what is seen). The depth is the mean of the depths of the "
+           "samples, each weighted by its alpha, up to the first opaque one.";
+}
+
+EffectInstance::ComponentsNeededStatusEnum
+DeepToImage::getComponentsNeededAndProduced(double time,
+                                            ViewIdx view,
+                                            EffectInstance::ComponentsNeededMap* comps,
+                                            double* passThroughTime,
+                                            int* passThroughView,
+                                            int* passThroughInput)
+{
+    *passThroughTime = time;
+    *passThroughView = view;
+    *passThroughInput = -1; // the input is deep data: no layer of an image to pass on
+    std::list<ImagePlaneDesc>& produced = (*comps)[-1];
+    produced.push_back( ImagePlaneDesc::getRGBAComponents() );
+    produced.push_back( depthPlane() );
+    produced.push_back( frontBackPlane() );
+    (*comps)[0].push_back( ImagePlaneDesc::getRGBAComponents() );
+
+    return eComponentsNeededStatusOK;
 }
 
 void

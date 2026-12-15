@@ -148,6 +148,23 @@ private:
         return false;
     }
 
+    /// The layers: rgba, depth (Z) and deep (front, back)
+    virtual bool hasDepthPlanes() const OVERRIDE FINAL
+    {
+        return true;
+    }
+
+    virtual bool isMultiPlanar() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return true;
+    }
+
+    virtual ComponentsNeededStatusEnum getComponentsNeededAndProduced(double time, ViewIdx view,
+                                                                      EffectInstance::ComponentsNeededMap* comps,
+                                                                      double* passThroughTime,
+                                                                      int* passThroughView,
+                                                                      int* passThroughInput) OVERRIDE FINAL WARN_UNUSED_RETURN;
+
     KnobBoolWPtr _volumetric;
 };
 

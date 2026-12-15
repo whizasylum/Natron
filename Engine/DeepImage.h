@@ -242,6 +242,28 @@ void flattenPixelVolumetric(const float* samples,
                             std::vector<float>& scratch);
 
 /**
+ * @brief The depth of a flattened pixel, as the reference compositor's DeepToImage gives it (measured on 30 stacks
+ * of samples, repro/nuke_lab/deep_lab9.py): the samples are met from the nearest to the farthest until one is
+ * opaque; those of alpha 0 are not counted. depth is the mean of the middles (front + back) / 2 of the samples
+ * met, each weighted by its own alpha (not by what is seen of it): 0.5 at 2 before an opaque one at 8 gives 6.
+ * front and back are the nearest front and the farthest back of the samples met.
+ * With volumetric, the samples that overlap are first split where another one starts or ends, and the parts that
+ * fill the same range are one sample (see flattenPixelVolumetric()); samples without thickness at the same depth
+ * stay apart.
+ * zInverse is 1 / depth, the value of the layer depth (0 when there is nothing or when the depth is 0); front and
+ * back are infinite when there is nothing. scratch is a buffer reused between calls.
+ **/
+void flattenPixelDepth(const float* samples,
+                       std::size_t count,
+                       int stride,
+                       int alphaIndex,
+                       bool volumetric,
+                       float* zInverse,
+                       float* front,
+                       float* back,
+                       std::vector<float>& scratch);
+
+/**
  * @brief Merges images over roi. The result has the channels of all the inputs (a sample of an input without a
  * channel has 0 for it), in the order they are met. Null inputs are skipped; with eDeepMergeHoldout the first
  * entry of inputs is the image that is held out, and must be there.

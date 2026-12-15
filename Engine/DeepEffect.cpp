@@ -201,6 +201,23 @@ DeepEffect::addAcceptedComponents(int /*inputNb*/,
     comps->push_back( ImagePlaneDesc::getRGBAComponents() );
 }
 
+const ImagePlaneDesc&
+DeepEffect::depthPlane()
+{
+    static const ImagePlaneDesc plane( "depth", "depth", "", std::vector<std::string>(1, "Z") );
+
+    return plane;
+}
+
+const ImagePlaneDesc&
+DeepEffect::frontBackPlane()
+{
+    static const char* const names[2] = { "front", "back" };
+    static const ImagePlaneDesc plane( "deep", "deep", "", std::vector<std::string>(names, names + 2) );
+
+    return plane;
+}
+
 void
 DeepEffect::addSupportedBitDepth(std::list<ImageBitDepthEnum>* depths) const
 {
@@ -351,7 +368,10 @@ DeepEffect::render(const RenderActionArgs& args)
             Image* image;
             int nComps;
             std::vector<std::string> names;
+            int depthKind; // 0: channels of the deep data, 1: depthPlane(), 2: frontBackPlane()
         };
+
+        const bool depthPlanes = hasDepthPlanes();
 
         std::vector<Plane> planes;
         for (std::list<std::pair<ImagePlaneDesc, ImagePtr> >::const_iterator it = args.outputPlanes.begin(); it != args.outputPlanes.end(); ++it) {
@@ -363,7 +383,15 @@ DeepEffect::render(const RenderActionArgs& args)
                 return eStatusFailed;
             }
             p.nComps = (int)p.image->getComponentsCount();
-            if ( it->first.isColorPlane() ) {
+            p.depthKind = 0;
+            if ( depthPlanes && ( it->first.getPlaneID() == depthPlane().getPlaneID() ) ) {
+                p.depthKind = 1;
+            } else if ( depthPlanes && ( it->first.getPlaneID() == frontBackPlane().getPlaneID() ) ) {
+                p.depthKind = 2;
+            }
+            if (p.depthKind != 0) {
+                p.names.resize(p.nComps);
+            } else if ( it->first.isColorPlane() ) {
                 static const char* const rgba[4] = { "R", "G", "B", "A" };
                 if (p.nComps == 1) {
                     p.names.push_back("A");
@@ -413,7 +441,14 @@ DeepEffect::render(const RenderActionArgs& args)
                     for (int x = args.roi.x1; x < args.roi.x2; ++x, dst += nComps) {
                         std::size_t count;
                         const float* samples = deep->getSamples(x, row, &count);
-                        if (volumetric) {
+                        if (planes[p].depthKind != 0) {
+                            float z, front, back;
+                            DeepOps::flattenPixelDepth(samples, count, stride, alphaIndex, volumetric, &z, &front, &back, scratch);
+                            for (int c = 0; c < nComps; ++c) {
+                                // the image of a layer of one channel may have four: the value in each, as it is read from any
+                                dst[c] = (planes[p].depthKind == 1) ? z : ( (c == 0) ? front : (c == 1) ? back : 0.f );
+                            }
+                        } else if (volumetric) {
                             DeepOps::flattenPixelVolumetric(samples, count, stride, alphaIndex, &channels[0], nComps, dst, scratch);
                         } else {
                             DeepOps::flattenPixel(samples, count, stride, alphaIndex, &channels[0], nComps, dst);

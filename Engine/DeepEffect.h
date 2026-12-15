@@ -183,6 +183,19 @@ protected:
         return args.requester && args.requester->aborted();
     }
 
+    /// True for an effect whose image also has the layers depthPlane() and frontBackPlane(), made by
+    /// DeepOps::flattenPixelDepth(): the effect must then be multi-planar and say that it produces them.
+    virtual bool hasDepthPlanes() const
+    {
+        return false;
+    }
+
+    /// The layer depth, as an EXR file names it: one channel, Z = 1 / the depth
+    static const ImagePlaneDesc& depthPlane();
+
+    /// The layer deep: front and back, the nearest and the farthest depths of what is seen
+    static const ImagePlaneDesc& frontBackPlane();
+
     /// False to flatten each sample whole at its front depth, without splitting the samples that overlap in depth
     /// (see DeepOps::flattenPixelVolumetric()). Read at each render.
     virtual bool isFlattenVolumetric(double /*time*/) const
