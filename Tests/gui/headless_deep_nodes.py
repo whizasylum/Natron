@@ -19,7 +19,7 @@
 
 
 """Headless test: the deep nodes (DeepRead, DeepMerge, DeepToImage, DeepFromImage, DeepConstant, DeepCrop, DeepHoldout,
-DeepColorCorrect, DeepRecolor, DeepTransform, DeepWrite) on the deep OpenEXR files of
+DeepColorCorrect, DeepExpression, DeepRecolor, DeepTransform, DeepWrite) on the deep OpenEXR files of
 Tests/data/deep.
 
 Skipped without the PFM reader and writer of openfx-io (set OFX_PLUGIN_PATH), or without an OpenColorIO
@@ -47,6 +47,8 @@ deep_samples.py (in the directory of the files) computes from the samples:
     holdout_node, holdout_node_volume, holdout_node_image_0, holdout_node_image_1   DeepHoldout: B by A, A by the
                   DeepConstant, A by the image (and with "Compute occluded samples")
     color_correct, color_correct_legacy   DeepColorCorrect of A, master and ranges together
+    expression, expression_in_b   DeepExpression of A (colour, alpha and depths), alone and merged with B; an
+                  expression that cannot be read makes the render fail
     recolor, recolor_target, recolor_in_b   DeepRecolor(A, the gradient): alone, with the alpha of the image, and
                   merged with B
     transform, transform_in_a   DeepTransform of B (pixels and depths), alone and merged with A
@@ -361,6 +363,36 @@ def deep_nodes(app):
                     lum = 0.2125 * rgba[0] + 0.7154 * rgba[1] + 0.0721 * rgba[2]
                     ranges[0 if lum < 0.09 else (2 if lum > 0.5 else 1)] += 1
         natronheadless.check(ranges[0] > 4 and ranges[1] > 4, "the samples of A are not in the shadows and the midtones: %r" % ranges)
+
+        # DeepExpression: every expression reads the sample that comes in; a temporary variable; x, y, the depths
+        expression = app.createNode("fr.inria.built-in.DeepExpression")
+        natronheadless.check(expression is not None, "no DeepExpression node")
+        expression.connectInput(0, a)
+        for name, text in (("tempName0", "k"), ("tempExpr0", "g + b"), ("exprR", "g"), ("exprG", "r > 0.3 ? r * 0.5 : min(r, 0.1)"),
+                           ("exprB", "k * 2 + x / 64 + pow(y, 2) / 1000"), ("exprA", "clamp(a * 1.5)"),
+                           ("exprFront", "deep.back + 1"), ("exprBack", "deep.front + 30 - frame")):
+            expression.getParam(name).set(text)
+
+        def expressed(x, y):
+            out = []
+            for front, back, (r, g, b, alpha) in ds.samples_a(x, y, 1):
+                out.append((back + 1, front + 30 - 1, (g, r * 0.5 if r > 0.3 else min(r, 0.1),
+                                                       (g + b) * 2 + x / 64.0 + y ** 2 / 1000.0, min(max(alpha * 1.5, 0.0), 1.0))))
+            return out
+
+        render_case(app, ds, out, "expression", expression, lambda x, y: ds.flatten(expressed(x, y)))
+        # the new depths are those of the samples: in front of B or behind it
+        expression_in_b = app.createNode("fr.inria.built-in.DeepMerge")
+        expression_in_b.getParam("legacy").set(True)   # the model of deep_samples.py: whole samples
+        expression_in_b.connectInput(0, b)
+        expression_in_b.connectInput(1, expression)
+        render_case(app, ds, out, "expression_in_b", expression_in_b,
+                    lambda x, y: ds.flatten(ds.samples_b(x, y) + expressed(x, y)))
+        expression.getParam("exprR").set("g +")
+        render_fails(app, out, "expression_error", expression, "the expression is not complete")
+        expression.getParam("exprR").set("nothing * 2")
+        render_fails(app, out, "expression_unknown_name", expression, "a name that is not known")
+        expression.getParam("exprR").set("g")
 
         # DeepRecolor: the samples of A with the colour of the gradient
         recolor = app.createNode("fr.inria.built-in.DeepRecolor")

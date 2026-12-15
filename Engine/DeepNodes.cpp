@@ -34,6 +34,10 @@
 #include <memory>
 
 #include <cmath>
+#include <string>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 
 #include "Engine/AppInstance.h"
@@ -1657,5 +1661,737 @@ DeepColorCorrect::renderDeep(const DeepRenderArgs& args)
 
     return ret;
 } // DeepColorCorrect::renderDeep
+
+std::string
+DeepExpression::getPluginDescription() const
+{
+    return "Changes each sample by expressions: one for each of red, green, blue, alpha, and for the depths where the "
+           "sample starts (front) and ends (back). An expression left empty keeps the value.\n"
+           "Every expression reads the values of the sample that comes in, whatever the other expressions write: "
+           "r, g, b, a (or red, green, blue, alpha; the colour is premultiplied), deep.front and deep.back, the "
+           "pixel x and y, and frame. Up to four temporary variables are computed first, in their order, and can "
+           "be read by the expressions and by the temporary variables that follow.\n"
+           "Operators: + - * / % ** , comparisons, && || !, and condition ? a : b. Functions: abs, acos, asin, atan, "
+           "atan2, ceil, clamp, cos, cosh, degrees, exp, floor, fmod, hypot, int, lerp, log, log10, max, min, pow, "
+           "pow2, radians, rint, sign, sin, sinh, smoothstep, sqrt, step, tan, tanh, trunc; pi.\n"
+           "A sample whose alpha becomes 0 is kept.";
+}
+
+void
+DeepExpression::initializeKnobs()
+{
+    KnobPagePtr page = AppManager::createKnob<KnobPage>( this, tr("Controls") );
+
+    for (int i = 0; i < eTempCount; ++i) {
+        const std::string n = std::to_string(i);
+        KnobStringPtr name = AppManager::createKnob<KnobString>( this, tr( ("Temp name " + n).c_str() ) );
+        name->setName("tempName" + n);
+        name->setAnimationEnabled(false);
+        name->setAddNewLine(false);
+        name->setHintToolTip( tr("The name of a temporary variable, to use in the expressions.") );
+        page->addKnob(name);
+        _tempNames[i] = name;
+        KnobStringPtr expr = AppManager::createKnob<KnobString>( this, tr("=") );
+        expr->setName("tempExpr" + n);
+        expr->setAnimationEnabled(false);
+        expr->setHintToolTip( tr("The value of the temporary variable, computed once for each sample.") );
+        page->addKnob(expr);
+        _tempExprs[i] = expr;
+    }
+    static const char* const names[eTargetCount] = { "exprR", "exprG", "exprB", "exprA", "exprFront", "exprBack" };
+    static const char* const labels[eTargetCount] = { "Red", "Green", "Blue", "Alpha", "Front", "Back" };
+    for (int i = 0; i < eTargetCount; ++i) {
+        KnobStringPtr expr = AppManager::createKnob<KnobString>( this, tr(labels[i]) );
+        expr->setName(names[i]);
+        expr->setAnimationEnabled(false);
+        expr->setHintToolTip( tr("The expression of this value of each sample. Empty: the value is kept.") );
+        page->addKnob(expr);
+        _exprs[i] = expr;
+    }
+}
+
+namespace {
+// A small expression language, in the syntax of the reference's expressions (that of C): compiled to a tree once,
+// evaluated for each sample.
+class DeepExpr
+{
+public:
+    enum VarEnum { eVarR = 0, eVarG, eVarB, eVarA, eVarFront, eVarBack, eVarX, eVarY, eVarFrame, eVarTemp0, eVarCount = eVarTemp0 + DeepExpression::eTempCount };
+
+    DeepExpr()
+        : _root(-1)
+    {
+    }
+
+    bool empty() const
+    {
+        return _root < 0;
+    }
+
+    // tempNames: the names of the temporary variables that the expression may read
+    void compile(const std::string& text,
+                 const std::vector<std::string>& tempNames)
+    {
+        _nodes.clear();
+        _root = -1;
+        _text = text;
+        _pos = 0;
+        _temps = &tempNames;
+        skipSpaces();
+        if ( _pos >= _text.size() ) {
+            return;
+        }
+        _root = parseTernary();
+        skipSpaces();
+        if ( _pos < _text.size() ) {
+            fail("unexpected '" + _text.substr(_pos, 8) + "'");
+        }
+    }
+
+    double eval(const double* vars) const
+    {
+        return evalNode(_root, vars);
+    }
+
+private:
+    enum OpEnum
+    {
+        eOpNumber, eOpVar, eOpNeg, eOpNot, eOpAdd, eOpSub, eOpMul, eOpDiv, eOpMod, eOpPow, eOpLess, eOpLessEq, eOpGreater,
+        eOpGreaterEq, eOpEq, eOpNotEq, eOpAnd, eOpOr, eOpCond, eOpFunc
+    };
+    enum FuncEnum
+    {
+        eFuncAbs, eFuncAcos, eFuncAsin, eFuncAtan, eFuncAtan2, eFuncCeil, eFuncClamp, eFuncCos, eFuncCosh, eFuncDegrees,
+        eFuncExp, eFuncFloor, eFuncFmod, eFuncHypot, eFuncInt, eFuncLerp, eFuncLog, eFuncLog10, eFuncMax, eFuncMin,
+        eFuncPow, eFuncPow2, eFuncRadians, eFuncRint, eFuncSign, eFuncSin, eFuncSinh, eFuncSmoothstep, eFuncSqrt,
+        eFuncStep, eFuncTan, eFuncTanh, eFuncTrunc, eFuncCount
+    };
+    struct Node
+    {
+        OpEnum op;
+        double value;
+        int index; // variable or function
+        int a, b, c;
+    };
+
+    int add(OpEnum op,
+            int a = -1,
+            int b = -1,
+            int c = -1)
+    {
+        Node n;
+        n.op = op;
+        n.value = 0.;
+        n.index = 0;
+        n.a = a;
+        n.b = b;
+        n.c = c;
+        _nodes.push_back(n);
+
+        return (int)_nodes.size() - 1;
+    }
+
+    void fail(const std::string& what) const
+    {
+        throw std::runtime_error("DeepExpression: \"" + _text + "\": " + what);
+    }
+
+    void skipSpaces()
+    {
+        while ( ( _pos < _text.size() ) && std::isspace( (unsigned char)_text[_pos] ) ) {
+            ++_pos;
+        }
+    }
+
+    bool take(const char* token)
+    {
+        skipSpaces();
+        const std::size_t n = std::strlen(token);
+        if (_text.compare(_pos, n, token) != 0) {
+            return false;
+        }
+        _pos += n;
+
+        return true;
+    }
+
+    // a one-character operator that is not the start of a longer one
+    bool takeChar(char c,
+                  const char* notFollowedBy)
+    {
+        skipSpaces();
+        if ( ( _pos >= _text.size() ) || (_text[_pos] != c) ) {
+            return false;
+        }
+        if ( ( _pos + 1 < _text.size() ) && std::strchr(notFollowedBy, _text[_pos + 1]) && (_text[_pos + 1] != '\0') ) {
+            return false;
+        }
+        ++_pos;
+
+        return true;
+    }
+
+    int parseTernary()
+    {
+        const int cond = parseOr();
+        if ( !take("?") ) {
+            return cond;
+        }
+        const int yes = parseTernary();
+        if ( !take(":") ) {
+            fail("':' expected");
+        }
+        const int no = parseTernary();
+
+        return add(eOpCond, cond, yes, no);
+    }
+
+    int parseOr()
+    {
+        int left = parseAnd();
+        while ( take("||") ) {
+            left = add( eOpOr, left, parseAnd() );
+        }
+
+        return left;
+    }
+
+    int parseAnd()
+    {
+        int left = parseEquality();
+        while ( take("&&") ) {
+            left = add( eOpAnd, left, parseEquality() );
+        }
+
+        return left;
+    }
+
+    int parseEquality()
+    {
+        int left = parseRelation();
+        for (;; ) {
+            if ( take("==") ) {
+                left = add( eOpEq, left, parseRelation() );
+            } else if ( take("!=") ) {
+                left = add( eOpNotEq, left, parseRelation() );
+            } else {
+                return left;
+            }
+        }
+    }
+
+    int parseRelation()
+    {
+        int left = parseSum();
+        for (;; ) {
+            if ( take("<=") ) {
+                left = add( eOpLessEq, left, parseSum() );
+            } else if ( take(">=") ) {
+                left = add( eOpGreaterEq, left, parseSum() );
+            } else if ( take("<") ) {
+                left = add( eOpLess, left, parseSum() );
+            } else if ( take(">") ) {
+                left = add( eOpGreater, left, parseSum() );
+            } else {
+                return left;
+            }
+        }
+    }
+
+    int parseSum()
+    {
+        int left = parseProduct();
+        for (;; ) {
+            if ( take("+") ) {
+                left = add( eOpAdd, left, parseProduct() );
+            } else if ( take("-") ) {
+                left = add( eOpSub, left, parseProduct() );
+            } else {
+                return left;
+            }
+        }
+    }
+
+    int parseProduct()
+    {
+        int left = parseUnary();
+        for (;; ) {
+            if ( takeChar('*', "*") ) {
+                left = add( eOpMul, left, parseUnary() );
+            } else if ( take("/") ) {
+                left = add( eOpDiv, left, parseUnary() );
+            } else if ( take("%") ) {
+                left = add( eOpMod, left, parseUnary() );
+            } else {
+                return left;
+            }
+        }
+    }
+
+    int parseUnary()
+    {
+        if ( take("-") ) {
+            return add( eOpNeg, parseUnary() );
+        }
+        if ( take("+") ) {
+            return parseUnary();
+        }
+        if ( takeChar('!', "=") ) {
+            return add( eOpNot, parseUnary() );
+        }
+
+        return parsePower();
+    }
+
+    int parsePower()
+    {
+        const int base = parsePrimary();
+        if ( take("**") ) {
+            return add( eOpPow, base, parseUnary() ); // right to left
+        }
+
+        return base;
+    }
+
+    int parsePrimary()
+    {
+        skipSpaces();
+        if ( _pos >= _text.size() ) {
+            fail("the expression ends too soon");
+        }
+        const char ch = _text[_pos];
+        if (ch == '(') {
+            ++_pos;
+            const int inner = parseTernary();
+            if ( !take(")") ) {
+                fail("')' expected");
+            }
+
+            return inner;
+        }
+        if ( std::isdigit( (unsigned char)ch ) || (ch == '.') ) {
+            const char* start = _text.c_str() + _pos;
+            char* end = 0;
+            const double v = std::strtod(start, &end);
+            if (end == start) {
+                fail("a number expected");
+            }
+            _pos += (std::size_t)(end - start);
+            const int n = add(eOpNumber);
+            _nodes[n].value = v;
+
+            return n;
+        }
+        if ( std::isalpha( (unsigned char)ch ) || (ch == '_') ) {
+            std::size_t end = _pos;
+            while ( ( end < _text.size() ) && ( std::isalnum( (unsigned char)_text[end] ) || (_text[end] == '_') || (_text[end] == '.') ) ) {
+                ++end;
+            }
+            const std::string name = _text.substr(_pos, end - _pos);
+            _pos = end;
+            skipSpaces();
+            if ( ( _pos < _text.size() ) && (_text[_pos] == '(') ) {
+                ++_pos;
+
+                return parseCall(name);
+            }
+
+            return parseName(name);
+        }
+        fail( std::string("unexpected '") + ch + "'" );
+
+        return -1;
+    }
+
+    int parseName(const std::string& name)
+    {
+        // the temporary variables first: one may have the name of a channel
+        for (std::size_t i = 0; i < _temps->size(); ++i) {
+            if ( !(*_temps)[i].empty() && ( (*_temps)[i] == name ) ) {
+                const int n = add(eOpVar);
+                _nodes[n].index = eVarTemp0 + (int)i;
+
+                return n;
+            }
+        }
+        static const struct
+        {
+            const char* name;
+            int var;
+        }
+        vars[] = {
+            { "r", eVarR }, { "g", eVarG }, { "b", eVarB }, { "a", eVarA },
+            { "red", eVarR }, { "green", eVarG }, { "blue", eVarB }, { "alpha", eVarA },
+            { "rgba.red", eVarR }, { "rgba.green", eVarG }, { "rgba.blue", eVarB }, { "rgba.alpha", eVarA },
+            { "deep.front", eVarFront }, { "deep.back", eVarBack }, { "front", eVarFront }, { "back", eVarBack },
+            { "x", eVarX }, { "y", eVarY }, { "frame", eVarFrame }, { "t", eVarFrame },
+        };
+        for (std::size_t i = 0; i < sizeof(vars) / sizeof(vars[0]); ++i) {
+            if (name == vars[i].name) {
+                const int n = add(eOpVar);
+                _nodes[n].index = vars[i].var;
+
+                return n;
+            }
+        }
+        if (name == "pi") {
+            const int n = add(eOpNumber);
+            _nodes[n].value = 3.14159265358979323846;
+
+            return n;
+        }
+        fail("unknown name '" + name + "'");
+
+        return -1;
+    }
+
+    int parseCall(const std::string& name)
+    {
+        static const struct
+        {
+            const char* name;
+            FuncEnum func;
+            int minArgs, maxArgs;
+        }
+        funcs[] = {
+            { "abs", eFuncAbs, 1, 1 }, { "fabs", eFuncAbs, 1, 1 }, { "acos", eFuncAcos, 1, 1 }, { "asin", eFuncAsin, 1, 1 },
+            { "atan", eFuncAtan, 1, 2 }, { "atan2", eFuncAtan2, 2, 2 }, { "ceil", eFuncCeil, 1, 1 },
+            { "clamp", eFuncClamp, 1, 3 }, { "cos", eFuncCos, 1, 1 }, { "cosh", eFuncCosh, 1, 1 },
+            { "degrees", eFuncDegrees, 1, 1 }, { "exp", eFuncExp, 1, 1 }, { "floor", eFuncFloor, 1, 1 },
+            { "fmod", eFuncFmod, 2, 2 }, { "hypot", eFuncHypot, 2, 2 }, { "int", eFuncInt, 1, 1 },
+            { "lerp", eFuncLerp, 3, 3 }, { "log", eFuncLog, 1, 1 }, { "log10", eFuncLog10, 1, 1 },
+            { "max", eFuncMax, 2, 64 }, { "min", eFuncMin, 2, 64 }, { "pow", eFuncPow, 2, 2 }, { "pow2", eFuncPow2, 1, 1 },
+            { "radians", eFuncRadians, 1, 1 }, { "rint", eFuncRint, 1, 1 }, { "sign", eFuncSign, 1, 1 },
+            { "sin", eFuncSin, 1, 1 }, { "sinh", eFuncSinh, 1, 1 }, { "smoothstep", eFuncSmoothstep, 3, 3 },
+            { "sqrt", eFuncSqrt, 1, 1 }, { "step", eFuncStep, 2, 2 }, { "tan", eFuncTan, 1, 1 }, { "tanh", eFuncTanh, 1, 1 },
+            { "trunc", eFuncTrunc, 1, 1 },
+        };
+        std::vector<int> args;
+        if ( !take(")") ) {
+            do {
+                args.push_back( parseTernary() );
+            } while ( take(",") );
+            if ( !take(")") ) {
+                fail("')' expected");
+            }
+        }
+        for (std::size_t i = 0; i < sizeof(funcs) / sizeof(funcs[0]); ++i) {
+            if (name != funcs[i].name) {
+                continue;
+            }
+            if ( ( (int)args.size() < funcs[i].minArgs ) || ( (int)args.size() > funcs[i].maxArgs ) ) {
+                fail("wrong number of values for " + name + "()");
+            }
+            FuncEnum func = funcs[i].func;
+            if ( (func == eFuncAtan) && (args.size() == 2) ) {
+                func = eFuncAtan2;
+            }
+            if ( (func == eFuncMin) || (func == eFuncMax) ) {
+                // any number of values: pairs
+                int left = args[0];
+                for (std::size_t k = 1; k < args.size(); ++k) {
+                    left = add(eOpFunc, left, args[k]);
+                    _nodes[left].index = func;
+                }
+
+                return left;
+            }
+            const int n = add(eOpFunc, args[0], args.size() > 1 ? args[1] : -1, args.size() > 2 ? args[2] : -1);
+            _nodes[n].index = func;
+
+            return n;
+        }
+        fail("unknown function '" + name + "'");
+
+        return -1;
+    }
+
+    double evalNode(int i,
+                    const double* vars) const
+    {
+        const Node& n = _nodes[i];
+
+        switch (n.op) {
+        case eOpNumber:
+
+            return n.value;
+        case eOpVar:
+
+            return vars[n.index];
+        case eOpNeg:
+
+            return -evalNode(n.a, vars);
+        case eOpNot:
+
+            return evalNode(n.a, vars) == 0. ? 1. : 0.;
+        case eOpAdd:
+
+            return evalNode(n.a, vars) + evalNode(n.b, vars);
+        case eOpSub:
+
+            return evalNode(n.a, vars) - evalNode(n.b, vars);
+        case eOpMul:
+
+            return evalNode(n.a, vars) * evalNode(n.b, vars);
+        case eOpDiv:
+
+            return evalNode(n.a, vars) / evalNode(n.b, vars);
+        case eOpMod:
+
+            return std::fmod( evalNode(n.a, vars), evalNode(n.b, vars) );
+        case eOpPow:
+
+            return std::pow( evalNode(n.a, vars), evalNode(n.b, vars) );
+        case eOpLess:
+
+            return evalNode(n.a, vars) < evalNode(n.b, vars) ? 1. : 0.;
+        case eOpLessEq:
+
+            return evalNode(n.a, vars) <= evalNode(n.b, vars) ? 1. : 0.;
+        case eOpGreater:
+
+            return evalNode(n.a, vars) > evalNode(n.b, vars) ? 1. : 0.;
+        case eOpGreaterEq:
+
+            return evalNode(n.a, vars) >= evalNode(n.b, vars) ? 1. : 0.;
+        case eOpEq:
+
+            return evalNode(n.a, vars) == evalNode(n.b, vars) ? 1. : 0.;
+        case eOpNotEq:
+
+            return evalNode(n.a, vars) != evalNode(n.b, vars) ? 1. : 0.;
+        case eOpAnd:
+
+            return (evalNode(n.a, vars) != 0.) && (evalNode(n.b, vars) != 0.) ? 1. : 0.;
+        case eOpOr:
+
+            return (evalNode(n.a, vars) != 0.) || (evalNode(n.b, vars) != 0.) ? 1. : 0.;
+        case eOpCond:
+
+            return evalNode(n.a, vars) != 0. ? evalNode(n.b, vars) : evalNode(n.c, vars);
+        case eOpFunc:
+            break;
+        }
+        const double a = evalNode(n.a, vars);
+        const double b = (n.b >= 0) ? evalNode(n.b, vars) : 0.;
+        const double c = (n.c >= 0) ? evalNode(n.c, vars) : 0.;
+        switch ( (FuncEnum)n.index ) {
+        case eFuncAbs:
+
+            return std::fabs(a);
+        case eFuncAcos:
+
+            return std::acos(a);
+        case eFuncAsin:
+
+            return std::asin(a);
+        case eFuncAtan:
+
+            return std::atan(a);
+        case eFuncAtan2:
+
+            return std::atan2(a, b);
+        case eFuncCeil:
+
+            return std::ceil(a);
+        case eFuncClamp:
+
+            // one value: between 0 and 1
+            return (n.b < 0) ? std::max( 0., std::min(1., a) ) : std::max( b, std::min( (n.c >= 0) ? c : 1., a ) );
+        case eFuncCos:
+
+            return std::cos(a);
+        case eFuncCosh:
+
+            return std::cosh(a);
+        case eFuncDegrees:
+
+            return a * 180. / 3.14159265358979323846;
+        case eFuncExp:
+
+            return std::exp(a);
+        case eFuncFloor:
+
+            return std::floor(a);
+        case eFuncFmod:
+
+            return std::fmod(a, b);
+        case eFuncHypot:
+
+            return std::sqrt(a * a + b * b);
+        case eFuncInt:
+        case eFuncTrunc:
+
+            return (a < 0.) ? std::ceil(a) : std::floor(a);
+        case eFuncLerp:
+
+            return a + (b - a) * c;
+        case eFuncLog:
+
+            return std::log(a);
+        case eFuncLog10:
+
+            return std::log10(a);
+        case eFuncMax:
+
+            return std::max(a, b);
+        case eFuncMin:
+
+            return std::min(a, b);
+        case eFuncPow:
+
+            return std::pow(a, b);
+        case eFuncPow2:
+
+            return a * a;
+        case eFuncRadians:
+
+            return a * 3.14159265358979323846 / 180.;
+        case eFuncRint:
+
+            return std::floor(a + 0.5);
+        case eFuncSign:
+
+            return (a > 0.) ? 1. : ( (a < 0.) ? -1. : 0. );
+        case eFuncSin:
+
+            return std::sin(a);
+        case eFuncSinh:
+
+            return std::sinh(a);
+        case eFuncSmoothstep: {
+            // smoothstep(a, b, x)
+            if (c <= a) {
+                return 0.;
+            }
+            if (c >= b) {
+                return 1.;
+            }
+            const double t = (c - a) / (b - a);
+
+            return t * t * (3. - 2. * t);
+        }
+        case eFuncSqrt:
+
+            return std::sqrt(a);
+        case eFuncStep:
+
+            // step(a, x)
+            return (b < a) ? 0. : 1.;
+        case eFuncTan:
+
+            return std::tan(a);
+        case eFuncTanh:
+
+            return std::tanh(a);
+        case eFuncCount:
+            break;
+        }
+
+        return 0.;
+    } // evalNode
+
+    std::vector<Node> _nodes;
+    int _root;
+    std::string _text;
+    std::size_t _pos;
+    const std::vector<std::string>* _temps;
+};
+} // anon
+
+DeepImageConstPtr
+DeepExpression::renderDeep(const DeepRenderArgs& args)
+{
+    DeepImageConstPtr input = getDeepInput(0, args);
+
+    if ( !input || isAborted(args) ) {
+        return input;
+    }
+    // a temporary variable can read the ones before it
+    std::vector<std::string> tempNames(eTempCount);
+    std::vector<std::string> known;
+    DeepExpr temps[eTempCount];
+    for (int i = 0; i < eTempCount; ++i) {
+        const std::string name = _tempNames[i].lock()->getValue();
+        const std::string text = _tempExprs[i].lock()->getValue();
+        known.assign( tempNames.begin(), tempNames.end() );
+        temps[i].compile(text, known);
+        if ( !temps[i].empty() ) {
+            tempNames[i] = name;
+        }
+    }
+    DeepExpr exprs[eTargetCount];
+    bool nothing = true;
+    for (int i = 0; i < eTargetCount; ++i) {
+        exprs[i].compile(_exprs[i].lock()->getValue(), tempNames);
+        if ( !exprs[i].empty() ) {
+            nothing = false;
+        }
+    }
+    if (nothing) {
+        return input;
+    }
+    static const char* const names[4] = { "R", "G", "B", "A" };
+    int rgba[4];
+    for (int c = 0; c < 4; ++c) {
+        rgba[c] = input->getChannelIndex(names[c]);
+    }
+    const int stride = input->getStride();
+    DeepImagePtr ret = std::make_shared<DeepImage>( args.roi, input->getChannels() );
+    std::vector<unsigned int> counts( (std::size_t)args.roi.width() * args.roi.height(), 0 );
+    {
+        std::size_t i = 0;
+        for (int y = args.roi.y1; y < args.roi.y2; ++y) {
+            for (int x = args.roi.x1; x < args.roi.x2; ++x, ++i) {
+                counts[i] = (unsigned int)input->getSampleCount(x, y);
+            }
+        }
+    }
+    ret->allocate(counts);
+    double vars[DeepExpr::eVarCount];
+    vars[DeepExpr::eVarFrame] = args.time;
+    for (int y = args.roi.y1; y < args.roi.y2; ++y) {
+        if ( isAborted(args) ) {
+            return DeepImageConstPtr();
+        }
+        vars[DeepExpr::eVarY] = y;
+        for (int x = args.roi.x1; x < args.roi.x2; ++x) {
+            std::size_t count;
+            const float* src = input->getSamples(x, y, &count);
+            if (!count) {
+                continue;
+            }
+            float* dst = ret->getMutableSamples(x, y, &count);
+            std::copy(src, src + count * stride, dst);
+            vars[DeepExpr::eVarX] = x;
+            for (std::size_t s = 0; s < count; ++s, src += stride, dst += stride) {
+                for (int c = 0; c < 4; ++c) {
+                    vars[DeepExpr::eVarR + c] = (rgba[c] >= 0) ? src[DeepImage::eFirstChannel + rgba[c]] : ( (c == 3) ? 1. : 0. );
+                }
+                vars[DeepExpr::eVarFront] = src[DeepImage::eFront];
+                vars[DeepExpr::eVarBack] = src[DeepImage::eBack];
+                for (int i = 0; i < eTempCount; ++i) {
+                    vars[DeepExpr::eVarTemp0 + i] = temps[i].empty() ? 0. : temps[i].eval(vars);
+                }
+                for (int c = 0; c < 4; ++c) {
+                    if ( !exprs[c].empty() && (rgba[c] >= 0) ) {
+                        dst[DeepImage::eFirstChannel + rgba[c]] = (float)exprs[c].eval(vars);
+                    }
+                }
+                if ( !exprs[4].empty() ) {
+                    dst[DeepImage::eFront] = (float)exprs[4].eval(vars);
+                }
+                if ( !exprs[5].empty() ) {
+                    dst[DeepImage::eBack] = (float)exprs[5].eval(vars);
+                }
+            }
+        }
+    }
+    if ( !exprs[4].empty() || !exprs[5].empty() ) {
+        ret->sortSamples();
+    }
+
+    return ret;
+} // DeepExpression::renderDeep
 
 NATRON_NAMESPACE_EXIT

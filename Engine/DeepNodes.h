@@ -90,6 +90,7 @@ NATRON_NAMESPACE_ENTER
 #define kDeepColorCorrectParamLegacy "legacy"
 /// The inputs of DeepMerge: B, A, A2 ... (Nuke's node takes any number)
 #define kDeepMergeMaxInputs 10
+#define PLUGINID_NATRON_DEEPEXPRESSION (NATRON_ORGANIZATION_DOMAIN_TOPLEVEL "." NATRON_ORGANIZATION_DOMAIN_SUB ".built-in.DeepExpression")
 
 /**
  * @brief Flattens deep data to an image. Every deep effect does it for its own image (DeepEffect::render()):
@@ -674,6 +675,59 @@ private:
 };
 
 struct DeepReadPrivate;
+
+/**
+ * @brief An expression for each colour channel and each depth of the samples.
+ **/
+class DeepExpression
+    : public DeepEffect
+{
+public:
+    enum { eTempCount = 4, eTargetCount = 6 };
+
+    static EffectInstance* BuildEffect(NodePtr n)
+    {
+        return new DeepExpression(n);
+    }
+
+    DeepExpression(NodePtr n)
+        : DeepEffect(n)
+    {
+    }
+
+    virtual std::string getPluginID() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return PLUGINID_NATRON_DEEPEXPRESSION;
+    }
+
+    virtual std::string getPluginLabel() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return "DeepExpression";
+    }
+
+    virtual std::string getPluginDescription() const OVERRIDE FINAL WARN_UNUSED_RETURN;
+    virtual int getNInputs() const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return 1;
+    }
+
+    virtual bool isInputOptional(int /*inputNb*/) const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return false;
+    }
+
+    virtual std::string getInputLabel(int /*inputNb*/) const OVERRIDE FINAL WARN_UNUSED_RETURN
+    {
+        return "Deep";
+    }
+
+private:
+
+    virtual void initializeKnobs() OVERRIDE FINAL;
+    virtual DeepImageConstPtr renderDeep(const DeepRenderArgs& args) OVERRIDE FINAL;
+    KnobStringWPtr _tempNames[eTempCount], _tempExprs[eTempCount];
+    KnobStringWPtr _exprs[eTargetCount]; // r, g, b, a, front, back
+};
 
 /**
  * @brief Reads deep data from OpenEXR files (deep scan lines or deep tiles), one file per frame.
